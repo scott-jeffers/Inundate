@@ -18,7 +18,7 @@
 use super::{
     Model, ModelError, Outside, RawConduit, RawInflow, RawJunction, RawNetwork, RawOrifice,
     RawOutfall, RawRating, RawStorage, RawSwmmPump, RawWeir, SEGMENT_MARK, SwmmPumpCurve,
-    build_model,
+    WeirOpening, build_model,
 };
 use inundate_geom::{AreaCurve, Section, Shape, ShapeKind};
 use inundate_hydraulics::step::{
@@ -747,18 +747,17 @@ pub fn parse_inp(text: &str, max_segment: Option<f64>) -> Result<InpModel, Model
                 "orifice {id}: flap gate {g} is not YES or NO"
             )));
         }
-        if let Some(t) = r.get(7) {
-            let t: f64 = t
-                .parse()
-                .ok()
-                .filter(|t: &f64| *t >= 0.0)
-                .ok_or_else(|| parse(format!("orifice {id}: bad open/close time {t}")))?;
-            if t > 0.0 {
-                notes.push(format!(
-                    "orifice {id}: open/close time {t} h has no effect without control rules"
-                ));
+        // The time to open or close fully under a control rule, hours (EPA SWMM's orate).
+        let rate = match r.get(7) {
+            None => 0.0,
+            Some(t) => {
+                t.parse::<f64>()
+                    .ok()
+                    .filter(|t| *t >= 0.0)
+                    .ok_or_else(|| parse(format!("orifice {id}: bad open/close time {t}")))?
+                    * 3600.0
             }
-        }
+        };
         if r.len() > 8 {
             return Err(parse(format!(
                 "orifice {id}: too many fields: {}",
@@ -768,26 +767,21 @@ pub fn parse_inp(text: &str, max_segment: Option<f64>) -> Result<InpModel, Model
         let section = *xsec
             .get(&id)
             .ok_or_else(|| bad(format!("orifice {id} has no cross-section")))?;
-        // Full area and area over perimeter of the opening (orifice_getWeirCoeff).
-        let (height, area, a_over_p) = match section {
-            Section::Circular { .. } => {
-                let d = section.depth();
-                (d, std::f64::consts::PI * d * d / 4.0, d / 4.0)
-            }
-            Section::Trapezoid {
-                bottom: w,
-                left: 0.0,
-                right: 0.0,
-                depth: h,
-                closed: true,
-            } => (h, w * h, w * h / (2.0 * (w + h))),
-            _ => {
-                return Err(bad(format!(
-                    "orifice {id}: only CIRCULAR and RECT_CLOSED openings are read (EPA SWMM's \
-own limit)"
-                )));
-            }
-        };
+        if !matches!(
+            section,
+            Section::Circular { .. }
+                | Section::Trapezoid {
+                    left: 0.0,
+                    right: 0.0,
+                    closed: true,
+                    ..
+                }
+        ) {
+            return Err(bad(format!(
+                "orifice {id}: only CIRCULAR and RECT_CLOSED openings are read (EPA SWMM's own \
+limit)"
+            )));
+        }
         if cd == 0.0 {
             return Err(bad(format!(
                 "orifice {id}: a zero discharge coefficient is not supported"
@@ -799,9 +793,11 @@ own limit)"
             to: r[2].clone(),
             // EPA SWMM (orifice_validate) sets a negative offset to zero.
             offset: offset.max(0.0),
-            height,
-            c_orif: cd * area * (2.0 * options.g).sqrt(),
-            h_crit: bottom.then(|| cd / 0.414 * a_over_p),
+            section,
+            cd_root_2g: cd * (2.0 * options.g).sqrt(),
+            cd,
+            bottom,
+            rate,
         });
     }
 
@@ -947,6 +943,17 @@ rule)"
                 surcharge,
             },
         };
+        // Partly open (spec 6.2; weir_getFlow): a V-notch weir becomes a trapezoidal one,
+        // with its own coefficient on the central section and the end coefficient on the ends.
+        let opening = match kind.as_str() {
+            "TRANSVERSE" | "SIDEFLOW" => WeirOpening::Rectangle,
+            "V-NOTCH" => WeirOpening::VNotch {
+                slope,
+                c1: cd * c_si,
+                c2: cd2 * slope * c_si,
+            },
+            _ => WeirOpening::Trapezoid { bottom, slope },
+        };
         weirs.push(RawWeir {
             id,
             from: r[1].clone(),
@@ -954,6 +961,7 @@ rule)"
             // EPA SWMM (weir_validate) sets a negative offset to zero.
             offset: offset.max(0.0),
             weir,
+            opening,
         });
     }
 
@@ -1163,13 +1171,13 @@ ratings are supported",
         });
         let orifice_crowns = orifices
             .iter()
-            .filter(|o| o.from == id && o.h_crit.is_none())
+            .filter(|o| o.from == id && !o.bottom)
             .map(|o| {
                 let lift = match (invert_of.get(&o.from), invert_of.get(&o.to)) {
                     (Some(a), Some(b)) => b - a,
                     _ => 0.0,
                 };
-                o.offset.max(lift) + o.height
+                o.offset.max(lift) + o.section.depth()
             });
         let weir_crowns = weirs.iter().filter(|w| w.from == id).map(|w| {
             let lift = match (invert_of.get(&w.from), invert_of.get(&w.to)) {
@@ -1207,9 +1215,6 @@ ratings are supported",
             )
         }))
         .collect();
-    let conduit_ids: Vec<String> = conduits.iter().map(|c| c.id.clone()).collect();
-    let orifice_ids: Vec<String> = orifices.iter().map(|o| o.id.clone()).collect();
-    let weir_ids: Vec<String> = weirs.iter().map(|w| w.id.clone()).collect();
     let raw = RawNetwork {
         units: Some("SI".into()),
         junctions: js
@@ -1286,9 +1291,6 @@ conduits in the file, {} segments; --max-segment none keeps one link per conduit
             start_clock,
             curves: &curve_points,
             series: &series,
-            orifices: &orifice_ids,
-            weirs: &weir_ids,
-            conduits: &conduit_ids,
         },
     )
     .map_err(parse)?;

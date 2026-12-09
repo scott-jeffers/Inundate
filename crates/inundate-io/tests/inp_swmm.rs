@@ -544,17 +544,121 @@ fn control_rules_act_as_in_epa_swmm() {
         assert!(of(m, "P1").iter().all(|&(t, q)| t > 7200 || q == 0.0));
         assert!(of(m, "P1").iter().any(|&(t, q)| t <= 7800 && q > 0.0));
     }
-    // P1 and P6 start as often in both engines (report times when a pump went from idle to
-    // running).
+    // P6 starts as often in both engines at report times (when it went from idle to running).
     let starts = |m: &BTreeMap<(String, u32), f64>, id: &str| {
         of(m, id)
             .windows(2)
             .filter(|w| w[0].1 == 0.0 && w[1].1 > 0.0)
             .count()
     };
-    for id in ["P1", "P6"] {
-        assert_eq!(starts(&ours, id), starts(&swmm, id), "{id}");
-    }
+    assert_eq!(starts(&ours, "P6"), starts(&swmm, "P6"));
+    // At every 5 s step (the deck with `REPORT_STEP 00:00:05`), against EPA SWMM 5.2.4's run of
+    // that deck (`docs/results/inp-controls.md`): P1 first starts at the same step, 7205 s, and
+    // pumps 89,569 ft³ in EPA SWMM; P6 starts 9 times and pumps 161,317 ft³. P1 switches every
+    // few steps, so which report times catch it running differs between the engines.
+    let fine =
+        include_str!("swmm/controls.inp").replace("REPORT_STEP 00:05:00", "REPORT_STEP 00:00:05");
+    let mut im = parse_inp(&fine, None).expect("parses");
+    let mut state = im.model.initial_state();
+    let (csv, _) = simulate_inp(&mut im, &mut state, 5.0, 0.9).expect("runs");
+    let fine = series(&csv);
+    let p1 = of(&fine, "P1");
+    assert_eq!(
+        p1.iter().find(|&&(_, q)| q > 0.0).map(|&(t, _)| t),
+        Some(7205)
+    );
+    let volume = |q: &[(u32, f64)]| q.iter().map(|&(_, q)| q * 5.0).sum::<f64>();
+    assert!(
+        (volume(&p1) - 89_569.0).abs() <= 0.005 * 89_569.0,
+        "P1: {} ft³",
+        volume(&p1)
+    );
+    let p6 = of(&fine, "P6");
+    assert!(
+        (volume(&p6) - 161_317.0).abs() <= 0.005 * 161_317.0,
+        "P6: {} ft³",
+        volume(&p6)
+    );
+    assert_eq!(starts(&fine, "P6"), 9);
     // R6A starts P6 once W6 passes 4 ft: W6 overshoots by at most one step's inflow.
     assert!(of(&ours, "W6").iter().all(|&(_, h)| h <= 4.0 + 0.106));
+}
+
+/// Control rules on orifices, weirs and conduits (spec 6.2) against EPA SWMM 5.2.4: an orifice
+/// closing and opening at a full stroke per 15 minutes (OR1), an orifice on a control curve
+/// (OR2), a weir raised to half height by a premise on OR1's setting and then shut (WR3), a
+/// trapezoidal weir held at 60 % (WR4), a V-notch weir half open (WR5), and a conduit closed
+/// for 1.5 h (C6). `docs/results/inp-gates.md` reports the run.
+#[test]
+fn gate_rules_act_as_in_epa_swmm() {
+    use inundate_io::inp::simulate_inp;
+    use std::collections::BTreeMap;
+    let mut im = parse_inp(include_str!("swmm/gates.inp"), None).expect("parses");
+    let mut state = im.model.initial_state();
+    let (csv, sum) = simulate_inp(&mut im, &mut state, 5.0, 0.9).expect("runs");
+    assert!(sum.mass_error < 1e-5, "{sum:?}");
+    let series = |text: &str| -> BTreeMap<(String, u32), f64> {
+        let mut m = BTreeMap::new();
+        for l in text.lines().skip(1) {
+            let f: Vec<&str> = l.split(',').collect();
+            let col = if f[2] == "node" { 3 } else { 4 };
+            m.insert(
+                (f[1].to_string(), f[0].parse().expect("time")),
+                f[col].parse().expect("value"),
+            );
+        }
+        m
+    };
+    let ours = series(&csv);
+    let swmm = series(include_str!("swmm/gates.report.csv"));
+    let mut worst: BTreeMap<&str, (f64, f64)> = BTreeMap::new();
+    for ((id, t), v) in &swmm {
+        // At 300 s S3 and O3 are both within 0.001 ft of 102.5 ft, where Villemonte's factor
+        // is ill-conditioned: EPA SWMM gives 0.21 cfs with S3 falling, Inundate the inflow.
+        if id == "WR3" && *t == 300 {
+            continue;
+        }
+        let o = ours[&(id.clone(), *t)];
+        let w = worst.entry(id).or_insert((0.0, 0.0));
+        *w = (w.0.max((o - v).abs()), w.1.max(v.abs()));
+    }
+    assert_eq!(worst.len(), 18);
+    for (id, (diff, peak)) in &worst {
+        match *id {
+            "OR1" | "OR2" | "WR3" | "WR4" | "WR5" => {
+                assert!(*diff <= 0.005 * peak, "{id}: {diff} cfs of {peak}");
+            }
+            "S1" | "S2" | "S3" | "S4" | "S5" => assert!(*diff <= 0.02, "{id}: {diff} ft"),
+            // S6 and C6: see below.
+            _ => {}
+        }
+    }
+    // C6 is closed at the same report times in both engines: from 1 h until 1.5 h later.
+    let closed = |m: &BTreeMap<(String, u32), f64>| -> Vec<u32> {
+        m.iter()
+            .filter(|((i, _), q)| i == "C6" && **q == 0.0)
+            .map(|((_, t), _)| *t)
+            .collect()
+    };
+    assert_eq!(closed(&ours), closed(&swmm));
+    assert_eq!(
+        closed(&ours),
+        (3900..=9000).step_by(300).collect::<Vec<_>>()
+    );
+    // While it is closed S6 holds all the inflow (10 cfs). Once S6 is above C6's crown (2 ft),
+    // Inundate's S6 rises by the inflow over the storage's own area, π (40 ft)². EPA SWMM also
+    // counts the closed conduit's water surface, (w₁ + w_mid) L/4 at S6 (dwflow.c,
+    // findSurfArea), so its S6 rises about 5 % more slowly.
+    let s6 = |t: u32| ours[&("S6".to_string(), t)];
+    let rise = 10.0 * 300.0 / (std::f64::consts::PI * 40.0 * 40.0);
+    for t in (4500..=9000).step_by(300) {
+        let d = s6(t) - s6(t - 300);
+        assert!((d - rise).abs() <= 1e-3 * rise, "S6 at {t}: {d} ft");
+    }
+    // WR3 is shut after 8 h: no flow once S3 has drained to its raised crest.
+    assert!(
+        ours.iter()
+            .filter(|((i, t), _)| i == "WR3" && *t >= 29_100)
+            .all(|(_, q)| *q == 0.0)
+    );
 }

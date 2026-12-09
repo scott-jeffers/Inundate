@@ -46,6 +46,9 @@ pub struct Conduit {
     /// A flap gate: flow only from `from` to `to`. A gated conduit whose flow would reverse
     /// is closed for the step and the step solved again (spec 6.1).
     pub flap_gate: bool,
+    /// Closed by a control rule (EPA SWMM's conduit `STATUS = CLOSED`, spec 6.2): it carries
+    /// no flow, but still holds water.
+    pub closed: bool,
 }
 
 /// Head below which an outlet's rating `c h^b` is replaced by the line through zero and
@@ -143,6 +146,9 @@ pub enum StructureKind {
     /// EPA SWMM outlet (spec 6.1): a rating curve on the depth or the head over a crest;
     /// two-way unless gated.
     Rating(Rating),
+    /// A structure that carries no flow: an orifice or weir closed by a control rule
+    /// (setting 0, spec 6.2).
+    Closed,
 }
 
 /// An EPA SWMM outlet's rating `Q = R(h)` (spec 6.1): a power law or a table, in SI.
@@ -464,7 +470,7 @@ impl StructureKind {
     #[must_use]
     pub fn one_way(&self) -> bool {
         match self {
-            Self::Exchange { .. } | Self::Orifice { .. } | Self::Weir(_) => false,
+            Self::Exchange { .. } | Self::Orifice { .. } | Self::Weir(_) | Self::Closed => false,
             Self::Rating(r) => r.gated,
             Self::Outlet { .. } | Self::Pump { .. } | Self::DepthPump { .. } => true,
         }
@@ -593,6 +599,7 @@ impl Structure {
     /// A description of the first invalid parameter.
     pub fn validate(&self) -> Result<(), String> {
         match &self.kind {
+            StructureKind::Closed => {}
             StructureKind::Outlet { z_outlet, c, b } => {
                 if !(z_outlet.is_finite() && *c >= 0.0 && c.is_finite() && (0.0..=3.0).contains(b))
                 {
@@ -721,6 +728,7 @@ setting in [0, 1]: {self:?}"
             }
             StructureKind::Weir(w) => Some(w.crest),
             StructureKind::Rating(Rating { crest, .. }) => Some(crest),
+            StructureKind::Closed => None,
             // A pump's floor: it cannot draw its inlet below its bottom.
             StructureKind::DepthPump { inlet, .. } | StructureKind::Pump { inlet, .. } => {
                 inlet.is_finite().then_some(inlet)
@@ -827,6 +835,7 @@ setting in [0, 1]: {self:?}"
     #[must_use]
     pub fn linearize(&self, eta_from: f64, eta_to: f64) -> (f64, f64) {
         match &self.kind {
+            StructureKind::Closed => (0.0, 0.0),
             StructureKind::Outlet { z_outlet, c, b } => {
                 let z_star = z_outlet.max(eta_to);
                 let h = eta_from - z_star;
@@ -1532,7 +1541,8 @@ fn solve_links(
     // and the step is solved again. Structures between two volumes whose regime changes within
     // the step are solved again too. All re-solves share the budget MAX_ONE_WAY_RESOLVES.
     let (nv, nl) = (net.volumes.len(), ends.len());
-    let mut closed = vec![false; nl];
+    // Conduits closed by a control rule (spec 6.2) carry no flow.
+    let mut closed: Vec<bool> = (0..nl).map(|j| j < nc && net.conduits[j].closed).collect();
     // All re-solves, and those that closed one-way links (bounded by MAX_ONE_WAY_RESOLVES).
     // Regime changes need no budget: each link only moves forward through Tangent → Free →
     // Free on the chord → Secant, so they end after at most three per link.
@@ -2132,7 +2142,9 @@ fn free_regime(st: &Structure, l_from: f64, l_to: f64) -> Option<(bool, f64, f64
             }
             (true, l_from)
         }
-        StructureKind::Pump { .. } | StructureKind::DepthPump { .. } => return None,
+        StructureKind::Pump { .. } | StructureKind::DepthPump { .. } | StructureKind::Closed => {
+            return None;
+        }
     };
     let (q, k) = (st.free_flow(up, from_up), st.free_slope(up, from_up));
     (k > 0.0).then_some((from_up, q, k))

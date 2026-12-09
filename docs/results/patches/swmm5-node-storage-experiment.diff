@@ -1,0 +1,68 @@
+diff --git a/crates/inundate-io/src/lib.rs b/crates/inundate-io/src/lib.rs
+index 5b6baa2..ecd6776 100644
+--- a/crates/inundate-io/src/lib.rs
++++ b/crates/inundate-io/src/lib.rs
+@@ -990,13 +990,61 @@ fn build_model(mut raw: RawNetwork) -> Result<Model, ModelError> {
+     let volumes = (0..node_ids.len())
+         .map(|i| {
+             let mut parts: Vec<VolumeFn> = node_own[i].iter().cloned().collect();
++            // EXPERIMENT (not for commit): EPA SWMM node storage variants.
++            let exp_a = std::env::var("EXP_A").is_ok();
++            let exp_b = std::env::var("EXP_B").is_ok();
++            let exp_c = std::env::var("EXP_C").is_ok();
++            let invert = parts.iter().map(|p| p.bottom()).fold(f64::INFINITY, f64::min);
++            let mut crown = f64::NEG_INFINITY;
+             for k in &conduits {
++                if k.from == End::Volume(i) { crown = crown.max(k.z_from + k.section.depth()); }
++                if k.to == End::Volume(i) { crown = crown.max(k.z_to + k.section.depth()); }
++            }
++            let closed = |sec: &inundate_geom::Section| match *sec {
++                inundate_geom::Section::Circular { .. } => true,
++                inundate_geom::Section::Trapezoid { closed, .. } => closed,
++                inundate_geom::Section::Shaped(sh) => !sh.is_open(),
++            };
++            let mut frozen = 0.0;
++            let mut frozen_from = f64::INFINITY;
++            for k in &conduits {
++                let to_node_bottom = |e: End| match e { End::Volume(j) => node_own[j].iter().map(|p| p.bottom()).fold(f64::INFINITY, f64::min), End::Head(h) => h };
++                let dn_offset = exp_a && k.z_to - to_node_bottom(k.to) > 1e-6;
++                let mut up_len = if dn_offset { k.length } else { 0.5 * k.length };
++                if let Ok(f) = std::env::var("EXP_D") { if (k.length - 1554.48).abs() < 0.1 { up_len *= f.parse::<f64>().unwrap(); } }
+                 if k.from == End::Volume(i) {
+-                    parts.push(k.section.volume_fn(k.z_from, 0.5 * k.length));
++                    parts.push(k.section.volume_fn(k.z_from, up_len));
++                    if exp_b && closed(&k.section) {
++                        let d = k.section.depth();
++                        frozen += k.section.top_width(0.96 * d) * up_len;
++                        frozen_from = frozen_from.min(k.z_from + d);
++                    }
+                 }
+-                if k.to == End::Volume(i) {
++                if k.to == End::Volume(i) && !dn_offset {
+                     parts.push(k.section.volume_fn(k.z_to, 0.5 * k.length));
++                    if exp_b && closed(&k.section) {
++                        let d = k.section.depth();
++                        frozen += k.section.top_width(0.96 * d) * 0.5 * k.length;
++                        frozen_from = frozen_from.min(k.z_to + d);
++                    }
++                }
++            }
++            if exp_b && frozen > 0.0 {
++                let mut seg = vec![(frozen_from, frozen)];
++                if exp_c {
++                    let yc = crown - invert;
++                    let mut y = yc.max(frozen_from - invert + 1e-9);
++                    while y < 1.25 * yc {
++                        let f = (y - yc) / yc;
++                        let lvl = invert + y;
++                        if lvl > seg.last().unwrap().0 {
++                            seg.push((lvl, frozen * (-15.0 * f).exp()));
++                        }
++                        y += 0.025 * yc;
++                    }
++                    seg.push((invert + 1.25 * yc + 1e-9, 0.0));
+                 }
++                parts.push(VolumeFn::Hinges(inundate_geom::Hinges::new(&seg)));
+             }
+             if parts.len() == 1 {
+                 parts.pop().expect("one part")

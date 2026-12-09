@@ -358,6 +358,10 @@ pub struct StepOptions {
     pub newton: NewtonOptions,
     /// The advection scheme of 2D faces (spec 4.3).
     pub face_advection: FaceAdvection,
+    /// An optional accuracy limit on 2D faces: `(|u| + √(g h)) Δt / L ≤ wave_courant` on every
+    /// wet face, `h` its hydraulic depth (spec 4.4). Not needed for stability; for rapidly
+    /// varied flow and refinement studies at a fixed Courant number.
+    pub wave_courant: Option<f64>,
 }
 
 /// The advection scheme of 2D faces (spec 4.3).
@@ -408,6 +412,7 @@ impl Default for StepOptions {
             structure_theta: 0.5,
             g: STANDARD_GRAVITY,
             face_advection: FaceAdvection::Damped,
+            wave_courant: None,
             newton: NewtonOptions::default(),
         }
     }
@@ -1353,14 +1358,30 @@ fn inertial_damping(u: f64, area: f64, top_width: f64, g: f64) -> f64 {
 /// when nothing flows.
 #[must_use]
 pub fn stable_dt(net: &Network, state: &State, opts: &StepOptions, courant: f64) -> f64 {
-    if opts.momentum == Momentum::LocalInertial {
-        return f64::INFINITY;
-    }
     let level = |e: End| match e {
         End::Volume(i) => state.eta[i],
         End::Head(h) => h,
     };
+    let nf0 = net.conduits.len() + net.structures.len();
     let mut dt = f64::INFINITY;
+    // The optional gravity-wave limit on wet faces (spec 4.4), for every momentum model.
+    if let Some(cw) = opts.wave_courant {
+        for (k, f) in net.faces.iter().enumerate() {
+            let lev = level(f.from).max(level(f.to));
+            let (area, width) = (f.section.volume(lev), f.section.slope(lev));
+            if area > 0.0 && width > 0.0 {
+                let u = match opts.face_advection {
+                    FaceAdvection::Damped => state.q[nf0 + k] / area,
+                    FaceAdvection::StellingDuinmeijer => face_velocity(state, nf0, k, area),
+                };
+                let speed = u.abs() + (opts.g * area / width).sqrt();
+                dt = dt.min(cw * f.length / speed);
+            }
+        }
+    }
+    if opts.momentum == Momentum::LocalInertial {
+        return dt;
+    }
     for (j, k) in net.conduits.iter().enumerate() {
         let (h_from, h_to) = (level(k.from) - k.z_from, level(k.to) - k.z_to);
         let area = k.section.area(0.5 * (h_from.max(0.0) + h_to.max(0.0)));
@@ -1371,7 +1392,6 @@ pub fn stable_dt(net: &Network, state: &State, opts: &StepOptions, courant: f64)
     // Faces where advection is active, as in `step`. Explicit upwind advection
     // in 2D is bounded by the sum over each cell's outflowing faces, Δt Σ_out |u_f| / L_f
     // (spec 4.4); a single face's own number is the special case of a cell with one outflow.
-    let nf0 = net.conduits.len() + net.structures.len();
     let mut rate = vec![0.0_f64; net.volumes.len()];
     for (k, f) in net.faces.iter().enumerate() {
         let lev = level(f.from).max(level(f.to));

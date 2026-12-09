@@ -66,3 +66,40 @@ fn step_refuses_a_summed_courant_number_above_one() {
     let mut over = s;
     assert!(step(&net, &mut over, &src, 1.01 * limit, &opts).is_err());
 }
+
+#[test]
+fn wave_limit_is_off_by_default_and_bounds_still_water_when_set() {
+    // At rest nothing limits the step unless the wave limit is set.
+    let (net, s, _) = spreading(0.0);
+    let g = StepOptions::default().g;
+    assert!(stable_dt(&net, &s, &StepOptions::default(), 0.9).is_infinite());
+    for momentum in [
+        inundate_hydraulics::step::Momentum::Full,
+        inundate_hydraulics::step::Momentum::LocalInertial,
+    ] {
+        let opts = StepOptions {
+            momentum,
+            wave_courant: Some(0.5),
+            ..StepOptions::default()
+        };
+        // Flat bed 0.5 m deep: hydraulic depth 0.5 m on every face, dx = 1 m.
+        let dt = stable_dt(&net, &s, &opts, 0.9);
+        let expected = 0.5 / (g * 0.5_f64).sqrt();
+        assert!((dt - expected).abs() < 1e-12, "{momentum:?}: dt = {dt}");
+    }
+}
+
+#[test]
+fn wave_limit_adds_the_flow_speed() {
+    let u = 0.2;
+    let (net, s, _) = spreading(u);
+    let opts = StepOptions {
+        wave_courant: Some(0.5),
+        ..StepOptions::default()
+    };
+    let g = opts.g;
+    let dt = stable_dt(&net, &s, &opts, 0.9);
+    // The centre's faces carry |u| + c; the advective limit (1.125 s) is longer.
+    let expected = 0.5 / (u + (g * 0.5_f64).sqrt());
+    assert!((dt - expected).abs() < 1e-12, "dt = {dt}");
+}

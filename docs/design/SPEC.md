@@ -161,8 +161,9 @@ The default is a review decision (Section 12).
 
 The user sets the maximum step. The engine reduces it only when an explicit constraint binds: the advective Courant number under option 1, or a control-rule or structure event. Every reduction is logged with its cause. Stage 1a implements the Courant part:
 - `stable_dt` gives the largest step that keeps every wet link at or under a chosen Courant number.
+- **2D faces: the bound is per cell.** Explicit upwind advection is stable, and keeps depths non-negative, only while each cell's summed outflow stays within one cell: `Δt Σ_out |u_f| / L_f ≤ C`, summed over the cell's outflowing faces where advection is active (Zijlema 2019, eq. 38, there in 1D; D-Flow FM likewise scales its face Courant numbers by cell volume). A face's own number `|u| Δt / L` is the case of a cell with one outflow, so 1D strips are unchanged. Measured (`docs/results/stage2a-cell-courant.md`): with the per-face bound, at a nominal 0.9, the cells below the surcharging manhole of A12-010 reached a summed 1.08, because `|u| + |v|` there is 1.2 times the larger component. Undamped advection then oscillated, which the face damping had been hiding (Section 4.3).
 - `advance` steps over an interval with it and counts the reduced steps.
-- A single step that would exceed Courant number 1 under full momentum is refused, not taken.
+- A single step that would exceed Courant number 1 under full momentum, for a conduit or for any cell's summed faces, is refused, not taken.
 
 ## 5. Solvers
 
@@ -401,4 +402,5 @@ All DOIs were checked against Crossref on 2026-12-09.
 - Casulli, V. (2019). Computational grid, subgrid, and pixels. *Int. J. Numer. Meth. Fluids* 90, 140–155. doi:10.1002/fld.4715
 - Stelling, G. S., and Duinmeijer, S. P. A. (2003). A staggered conservative scheme for every Froude number in rapidly varied shallow water flows. *Int. J. Numer. Meth. Fluids* 43, 1329–1354. doi:10.1002/fld.537
 - Volp, N. D., van Prooijen, B. C., and Stelling, G. S. (2013). A finite volume approach for shallow water flow accounting for high-resolution bathymetry and roughness data. *Water Resour. Res.* 49, 4126–4135. doi:10.1002/wrcr.20324
+- Zijlema, M. (2019). The role of the Rankine–Hugoniot relations in staggered finite difference schemes for the shallow water equations. *Computers & Fluids* 192, 104274. doi:10.1016/j.compfluid.2019.104274
 - Rossman, L. A. (2017). *Storm Water Management Model Reference Manual Volume II – Hydraulics.* EPA/600/R-17/111.

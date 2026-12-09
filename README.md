@@ -1,6 +1,6 @@
 # Inundate
 
-**An open, fast, verified engine for urban drainage and flood modelling: pipe networks (1D) and overland flow (2D) solved together.**
+**An open, verified engine for urban drainage and flood modelling: pipe networks (1D) and overland flow (2D) solved together.**
 
 > **Status: Stages 1a, 2a (first part) and 2b (first part) under review; Stage 1b in progress.** What exists:
 > - volume functions and the nested Newton water-level solver;
@@ -18,7 +18,7 @@
 - **SWMM-compatible.** Reads EPA SWMM 5 input files, and is held to EPA SWMM's results by parity tests wherever the physics is the same.
 - **1D and 2D in one solve.** Pipes, manholes, storage, structures and the 2D surface share one mass-conservative system at every time step. There is no separate exchange step.
 - **Large, stable time steps.** Semi-implicit and implicit methods, chosen so that the gravity-wave time-step limit of explicit schemes does not apply.
-- **Verified, not just tested.** Every change must pass the analytic and parity cases of [Benchmark1D2D](https://github.com/scott-jeffers/benchmark1d2d). Core numerical properties (mass conservation, positive depths, well-posed iterations) are proved in Lean 4, where a proof is practical.
+- **Verified, not just tested.** Every change must pass the analytic and parity cases of [Benchmark1D2D](https://github.com/scott-jeffers/benchmark1d2d). Core numerical properties (mass conservation, positive depths, well-posed iterations) are to be proved in Lean 4 where a proof is practical; none is proved yet (design spec Section 10).
 - **Open.** Dual-licensed MIT / Apache-2.0, with no contributor licence agreement.
 
 ## Roadmap

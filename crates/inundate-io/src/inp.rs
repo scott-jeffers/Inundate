@@ -18,7 +18,7 @@ use super::{
     Model, ModelError, Outside, RawConduit, RawInflow, RawJunction, RawNetwork, RawOutfall,
     SEGMENT_MARK, build_model,
 };
-use inundate_geom::Section;
+use inundate_geom::{Section, Shape, ShapeKind};
 use inundate_hydraulics::step::{
     End, State, StepOptions, Structure, StructureKind, stable_dt, step,
 };
@@ -459,13 +459,50 @@ pub fn parse_inp(text: &str, max_segment: Option<f64>) -> Result<InpModel, Model
     let mut xsec: HashMap<String, Section> = HashMap::new();
     for r in rows("XSECTIONS", 6)? {
         let shape = r[1].to_ascii_uppercase();
-        let g: Vec<f64> = (2..6).map(|i| opt_num(&r, i).unwrap_or(0.0)).collect();
+        if matches!(
+            shape.as_str(),
+            "CUSTOM" | "IRREGULAR" | "STREET" | "FORCE_MAIN"
+        ) {
+            return Err(bad(format!(
+                "link {}: shape {shape} is not supported yet",
+                r[0]
+            )));
+        }
+        // EPA SWMM (link.c, link_readXsectParams): four numeric geometry fields, then barrels
+        // and a culvert code.
+        let g = [
+            num(&r, 2, "geometry")?,
+            num(&r, 3, "geometry")?,
+            num(&r, 4, "geometry")?,
+            num(&r, 5, "geometry")?,
+        ];
         if opt_num(&r, 6).is_some_and(|b| b != 1.0) {
             return Err(bad(format!(
                 "link {}: multiple barrels are not supported yet",
                 r[0]
             )));
         }
+        if opt_num(&r, 7).is_some_and(|c| c != 0.0) {
+            return Err(bad(format!(
+                "link {}: culvert inlet control (code {}) is not supported yet",
+                r[0], r[7]
+            )));
+        }
+        let shaped = |s: Result<Shape, String>| {
+            s.map(Section::Shaped)
+                .map_err(|e| bad(format!("link {}: {e}", r[0])))
+        };
+        // HORIZ_ELLIPSE, VERT_ELLIPSE, ARCH (xsect.c, xsect_setParams): a zero width makes the
+        // first field the standard size code; otherwise a positive third field is one.
+        let sized = |kind: ShapeKind| -> Result<Section, ModelError> {
+            let code = if g[1] == 0.0 { g[0] } else { g[2] };
+            if code > 0.0 {
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                shaped(Shape::standard_size(kind, code.floor() as usize))
+            } else {
+                shaped(Shape::ellipse_or_arch(kind, g[0] * len, g[1] * len))
+            }
+        };
         let sec = match shape.as_str() {
             "CIRCULAR" => Section::circular(g[0] * len),
             "TRAPEZOIDAL" => Section::Trapezoid {
@@ -475,16 +512,50 @@ pub fn parse_inp(text: &str, max_segment: Option<f64>) -> Result<InpModel, Model
                 depth: g[0] * len,
                 closed: false,
             },
-            "RECT_OPEN" | "RECT_CLOSED" => Section::Trapezoid {
-                bottom: g[1] * len,
-                left: 0.0,
-                right: 0.0,
+            "RECT_OPEN" | "RECT_CLOSED" => {
+                if shape == "RECT_OPEN" && g[2] != 0.0 {
+                    return Err(bad(format!(
+                        "link {}: RECT_OPEN with sides left out of the perimeter is not supported yet",
+                        r[0]
+                    )));
+                }
+                Section::Trapezoid {
+                    bottom: g[1] * len,
+                    left: 0.0,
+                    right: 0.0,
+                    depth: g[0] * len,
+                    closed: shape == "RECT_CLOSED",
+                }
+            }
+            // A triangle is a trapezoid with no bottom: full height, top width.
+            "TRIANGULAR" => Section::Trapezoid {
+                bottom: 0.0,
+                left: 0.5 * g[1] / g[0],
+                right: 0.5 * g[1] / g[0],
                 depth: g[0] * len,
-                closed: shape == "RECT_CLOSED",
+                closed: false,
             },
+            "RECT_TRIANGULAR" => {
+                shaped(Shape::rect_triangular(g[0] * len, g[1] * len, g[2] * len))?
+            }
+            "RECT_ROUND" => shaped(Shape::rect_round(g[0] * len, g[1] * len, g[2] * len))?,
+            "MODBASKETHANDLE" => shaped(Shape::mod_basket(g[0] * len, g[1] * len, g[2] * len))?,
+            "FILLED_CIRCULAR" => shaped(Shape::filled_circular(g[0] * len, g[1] * len))?,
+            "PARABOLIC" => shaped(Shape::parabolic(g[0] * len, g[1] * len))?,
+            "POWER" => shaped(Shape::power(g[0] * len, g[1] * len, g[2]))?,
+            "EGG" => shaped(Shape::tabulated(ShapeKind::Egg, g[0] * len))?,
+            "HORSESHOE" => shaped(Shape::tabulated(ShapeKind::Horseshoe, g[0] * len))?,
+            "GOTHIC" => shaped(Shape::tabulated(ShapeKind::Gothic, g[0] * len))?,
+            "CATENARY" => shaped(Shape::tabulated(ShapeKind::Catenary, g[0] * len))?,
+            "SEMIELLIPTICAL" => shaped(Shape::tabulated(ShapeKind::SemiElliptical, g[0] * len))?,
+            "BASKETHANDLE" => shaped(Shape::tabulated(ShapeKind::BasketHandle, g[0] * len))?,
+            "SEMICIRCULAR" => shaped(Shape::tabulated(ShapeKind::SemiCircular, g[0] * len))?,
+            "HORIZ_ELLIPSE" => sized(ShapeKind::HorizEllipse)?,
+            "VERT_ELLIPSE" => sized(ShapeKind::VertEllipse)?,
+            "ARCH" => sized(ShapeKind::Arch)?,
             s => {
                 return Err(bad(format!(
-                    "link {}: shape {s} is not supported yet",
+                    "link {}: shape {s} is not an EPA SWMM shape",
                     r[0]
                 )));
             }
@@ -958,6 +1029,62 @@ J1 0 0
         assert_eq!(csv.lines().filter(|l| l.contains(",link,")).count(), 8 * 2);
     }
 
+    /// Every EPA SWMM shape with a closed form or a table (design spec 3.3) is read, in the
+    /// file's units; standard ellipse and arch sizes come from EPA SWMM's size codes.
+    #[test]
+    fn reads_every_closed_and_tabulated_shape() {
+        for (xs, depth_ft) in [
+            ("C2 TRIANGULAR 3 4 0 0 1", 3.0),
+            ("C2 RECT_TRIANGULAR 3 4 1 0 1", 3.0),
+            ("C2 RECT_ROUND 3 4 2.5 0 1", 3.0),
+            ("C2 MODBASKETHANDLE 3 2 0 0 1", 3.0),
+            ("C2 FILLED_CIRCULAR 3 0.5 0 0 1", 2.5),
+            ("C2 PARABOLIC 3 4 0 0 1", 3.0),
+            ("C2 POWER 3 4 2 0 1", 3.0),
+            ("C2 EGG 3 0 0 0 1", 3.0),
+            ("C2 HORSESHOE 3 0 0 0 1", 3.0),
+            ("C2 GOTHIC 3 0 0 0 1", 3.0),
+            ("C2 CATENARY 3 0 0 0 1", 3.0),
+            ("C2 SEMIELLIPTICAL 3 0 0 0 1", 3.0),
+            ("C2 BASKETHANDLE 3 0 0 0 1", 3.0),
+            ("C2 SEMICIRCULAR 3 0 0 0 1", 3.0),
+            ("C2 HORIZ_ELLIPSE 3 4.6 0 0 1", 3.0),
+            ("C2 VERT_ELLIPSE 4.6 3 0 0 1", 4.6),
+            ("C2 ARCH 3 4 0 0 1", 3.0),
+            // Size code 5 (minor axis 27 in) by a zero width, and by the third field.
+            ("C2 HORIZ_ELLIPSE 5 0 0 0 1", 27.0 / 12.0),
+            ("C2 HORIZ_ELLIPSE 1 1 5 0 1", 27.0 / 12.0),
+            ("C2 ARCH 1 0 0 0 1", 11.0 / 12.0),
+        ] {
+            let text = TWO_PIPES.replace("C2 TRAPEZOIDAL 3 4 1 1 1", xs);
+            let mut im = parse_inp(&text, None).unwrap_or_else(|e| panic!("{xs}: {e:?}"));
+            let c2 = im.model.net.conduits.last().expect("C2").section;
+            assert!(
+                (c2.depth() - depth_ft * FT).abs() < 1e-12,
+                "{xs}: {}",
+                c2.depth()
+            );
+            let mut s = im.model.initial_state();
+            let (_, sum) = simulate_inp(&mut im, &mut s, 20.0, 0.9).expect("runs");
+            assert!(sum.mass_error < 1e-6, "{xs}: {sum:?}");
+        }
+        // Errors are refused with the link's name, never a panic.
+        for xs in [
+            "C2 RECT_TRIANGULAR 3 4 4 0 1",
+            "C2 FILLED_CIRCULAR 3 3 0 0 1",
+            "C2 ARCH 200 0 0 0 1",
+            "C2 RECT_ROUND 1 4 0 0 1",
+        ] {
+            let text = TWO_PIPES.replace("C2 TRAPEZOIDAL 3 4 1 1 1", xs);
+            assert!(
+                matches!(parse_inp(&text, None), Err(ModelError::Unsupported(m)) if m.contains("C2")),
+                "{xs}"
+            );
+        }
+        let text = TWO_PIPES.replace("C2 TRAPEZOIDAL 3 4 1 1 1", "C2 EGG 3 x 0 0 1");
+        assert!(matches!(parse_inp(&text, None), Err(ModelError::Parse(_))));
+    }
+
     /// Dates as EPA SWMM 5.2 reads them (`datetime.c`, `datetime_strToDate`, month-day-year).
     #[test]
     fn dates_are_read_as_epa_swmm_reads_them() {
@@ -1021,7 +1148,11 @@ J1 0 0
             ("[COORDINATES]", "[SUBCATCHMENTS]"),
             ("HEAD_TOLERANCE 0.005", "WIDGETS 1"),
             ("FLOW_ROUTING DYNWAVE", "FLOW_ROUTING KINWAVE"),
-            ("C2 TRAPEZOIDAL 3 4 1 1 1", "C2 EGG 3 0 0 0 1"),
+            ("C2 TRAPEZOIDAL 3 4 1 1 1", "C2 CUSTOM 3 SC 0 0 1"),
+            ("C2 TRAPEZOIDAL 3 4 1 1 1", "C2 FORCE_MAIN 3 120 0 0 1"),
+            ("C2 TRAPEZOIDAL 3 4 1 1 1", "C2 TRAPEZOIDAL 3 4 1 1 1 2"),
+            ("C2 TRAPEZOIDAL 3 4 1 1 1", "C2 RECT_OPEN 3 4 1 0 1"),
+            ("C2 TRAPEZOIDAL 3 4 1 1 1", "C2 WIDGET 3 4 1 0 1"),
             ("O1 98 FREE NO", "O1 98 TIDAL T1 NO"),
             ("TS 0 0", "TS FILE ts.dat"),
         ] {

@@ -12,6 +12,11 @@
 
 use std::f64::consts::PI;
 
+mod shape;
+mod swmm_tables;
+
+pub use shape::{Shape, ShapeKind, ShapedVolume};
+
 /// A volume function with its convex split `V = P − Q`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum VolumeFn {
@@ -24,6 +29,9 @@ pub enum VolumeFn {
     /// A trapezoidal (or rectangular) conduit segment, closed at its full depth as EPA SWMM
     /// treats a full open channel. Convex up to full; `Q ≠ 0` above.
     Trapezoid(Trapezoid),
+    /// A conduit segment of any other EPA SWMM shape ([`Shape`]), closed at full depth, with
+    /// the Jordan split of its width. `Q ≠ 0` wherever the width falls, and above full.
+    Shaped(ShapedVolume),
     /// The sum of several volume functions, for example a manhole shaft plus the pipe ends.
     Sum(Vec<VolumeFn>),
 }
@@ -37,6 +45,7 @@ impl VolumeFn {
             Self::Pixels(s) => s.bottom(),
             Self::Circular(s) => s.invert,
             Self::Trapezoid(s) => s.invert,
+            Self::Shaped(s) => s.invert,
             Self::Sum(v) => v.iter().map(Self::bottom).fold(f64::INFINITY, f64::min),
         }
     }
@@ -49,6 +58,7 @@ impl VolumeFn {
             Self::Pixels(s) => s.volume(eta),
             Self::Circular(s) => s.p(eta),
             Self::Trapezoid(s) => s.p(eta),
+            Self::Shaped(s) => s.p(eta),
             Self::Sum(v) => v.iter().map(|f| f.p(eta)).sum(),
         }
     }
@@ -60,6 +70,7 @@ impl VolumeFn {
             Self::Prismatic(_) | Self::Pixels(_) => 0.0,
             Self::Circular(s) => s.q(eta),
             Self::Trapezoid(s) => s.q(eta),
+            Self::Shaped(s) => s.q(eta),
             Self::Sum(v) => v.iter().map(|f| f.q(eta)).sum(),
         }
     }
@@ -72,6 +83,7 @@ impl VolumeFn {
             Self::Pixels(s) => s.slope(eta),
             Self::Circular(s) => s.p_slope(eta),
             Self::Trapezoid(s) => s.p_slope(eta),
+            Self::Shaped(s) => s.p_slope(eta),
             Self::Sum(v) => v.iter().map(|f| f.p_slope(eta)).sum(),
         }
     }
@@ -83,6 +95,7 @@ impl VolumeFn {
             Self::Prismatic(_) | Self::Pixels(_) => 0.0,
             Self::Circular(s) => s.q_slope(eta),
             Self::Trapezoid(s) => s.q_slope(eta),
+            Self::Shaped(s) => s.q_slope(eta),
             Self::Sum(v) => v.iter().map(|f| f.q_slope(eta)).sum(),
         }
     }
@@ -95,6 +108,7 @@ impl VolumeFn {
             Self::Pixels(s) => s.volume(eta),
             Self::Circular(s) => s.volume(eta),
             Self::Trapezoid(s) => s.volume(eta),
+            Self::Shaped(s) => s.volume(eta),
             Self::Sum(v) => v.iter().map(|f| f.volume(eta)).sum(),
         }
     }
@@ -107,6 +121,7 @@ impl VolumeFn {
             Self::Pixels(s) => s.slope(eta),
             Self::Circular(s) => s.surface_width(eta) * s.length,
             Self::Trapezoid(s) => s.section.top_width(eta - s.invert) * s.length,
+            Self::Shaped(s) => s.slope(eta),
             Self::Sum(v) => v.iter().map(|f| f.slope(eta)).sum(),
         }
     }
@@ -116,7 +131,7 @@ impl VolumeFn {
     pub fn is_convex(&self) -> bool {
         match self {
             Self::Prismatic(_) | Self::Pixels(_) => true,
-            Self::Circular(_) | Self::Trapezoid(_) => false,
+            Self::Circular(_) | Self::Trapezoid(_) | Self::Shaped(_) => false,
             Self::Sum(v) => v.iter().all(Self::is_convex),
         }
     }
@@ -315,9 +330,10 @@ impl Circular {
     }
 }
 
-/// A conduit cross-section (EPA SWMM `[XSECTIONS]` shapes `CIRCULAR`, `TRAPEZOIDAL`,
-/// `RECT_OPEN`, `RECT_CLOSED`). Depth `h` is measured from the invert; every function clamps
-/// `h` to `[0, depth]`, so a full section behaves as closed.
+/// A conduit cross-section: EPA SWMM's `[XSECTIONS]` shapes `CIRCULAR`, `TRAPEZOIDAL`,
+/// `RECT_OPEN`, `RECT_CLOSED` and `TRIANGULAR` (a trapezoid with no bottom), and every other
+/// closed or open SWMM shape as a [`Shape`]. Depth `h` is measured from the invert; every
+/// function clamps `h` to `[0, depth]`, so a full section behaves as closed.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Section {
     /// Circle of diameter `d`.
@@ -340,6 +356,8 @@ pub enum Section {
         /// Whether the section has a lid (`RECT_CLOSED`).
         closed: bool,
     },
+    /// Any other EPA SWMM shape (design spec 3.3).
+    Shaped(Shape),
 }
 
 impl Section {
@@ -367,6 +385,7 @@ impl Section {
                     && right >= 0.0
                     && (bottom > 0.0 || left + right > 0.0)
             }
+            Self::Shaped(s) => s.depth() > 0.0 && s.full_area() > 0.0,
         }
     }
 
@@ -376,6 +395,7 @@ impl Section {
         match *self {
             Self::Circular { d } => d,
             Self::Trapezoid { depth, .. } => depth,
+            Self::Shaped(s) => s.depth(),
         }
     }
 
@@ -394,6 +414,7 @@ impl Section {
                 let h = h.clamp(0.0, depth);
                 h * (bottom + 0.5 * (left + right) * h)
             }
+            Self::Shaped(s) => s.area(h),
         }
     }
 
@@ -421,6 +442,7 @@ impl Section {
                 };
                 bottom + sides + lid
             }
+            Self::Shaped(s) => s.perimeter(h),
         }
     }
 
@@ -448,6 +470,7 @@ impl Section {
                     bottom + (left + right) * h
                 }
             }
+            Self::Shaped(s) => s.top_width(h),
         }
     }
 
@@ -458,6 +481,7 @@ impl Section {
         match *self {
             Self::Circular { d } => VolumeFn::Circular(Circular::new(invert, d, length)),
             Self::Trapezoid { .. } => VolumeFn::Trapezoid(Trapezoid::new(invert, *self, length)),
+            Self::Shaped(s) => s.volume_fn(invert, length),
         }
     }
 }

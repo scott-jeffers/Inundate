@@ -1,0 +1,44 @@
+# Install as .github/workflows/ci.yml. (The app that authored this repo cannot write workflow files.)
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.97"
+          components: rustfmt, clippy
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
+      - run: cargo test --workspace --release
+  benchmark1d2d:
+    # Scores Inundate on the Benchmark1D2D cases it supports with Benchmark1D2D's own scorer.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: scott-jeffers/benchmark1d2d
+          path: benchmark1d2d
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.97"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -e ./benchmark1d2d
+      # SKIP_SLOW leaves out EA Test 4 (80,000 cells, several minutes); run it locally or on
+      # a schedule.
+      - run: SKIP_SLOW=1 scripts/score_benchmark1d2d.sh benchmark1d2d target/benchmark1d2d | tee score.log

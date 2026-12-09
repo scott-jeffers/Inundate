@@ -415,7 +415,8 @@ pub struct StepReport {
     pub boundary_outflow: f64,
     /// `ΣV(η^{n+1}) − ΣV(η^n) − Δt ΣP − boundary_inflow`, m³: the step's mass error.
     pub mass_error: f64,
-    /// Largest advective Courant number `|u| Δt / L` over the links at time `n`.
+    /// Largest advective Courant number at time `n`: `|u| Δt / L` per conduit, and for 2D
+    /// faces the sum over each cell's outflowing faces (spec 4.4).
     pub max_courant: f64,
     /// Links whose explicit flux the outflow limiter scaled down this step.
     pub limited_links: usize,
@@ -490,6 +491,8 @@ pub fn step(
         .chain(net.faces.iter().map(|f| (f.from, f.to)))
         .collect();
     let mut max_courant: f64 = 0.0;
+    // Summed advective Courant number of each volume's outflowing faces (spec 4.4).
+    let mut cell_courant = vec![0.0_f64; nv];
     for (j, k) in net.conduits.iter().enumerate() {
         let (eta_f, eta_t) = (level(k.from), level(k.to));
         let q = state.q[j];
@@ -572,6 +575,9 @@ pub fn step(
         let sigma = inertial_damping(u, area, width, g);
         if opts.momentum == Momentum::Full && sigma > 0.0 {
             max_courant = max_courant.max(u.abs() * dt / f.length);
+            if let End::Volume(i) = if q > 0.0 { f.from } else { f.to } {
+                cell_courant[i] += u.abs() * dt / f.length;
+            }
             // Momentum-conservative upwind advection along the face normal (spec 4.3): the
             // difference of cell-centre fluxes Q̄ u, with Q̄ the mean of a cell's two faces on
             // this axis and u from the upwind one. For steady flow (equal discharges) this is
@@ -599,6 +605,8 @@ pub fn step(
     }
 
     // Explicit advection is stable only for |u| Δt / L ≤ 1 (spec 4.3, option 1).
+    // In 2D the bound is on the sum over a cell's outflowing faces (spec 4.4).
+    max_courant = cell_courant.iter().fold(max_courant, |m, &c| m.max(c));
     if opts.momentum == Momentum::Full && max_courant > 1.0 {
         return Err(SolveError::BadInput(format!(
             "advective Courant number {max_courant:.3} exceeds 1: reduce dt (spec 4.4)"
@@ -1254,14 +1262,25 @@ pub fn stable_dt(net: &Network, state: &State, opts: &StepOptions, courant: f64)
             dt = dt.min(courant * k.length * area / state.q[j].abs());
         }
     }
-    // Faces where advection is active (wet, Fr < 1), as in `step`.
+    // Faces where advection is active (wet, Fr < 1), as in `step`. Explicit upwind advection
+    // in 2D is bounded by the sum over each cell's outflowing faces, Δt Σ_out |u_f| / L_f
+    // (spec 4.4); a single face's own number is the special case of a cell with one outflow.
     let nf0 = net.conduits.len() + net.structures.len();
+    let mut rate = vec![0.0_f64; net.volumes.len()];
     for (k, f) in net.faces.iter().enumerate() {
         let lev = level(f.from).max(level(f.to));
         let (area, width) = (f.section.volume(lev), f.section.slope(lev));
         let q = state.q[nf0 + k];
         if area > 0.0 && q != 0.0 && inertial_damping(q / area, area, width, opts.g) > 0.0 {
+            if let End::Volume(i) = if q > 0.0 { f.from } else { f.to } {
+                rate[i] += q.abs() / (area * f.length);
+            }
             dt = dt.min(courant * f.length * area / q.abs());
+        }
+    }
+    for r in rate {
+        if r > 0.0 {
+            dt = dt.min(courant / r);
         }
     }
     dt

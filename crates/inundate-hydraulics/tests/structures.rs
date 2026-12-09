@@ -450,6 +450,7 @@ fn free_outlet_into_nearly_empty_volume_keeps_to_its_rating() {
         let mut s = State {
             eta: vec![0.01, eta_b],
             q: vec![0.0],
+            face_area: Vec::new(),
         };
         let r = step(&net, &mut s, &[0.0, 0.0], dt, &StepOptions::default()).expect("steps");
         let moved = net.volumes[0].volume(0.01) - net.volumes[0].volume(s.eta[0]);
@@ -489,6 +490,7 @@ fn free_exchange_never_pushes_water_uphill() {
         let mut s = State {
             eta: vec![2.0, -1e-9],
             q: vec![0.0],
+            face_area: Vec::new(),
         };
         let r = step(&net, &mut s, &[0.0, 0.0], dt, &StepOptions::default()).expect("steps");
         assert!(
@@ -531,6 +533,7 @@ fn outlet_to_a_fixed_head_never_drains_below_its_control_level() {
         let mut s = State {
             eta: vec![eta0],
             q: vec![0.0],
+            face_area: Vec::new(),
         };
         step(&net, &mut s, &[0.0], dt, &StepOptions::default())
             .unwrap_or_else(|e| panic!("case {case}: {e}"));
@@ -590,6 +593,7 @@ fn structures_keep_to_their_law_and_never_push_water_uphill() {
         let mut s = State {
             eta: eta0.clone(),
             q: vec![0.0],
+            face_area: Vec::new(),
         };
         let r = step(&net, &mut s, &[0.0, 0.0], dt, &StepOptions::default())
             .unwrap_or_else(|e| panic!("case {case}: {e}"));

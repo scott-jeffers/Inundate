@@ -143,6 +143,23 @@ struct RawInflow {
     q: Option<f64>,
     /// Or a hydrograph: `[t, Q]` points, linear between them, held at the ends.
     series: Option<Vec<[f64; 2]>>,
+    /// What the hydrograph gives outside its time range. Not read from `network.json`, whose
+    /// hydrographs are held at their ends; the `.inp` reader sets zero, as EPA SWMM does.
+    #[serde(skip)]
+    outside: Outside,
+}
+
+/// A node's hydrograph: the node, its `(t, Q)` points, and what it gives outside them.
+pub type NodeHydrograph = (usize, Vec<(f64, f64)>, Outside);
+
+/// What a hydrograph gives outside its time range.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Outside {
+    /// Its first and last values (Benchmark1D2D's `network.json`).
+    #[default]
+    Hold,
+    /// Zero (EPA SWMM's external inflows: `table_tseriesLookup` with `extend` FALSE).
+    Zero,
 }
 
 /// How an outfall sets its level.
@@ -190,8 +207,9 @@ pub struct Model {
     pub outfalls: Vec<Outfall>,
     /// Constant point inflow per node, m³/s.
     pub sources: Vec<f64>,
-    /// Hydrographs: a node and its `(t, Q)` points (added to `sources`).
-    pub hydrographs: Vec<(usize, Vec<(f64, f64)>)>,
+    /// Hydrographs: a node, its `(t, Q)` points and what it gives outside them (added to
+    /// `sources`).
+    pub hydrographs: Vec<NodeHydrograph>,
     /// Simulation length from the file, s.
     pub duration_s: Option<f64>,
 }
@@ -548,7 +566,7 @@ fn build_model(mut raw: RawNetwork) -> Result<Model, ModelError> {
                         f.node
                     ));
                 }
-                hydrographs.push((i, pts));
+                hydrographs.push((i, pts, f.outside));
             }
             _ => {
                 return bad(format!(
@@ -605,6 +623,25 @@ pub fn series_mean(pts: &[(f64, f64)], t0: f64, t1: f64) -> f64 {
         .map(|w| 0.5 * (at(w[0]) + at(w[1])) * (w[1] - w[0]))
         .sum();
     area / (t1 - t0)
+}
+
+/// Mean over `[t0, t1]` of the piecewise-linear series `pts`, taken as zero outside its time
+/// range (EPA SWMM's external inflows), exactly. With `t1 ≤ t0`, the value at `t0`.
+#[must_use]
+pub fn series_mean_within(pts: &[(f64, f64)], t0: f64, t1: f64) -> f64 {
+    let (first, last) = (pts[0].0, pts[pts.len() - 1].0);
+    if t1 <= t0 {
+        return if (first..=last).contains(&t0) {
+            series_mean(pts, t0, t0)
+        } else {
+            0.0
+        };
+    }
+    let (a, b) = (t0.max(first), t1.min(last));
+    if b <= a {
+        return 0.0;
+    }
+    series_mean(pts, a, b) * (b - a) / (t1 - t0)
 }
 
 impl Model {
@@ -674,8 +711,11 @@ impl Model {
     #[must_use]
     pub fn sources_over(&self, t0: f64, t1: f64) -> Vec<f64> {
         let mut s = self.sources.clone();
-        for (i, pts) in &self.hydrographs {
-            s[*i] += series_mean(pts, t0, t1);
+        for (i, pts, outside) in &self.hydrographs {
+            s[*i] += match outside {
+                Outside::Hold => series_mean(pts, t0, t1),
+                Outside::Zero => series_mean_within(pts, t0, t1),
+            };
         }
         s
     }

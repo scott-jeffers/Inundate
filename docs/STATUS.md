@@ -14,9 +14,9 @@ Experiments, not for merge: `experiment/normal-flow-limit`, `experiment/stelling
 
 | Result | Cases |
 | :--- | :--- |
-| Pass | A1D-001…005, A2A-001, A2A-010, A12-010, A12-011, A12-012, A1F-001, A1F-043, A2C-EA4 |
-| Accurate, not verified (convergence) | A1F-040 (fails; face damping) |
-| Fail | B-EXTRAN-001 (parity with SWMM 5.2.4), A1F-010 (dry-bed dam break) |
+| Pass | A1D-001…005, A2A-001, A2A-010, A12-010, A12-011, A12-012, A1F-001, A1F-040, A1F-043, A2C-EA4 |
+| Accurate, not verified (convergence) | A1F-010 (dry-bed dam break: order 0.79, interval 0.72 to 0.86 against 0.8) |
+| Fail | B-EXTRAN-001 (parity with SWMM 5.2.4) |
 | Not run | A12-001 (needs the rig model), EA tests 1, 2 and 5 (terrain to fetch), field cases |
 
 benchmark1d2d#20 (merged) fixed a scorer bug that hid exchange flows (A12-010 needs it). benchmark1d2d#22 states A2A-010's outlet depth exactly (0.748324 m, issue #21); with it A2A-010 converges at order 1.01 and is in the gate.
@@ -25,10 +25,10 @@ The gate is `scripts/check_scorecards.py`, run at the end of `scripts/score_benc
 
 ## Open technical questions, in priority order
 
-1. **2D advection.** The damped face scheme leaves an O(1) error in subcritical accelerating flow (A1F-040). Every consistent undamped form tried makes the near-critical sheet below a surcharging manhole oscillate (A12-010), and the dry-bed front lags (A1F-010). See `results/stage2a-1d-cases.md` and `results/experiment-stelling-duinmeijer.md`.
-2. **SWMM parity.** One link per long, steep conduit with mean-depth areas oscillates and admits a second state; splitting fixes it but cannot match SWMM's numerical diffusion. Decide what parity means for Inundate (`results/stage1b-extran.md`).
-3. **θ < 1** remains behind `experimental_theta`.
+1. **2D advection (decided 2026-12-09).** Stelling–Duinmeijer, with the cross terms, is the default for 2D faces (`results/stage2a-sd-default.md`); `--damped-advection` keeps the former scheme. A12-010's oscillation was the per-face Courant limit (`results/stage2a-cell-courant.md`). Open: A1F-010's convergence verdict.
+2. **SWMM parity (decided 2026-12-09).** Conduits are split at 150 m by default (`results/stage1b-extran.md`). Next: a swmm5 compatibility mode with SWMM's one link per conduit and its rules.
+3. **θ < 1 (decided 2026-12-09).** To become a supported option (0.55 to 1, default 1), with time-refinement evidence; until then behind `experimental_theta`.
 
 ## Owner actions
 
-- Decide the three questions above.
+- None open from the three questions above; see the open pull requests.

@@ -51,14 +51,14 @@ fn main() {
             q: vec![0.0; net.links()],
             face_area: Vec::new(),
         };
-        // `--stelling-duinmeijer` as the second argument selects that face advection.
-        let sd = std::env::args().nth(2).as_deref() == Some("--stelling-duinmeijer");
+        // `--damped-advection` as the second argument selects the damped face advection.
+        let damped = std::env::args().nth(2).as_deref() == Some("--damped-advection");
         let opts = StepOptions {
             g,
-            face_advection: if sd {
-                FaceAdvection::StellingDuinmeijer
-            } else {
+            face_advection: if damped {
                 FaceAdvection::Damped
+            } else {
+                FaceAdvection::StellingDuinmeijer
             },
             ..StepOptions::default()
         };

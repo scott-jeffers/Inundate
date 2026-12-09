@@ -552,12 +552,14 @@ pub struct StepOptions {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum FaceAdvection {
     /// Momentum-conservative upwind flux difference on the discharge, with SWMM's partial
-    /// damping between Froude 1/2 and 1 and no advection at or above 1 (Stage 2a).
-    #[default]
+    /// damping between Froude 1/2 and 1 and no advection at or above 1, and no cross terms
+    /// (Stage 2a; the default until the Stelling–Duinmeijer scheme replaced it).
     Damped,
     /// Stelling & Duinmeijer (2003), in full: the face velocity is the momentum unknown, the
     /// momentum flux is divided by the mean cross-section of the two cells, and advection is
-    /// active at every Froude number on faces deeper than [`SD_FILM_DEPTH`].
+    /// active at every Froude number on faces deeper than [`SD_FILM_DEPTH`], with the cross
+    /// terms. The default (spec 4.3).
+    #[default]
     StellingDuinmeijer,
 }
 
@@ -595,7 +597,7 @@ impl Default for StepOptions {
             conduit_damping: true,
             structure_theta: 0.5,
             g: STANDARD_GRAVITY,
-            face_advection: FaceAdvection::Damped,
+            face_advection: FaceAdvection::StellingDuinmeijer,
             wave_courant: None,
             newton: NewtonOptions::default(),
         }

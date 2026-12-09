@@ -2,10 +2,10 @@
 //!
 //! ```text
 //! inundate run <network.json | model.inp> [--duration S] [--dt-max S] [--courant C]
-//!                             [--local-inertial] [--stelling-duinmeijer] [--wave-courant C]
+//!                             [--local-inertial] [--damped-advection] [--wave-courant C]
 //!                             [--max-segment M|none] [--out results.csv]
 //! inundate couple <coupling.json> [--dt-max S] [--courant C] [--local-inertial]
-//!                             [--stelling-duinmeijer] [--wave-courant C] [--out results.csv]
+//!                             [--damped-advection] [--wave-courant C] [--out results.csv]
 //! ```
 //!
 //! `--max-segment` (default 150 m) splits longer conduits into equal segments (spec 3.1);
@@ -24,8 +24,8 @@ use inundate_io::{DEFAULT_MAX_SEGMENT_M, parse_network_with, results_csv, simula
 use std::process::ExitCode;
 
 const USAGE: &str = "usage: inundate run <network.json | model.inp> [--duration S] \
-[--dt-max S] [--courant C] [--local-inertial] [--stelling-duinmeijer] [--wave-courant C] [--max-segment M|none] [--out results.csv]\n       inundate couple <coupling.json> \
-[--dt-max S] [--courant C] [--local-inertial] [--stelling-duinmeijer] [--wave-courant C] [--out results.csv]";
+[--dt-max S] [--courant C] [--local-inertial] [--damped-advection] [--wave-courant C] [--max-segment M|none] [--out results.csv]\n       inundate couple <coupling.json> \
+[--dt-max S] [--courant C] [--local-inertial] [--damped-advection] [--wave-courant C] [--out results.csv]";
 
 struct Args {
     coupled: bool,
@@ -34,7 +34,7 @@ struct Args {
     dt_max: f64,
     courant: f64,
     local_inertial: bool,
-    stelling: bool,
+    damped: bool,
     wave_courant: Option<f64>,
     max_segment: Option<f64>,
     out: Option<String>,
@@ -54,7 +54,7 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
         dt_max: 10.0,
         courant: 0.9,
         local_inertial: false,
-        stelling: false,
+        damped: false,
         wave_courant: None,
         max_segment: Some(DEFAULT_MAX_SEGMENT_M),
         out: None,
@@ -70,7 +70,9 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
             "--dt-max" => a.dt_max = num(it.next(), "--dt-max")?,
             "--courant" => a.courant = num(it.next(), "--courant")?,
             "--local-inertial" => a.local_inertial = true,
-            "--stelling-duinmeijer" => a.stelling = true,
+            "--damped-advection" => a.damped = true,
+            // The default since spec 4.3 adopted it; still accepted.
+            "--stelling-duinmeijer" => a.damped = false,
             "--wave-courant" => a.wave_courant = Some(num(it.next(), "--wave-courant")?),
             "--max-segment" => {
                 let v = it.next();
@@ -94,10 +96,10 @@ fn options(a: &Args) -> StepOptions {
         } else {
             Momentum::Full
         },
-        face_advection: if a.stelling {
-            FaceAdvection::StellingDuinmeijer
-        } else {
+        face_advection: if a.damped {
             FaceAdvection::Damped
+        } else {
+            FaceAdvection::StellingDuinmeijer
         },
         wave_courant: a.wave_courant,
         ..StepOptions::default()

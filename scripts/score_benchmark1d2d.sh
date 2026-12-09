@@ -3,7 +3,7 @@
 # Benchmark1D2D's own scorer, and ends with the gate (scripts/check_scorecards.py), whose exit
 # status is the script's.
 #   scripts/score_benchmark1d2d.sh /path/to/benchmark1d2d [out_dir]
-# INUNDATE_FLAGS adds options to every 1D-2D run, e.g. INUNDATE_FLAGS=--stelling-duinmeijer.
+# INUNDATE_FLAGS adds options to every 1D-2D run, e.g. INUNDATE_FLAGS=--damped-advection.
 set -euo pipefail
 BENCH=${1:?path to a benchmark1d2d checkout}
 OUT=${2:-target/benchmark1d2d}
@@ -80,9 +80,9 @@ done
   "$OUT/a2a010/A2A-010_dx12.5.csv" "$OUT/a2a010/A2A-010_dx6.25.csv" \
   --solver-name Inundate --solver-version "$VERSION") || true
 
-# 1D free-surface cases as strips one cell wide (scripts/a1f_inputs.py). A1F-040's order and
-# A1F-010 do not pass yet (docs/results/stage2a-1d-cases.md); failures here do not stop the
-# script.
+# 1D free-surface cases as strips one cell wide (scripts/a1f_inputs.py). A1F-010's convergence
+# is not yet verified (docs/results/stage2a-wetting-front.md); the gate lists it as a known
+# failure.
 mkdir -p "$OUT/a1f"
 PYTHONPATH="$BENCH" python3 scripts/a1f_inputs.py "$OUT/a1f"
 # A1F-010 fixes the Courant number across its refinement study (`fixed_courant: 0.5` in the

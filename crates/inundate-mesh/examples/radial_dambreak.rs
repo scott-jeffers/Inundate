@@ -3,7 +3,7 @@
 //! along the diagonal at the same radius.
 //!
 //! ```text
-//! cargo run --release -p inundate-mesh --example radial_dambreak -- [cells] [--stelling-duinmeijer]
+//! cargo run --release -p inundate-mesh --example radial_dambreak -- [cells] [--damped-advection]
 //! ```
 
 use inundate_hydraulics::step::{FaceAdvection, State, StepOptions, stable_dt, step};
@@ -13,7 +13,7 @@ fn main() {
     let n: usize = std::env::args()
         .nth(1)
         .map_or(101, |a| a.parse().expect("cells"));
-    let sd = std::env::args().any(|a| a == "--stelling-duinmeijer");
+    let sd = !std::env::args().any(|a| a == "--damped-advection");
     let (len, r0, h1, h0, t_end) = (100.0, 20.0, 1.0, 0.1, 4.0);
     #[allow(clippy::cast_precision_loss)]
     let dx = len / n as f64;

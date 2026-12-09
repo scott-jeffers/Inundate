@@ -56,6 +56,14 @@ pub const OUTLET_H_REG: f64 = 1e-3;
 /// m (spec 7). It bounds the law's slope; the flow changes only for heads under a millimetre.
 pub const EXCHANGE_H_REG: f64 = 1e-3;
 
+/// Head, and difference of levels, below which an orifice's law is regularized, m (spec 6.1):
+/// the flow changes only within a millimetre.
+pub const ORIFICE_H_REG: f64 = 1e-3;
+
+/// Villemonte's exponents for a submerged weir, as EPA SWMM 5.2.4 applies them to an orifice's
+/// weir branch (`link.c`, `orifice_getInflow`).
+const VILLEMONTE: (f64, f64) = (1.5, 0.385);
+
 /// A structure's discharge law (spec 6.1).
 #[derive(Debug, Clone, PartialEq)]
 pub enum StructureKind {
@@ -89,6 +97,19 @@ pub enum StructureKind {
         /// Orifice coefficient `c_o A √(2g)`, m^(5/2)/s.
         orifice: f64,
     },
+    /// EPA SWMM orifice (spec 6.1): a side or bottom opening, weir flow below its crown (side)
+    /// or critical head (bottom), orifice flow above; two-way, from the higher level.
+    Orifice {
+        /// Crest level, m.
+        crest: f64,
+        /// Opening height `D`, m.
+        height: f64,
+        /// `C_d A √(2g)`, m^(5/2)/s.
+        c_orif: f64,
+        /// A bottom orifice's critical head `h_c = (C_d/0.414) A/P`, m; `None` for a side
+        /// orifice.
+        h_crit: Option<f64>,
+    },
 }
 
 impl StructureKind {
@@ -96,8 +117,111 @@ impl StructureKind {
     /// two-way.
     #[must_use]
     pub fn one_way(&self) -> bool {
-        !matches!(self, Self::Exchange { .. })
+        !matches!(self, Self::Exchange { .. } | Self::Orifice { .. })
     }
+}
+
+/// An orifice's law (spec 6.1; EPA SWMM 5.2.4 `link.c`, `orifice_getInflow`,
+/// `orifice_getFlow`), without the regularization near equal levels: `(Q, ∂Q/∂up, ∂Q/∂down)`
+/// for the higher level `up` and the lower `down`. Above the switch from weir to orifice flow
+/// it is the lesser of the two, which is EPA SWMM's law when the lower side is below the crest
+/// and removes its jump at the switch when submerged (spec 6.1).
+#[allow(clippy::many_single_char_names)]
+fn orifice_raw(
+    crest: f64,
+    height: f64,
+    c_orif: f64,
+    h_crit: Option<f64>,
+    up: f64,
+    down: f64,
+) -> (f64, f64, f64) {
+    let u = up - crest;
+    if u <= 0.0 {
+        return (0.0, 0.0, 0.0);
+    }
+    // Weir branch: Q = cw (x/x_c)^1.5 on the head x, with Villemonte's factor when `down` is
+    // above the crest. A side orifice's head is u; a bottom orifice's is up − max(crest, down).
+    let (head, x_c, cw, dhead_ddown) = match h_crit {
+        None => (u, height, c_orif * (height / 2.0).sqrt(), 0.0),
+        Some(hc) => {
+            let (h, d) = if down > crest {
+                (up - down, -1.0)
+            } else {
+                (u, 0.0)
+            };
+            (h, hc, c_orif * hc.sqrt(), d)
+        }
+    };
+    if head <= 0.0 {
+        return (0.0, 0.0, 0.0);
+    }
+    let weir = {
+        let q0 = cw * (head / x_c).powf(1.5);
+        let dq0 = 1.5 * q0 / head;
+        let (mut q, mut du, mut dd) = (q0, dq0, dq0 * dhead_ddown);
+        let w = down - crest;
+        if w > 0.0 {
+            let (a, b) = VILLEMONTE;
+            let s = (w / u).powf(a);
+            let v = (1.0 - s).max(0.0).powf(b);
+            let dv_ds = if s < 1.0 {
+                -b * (1.0 - s).powf(b - 1.0)
+            } else {
+                0.0
+            };
+            let (ds_du, ds_dw) = (-a * s / u, a * s / w);
+            du = du * v + q0 * dv_ds * ds_du;
+            dd = dd * v + q0 * dv_ds * ds_dw;
+            q = q0 * v;
+        }
+        (q, du, dd)
+    };
+    if head < x_c {
+        return weir;
+    }
+    // Orifice branch. A side orifice's head is over the higher of mid-opening and `down`.
+    let (h, dh_ddown) = match h_crit {
+        None => {
+            let mid = crest + height / 2.0;
+            if down > mid {
+                (up - down, -1.0)
+            } else {
+                (up - mid, 0.0)
+            }
+        }
+        Some(_) => (head, dhead_ddown),
+    };
+    let orifice = if h <= 0.0 {
+        (0.0, 0.0, 0.0)
+    } else if h >= ORIFICE_H_REG {
+        let q = c_orif * h.sqrt();
+        let dq = 0.5 * q / h;
+        (q, dq, dq * dh_ddown)
+    } else {
+        let k = c_orif / ORIFICE_H_REG.sqrt();
+        (k * h, k, k * dh_ddown)
+    };
+    if weir.0 < orifice.0 { weir } else { orifice }
+}
+
+/// An orifice's law with the regularization of spec 6.1: within [`ORIFICE_H_REG`] of equal
+/// levels, with `down` above the crest, the law at that difference scaled linearly to zero.
+/// Returns `(Q, ∂Q/∂up, ∂Q/∂down)`.
+fn orifice_law(
+    crest: f64,
+    height: f64,
+    c_orif: f64,
+    h_crit: Option<f64>,
+    up: f64,
+    down: f64,
+) -> (f64, f64, f64) {
+    let diff = up - down;
+    if down > crest && diff < ORIFICE_H_REG {
+        let (q, du, dd) = orifice_raw(crest, height, c_orif, h_crit, up, up - ORIFICE_H_REG);
+        let r = diff / ORIFICE_H_REG;
+        return (q * r, (du + dd) * r + q / ORIFICE_H_REG, -q / ORIFICE_H_REG);
+    }
+    orifice_raw(crest, height, c_orif, h_crit, up, down)
 }
 
 /// A structure joining `from` to `to`. Positive flow runs from `from` to `to`.
@@ -138,6 +262,25 @@ impl Structure {
                     ));
                 }
             }
+            &StructureKind::Orifice {
+                crest,
+                height,
+                c_orif,
+                h_crit,
+            } => {
+                if !(crest.is_finite()
+                    && height.is_finite()
+                    && height > 0.0
+                    && c_orif.is_finite()
+                    && c_orif > 0.0
+                    && h_crit.is_none_or(|h| h.is_finite() && h > 0.0))
+                {
+                    return Err(format!(
+                        "orifice needs a finite crest, a positive height and coefficient, and a \
+positive critical head: {self:?}"
+                    ));
+                }
+            }
             StructureKind::Pump { curve } => {
                 if curve.is_empty() {
                     return Err("pump curve is empty".into());
@@ -168,7 +311,9 @@ impl Structure {
     pub fn control_level(&self) -> Option<f64> {
         match self.kind {
             StructureKind::Outlet { z_outlet, .. } => Some(z_outlet),
-            StructureKind::Exchange { crest, .. } => Some(crest),
+            StructureKind::Exchange { crest, .. } | StructureKind::Orifice { crest, .. } => {
+                Some(crest)
+            }
             StructureKind::Pump { .. } => None,
         }
     }
@@ -180,6 +325,15 @@ impl Structure {
     pub fn free_flow(&self, up: f64) -> f64 {
         if let StructureKind::Outlet { z_outlet, c, b } = self.kind {
             return outlet_rating(up - z_outlet, c, b).0;
+        }
+        if let StructureKind::Orifice {
+            crest,
+            height,
+            c_orif,
+            h_crit,
+        } = self.kind
+        {
+            return orifice_law(crest, height, c_orif, h_crit, up, crest).0;
         }
         let StructureKind::Exchange {
             crest,
@@ -206,6 +360,15 @@ impl Structure {
     pub fn free_slope(&self, up: f64) -> f64 {
         if let StructureKind::Outlet { z_outlet, c, b } = self.kind {
             return outlet_rating(up - z_outlet, c, b).1;
+        }
+        if let StructureKind::Orifice {
+            crest,
+            height,
+            c_orif,
+            h_crit,
+        } = self.kind
+        {
+            return orifice_law(crest, height, c_orif, h_crit, up, crest).1;
         }
         let StructureKind::Exchange {
             crest,
@@ -276,6 +439,20 @@ impl Structure {
                     (k_lin * head, k_lin)
                 };
                 let (q, k) = if qw <= qo { (qw, dqw) } else { (qo, dqo) };
+                (sign * q - k * (eta_from - eta_to), k)
+            }
+            &StructureKind::Orifice {
+                crest,
+                height,
+                c_orif,
+                h_crit,
+            } => {
+                let (up, down) = (eta_from.max(eta_to), eta_from.min(eta_to));
+                let sign = if eta_from >= eta_to { 1.0 } else { -1.0 };
+                let (q, du, dd) = orifice_law(crest, height, c_orif, h_crit, up, down);
+                // Free (the lower side at or below the crest): the law depends on `up` alone.
+                // Submerged: the symmetric link's single slope is the mean of the two (spec 6.1).
+                let k = if down <= crest { du } else { 0.5 * (du - dd) };
                 (sign * q - k * (eta_from - eta_to), k)
             }
             StructureKind::Pump { curve } => {
@@ -1262,13 +1439,13 @@ fn outlet_rating(h: f64, c: f64, b: f64) -> (f64, f64) {
 
 /// The free regime of a structure between two volumes (spec 6.1, 7): the receiving level at
 /// or below the control level, the source level above it, so the flow depends on the source
-/// level only. An exchange receives on its lower side, strictly below the crest; an outlet
+/// level only. An exchange or orifice receives on its lower side, strictly below the crest; an outlet
 /// always discharges from `from`, and is free with `to` at or below `z_outlet` (its control
 /// level is then `z* = z_outlet`). Returns whether `from` is the upstream end, and the law's
 /// flow and slope at the upstream level.
 fn free_regime(st: &Structure, l_from: f64, l_to: f64) -> Option<(bool, f64, f64)> {
     let (from_up, up) = match st.kind {
-        StructureKind::Exchange { crest, .. } => {
+        StructureKind::Exchange { crest, .. } | StructureKind::Orifice { crest, .. } => {
             let (from_up, up, down) = if l_from >= l_to {
                 (true, l_from, l_to)
             } else {

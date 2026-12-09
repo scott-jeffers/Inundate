@@ -47,6 +47,9 @@ struct RawNetwork {
     storages: Vec<RawStorage>,
     #[serde(default)]
     outlets: Vec<RawOutlet>,
+    /// EPA SWMM orifices, from the `.inp` reader (spec 6.1).
+    #[serde(skip)]
+    orifices: Vec<RawOrifice>,
     #[serde(default)]
     pumps: Vec<RawPump>,
     duration_s: Option<f64>,
@@ -119,6 +122,22 @@ struct RawStorage {
     /// `area` is then unused.
     #[serde(skip)]
     curve: Option<AreaCurve>,
+}
+
+/// An EPA SWMM orifice (spec 6.1), in SI.
+#[derive(Debug)]
+struct RawOrifice {
+    id: String,
+    from: String,
+    to: String,
+    /// Crest height above the `from` node's invert, m (≥ 0).
+    offset: f64,
+    /// Opening height, m.
+    height: f64,
+    /// `C_d A √(2g)`, m^(5/2)/s.
+    c_orif: f64,
+    /// A bottom orifice's critical head, m.
+    h_crit: Option<f64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -478,6 +497,28 @@ fn build_model(mut raw: RawNetwork) -> Result<Model, ModelError> {
         };
         st.validate()
             .map_err(|e| ModelError::Unsupported(format!("outlet {}: {e}", o.id)))?;
+        structures.push(st);
+        link_ids.push(o.id.clone());
+        link_ends.push((o.from.clone(), o.to.clone()));
+    }
+    for o in &raw.orifices {
+        let (Some(z_from), Some(z_to)) = (invert_of(&o.from), invert_of(&o.to)) else {
+            return bad(format!("orifice {} names an unknown node", o.id));
+        };
+        // EPA SWMM (link.c, link_validate) raises a crest below the downstream invert to it.
+        let crest = (z_from + o.offset).max(z_to);
+        let st = Structure {
+            from: end(&o.from, &o.id)?,
+            to: end(&o.to, &o.id)?,
+            kind: StructureKind::Orifice {
+                crest,
+                height: o.height,
+                c_orif: o.c_orif,
+                h_crit: o.h_crit,
+            },
+        };
+        st.validate()
+            .map_err(|e| ModelError::Unsupported(format!("orifice {}: {e}", o.id)))?;
         structures.push(st);
         link_ids.push(o.id.clone());
         link_ends.push((o.from.clone(), o.to.clone()));

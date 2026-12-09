@@ -16,8 +16,8 @@
 //! 5.2.4 runs.
 
 use super::{
-    Model, ModelError, Outside, RawConduit, RawInflow, RawJunction, RawNetwork, RawOutfall,
-    RawStorage, SEGMENT_MARK, build_model,
+    Model, ModelError, Outside, RawConduit, RawInflow, RawJunction, RawNetwork, RawOrifice,
+    RawOutfall, RawStorage, SEGMENT_MARK, build_model,
 };
 use inundate_geom::{AreaCurve, Section, Shape, ShapeKind};
 use inundate_hydraulics::step::{
@@ -261,6 +261,7 @@ pub fn parse_inp(text: &str, max_segment: Option<f64>) -> Result<InpModel, Model
                 "STORAGE",
                 "CURVES",
                 "CONDUITS",
+                "ORIFICES",
                 "XSECTIONS",
                 "INFLOWS",
                 "TIMESERIES",
@@ -689,32 +690,141 @@ pub fn parse_inp(text: &str, max_segment: Option<f64>) -> Result<InpModel, Model
         }
     }
 
-    // A junction with no maximum depth reaches the highest crown of its conduits (SWMM).
+    // Orifices (spec 6.1; EPA SWMM 5.2.4 link.c, orifice_readParams and orifice_validate):
+    // Name From To SIDE|BOTTOM Offset Cd [Gated [CloseTime]], with a CIRCULAR or RECT_CLOSED
+    // cross-section.
+    let mut orifices = Vec::new();
+    for r in rows("ORIFICES", 6)? {
+        let id = r[0].clone();
+        let bottom = match r[3].to_ascii_uppercase().as_str() {
+            "SIDE" => false,
+            "BOTTOM" => true,
+            t => {
+                return Err(parse(format!(
+                    "orifice {id}: type {t} is not SIDE or BOTTOM"
+                )));
+            }
+        };
+        let offset = if r[4] == "*" && !offsets_are_depths {
+            0.0
+        } else {
+            let v = num(&r, 4, "orifice offset")? * len;
+            if offsets_are_depths {
+                v
+            } else {
+                v - invert_of
+                    .get(&r[1])
+                    .ok_or_else(|| bad(format!("orifice {id} names unknown node {}", r[1])))?
+            }
+        };
+        let cd = num(&r, 5, "orifice discharge coefficient")?;
+        if cd < 0.0 {
+            return Err(parse(format!(
+                "orifice {id}: negative discharge coefficient"
+            )));
+        }
+        if r.get(6).is_some_and(|g| g.eq_ignore_ascii_case("YES")) {
+            return Err(bad(format!(
+                "orifice {id}: a flap gate is not supported yet"
+            )));
+        }
+        if let Some(g) = r.get(6)
+            && !g.eq_ignore_ascii_case("NO")
+        {
+            return Err(parse(format!(
+                "orifice {id}: flap gate {g} is not YES or NO"
+            )));
+        }
+        if let Some(t) = r.get(7) {
+            let t: f64 = t
+                .parse()
+                .ok()
+                .filter(|t: &f64| *t >= 0.0)
+                .ok_or_else(|| parse(format!("orifice {id}: bad open/close time {t}")))?;
+            if t > 0.0 {
+                notes.push(format!(
+                    "orifice {id}: open/close time {t} h has no effect without control rules"
+                ));
+            }
+        }
+        if r.len() > 8 {
+            return Err(parse(format!(
+                "orifice {id}: too many fields: {}",
+                r.join(" ")
+            )));
+        }
+        let section = *xsec
+            .get(&id)
+            .ok_or_else(|| bad(format!("orifice {id} has no cross-section")))?;
+        // Full area and area over perimeter of the opening (orifice_getWeirCoeff).
+        let (height, area, a_over_p) = match section {
+            Section::Circular { .. } => {
+                let d = section.depth();
+                (d, std::f64::consts::PI * d * d / 4.0, d / 4.0)
+            }
+            Section::Trapezoid {
+                bottom: w,
+                left: 0.0,
+                right: 0.0,
+                depth: h,
+                closed: true,
+            } => (h, w * h, w * h / (2.0 * (w + h))),
+            _ => {
+                return Err(bad(format!(
+                    "orifice {id}: only CIRCULAR and RECT_CLOSED openings are read (EPA SWMM's \
+own limit)"
+                )));
+            }
+        };
+        if cd == 0.0 {
+            return Err(bad(format!(
+                "orifice {id}: a zero discharge coefficient is not supported"
+            )));
+        }
+        orifices.push(RawOrifice {
+            id,
+            from: r[1].clone(),
+            to: r[2].clone(),
+            // EPA SWMM (orifice_validate) sets a negative offset to zero.
+            offset: offset.max(0.0),
+            height,
+            c_orif: cd * area * (2.0 * options.g).sqrt(),
+            h_crit: bottom.then(|| cd / 0.414 * a_over_p),
+        });
+    }
+
+    // A junction's full depth is at least the highest crown of its links (EPA SWMM 5.2.4,
+    // link.c, link_validate): conduits at either end, side orifices at their upstream end, at
+    // the crest EPA SWMM raises to the downstream invert.
     let crown = |id: &str| -> f64 {
-        conduits
+        let conduit_crowns = conduits.iter().filter_map(|c| {
+            if c.from == id {
+                Some(c.in_offset + c.section.map_or(c.d, |s| s.depth()))
+            } else if c.to == id {
+                Some(c.out_offset + c.section.map_or(c.d, |s| s.depth()))
+            } else {
+                None
+            }
+        });
+        let orifice_crowns = orifices
             .iter()
-            .filter_map(|c| {
-                if c.from == id {
-                    Some(c.in_offset + c.section.map_or(c.d, |s| s.depth()))
-                } else if c.to == id {
-                    Some(c.out_offset + c.section.map_or(c.d, |s| s.depth()))
-                } else {
-                    None
-                }
-            })
-            .fold(0.0, f64::max)
+            .filter(|o| o.from == id && o.h_crit.is_none())
+            .map(|o| {
+                let lift = match (invert_of.get(&o.from), invert_of.get(&o.to)) {
+                    (Some(a), Some(b)) => b - a,
+                    _ => 0.0,
+                };
+                o.offset.max(lift) + o.height
+            });
+        conduit_crowns.chain(orifice_crowns).fold(0.0, f64::max)
     };
-    // A storage unit floods above its maximum depth: EPA SWMM (link.c, link_setParams) does
-    // not raise it to the conduit crowns unless the unit has a surcharge depth, which is not
+    // A storage unit floods above its maximum depth: EPA SWMM (link.c, link_validate) does
+    // not raise it to the link crowns unless the unit has a surcharge depth, which is not
     // read.
     let rims: Vec<(String, f64)> = js
         .iter()
         .map(|j| {
-            let full = if j.max_depth > 0.0 {
-                j.max_depth
-            } else {
-                crown(&j.id)
-            };
+            let full = j.max_depth.max(crown(&j.id));
             (j.id.clone(), j.invert + full + j.sur_depth)
         })
         .chain(storages.iter().map(|st| {
@@ -740,6 +850,7 @@ pub fn parse_inp(text: &str, max_segment: Option<f64>) -> Result<InpModel, Model
         inflows,
         storages,
         outlets: Vec::new(),
+        orifices,
         pumps: Vec::new(),
         duration_s: Some(duration_s),
         report_step_s: Some(report_step_s),
@@ -1368,6 +1479,129 @@ J1 0 0
             parse_inp(&bad_curve, None),
             Err(ModelError::Parse(_))
         ));
+    }
+
+    /// Orifices (EPA SWMM 5.2.4 link.c, orifice_readParams and orifice_validate) in place of
+    /// conduit C2: side and bottom, circular and rectangular, their coefficients, EPA SWMM's
+    /// crest and full-depth rules, and refusals.
+    #[test]
+    fn reads_orifices() {
+        use inundate_hydraulics::step::StructureKind;
+        let deck = |line: &str, xs: &str| {
+            TWO_PIPES
+                .replace("C2 J2 O1 500 0.015 0 0 0 0\n", "")
+                .replace("C2 TRAPEZOIDAL 3 4 1 1 1", xs)
+                .replace("[XSECTIONS]", &format!("[ORIFICES]\n{line}\n[XSECTIONS]"))
+        };
+        let g2 = (2.0 * StepOptions::default().g).sqrt();
+        for (line, xs, crest_ft, c_orif, h_crit) in [
+            (
+                "OR J2 O1 SIDE 0.5 0.6",
+                "OR RECT_CLOSED 1 2 0 0",
+                99.5,
+                0.6 * 2.0 * FT * FT * g2,
+                None,
+            ),
+            (
+                "OR J2 O1 BOTTOM 0 0.6 NO 0",
+                "OR CIRCULAR 2 0 0 0",
+                99.0,
+                0.6 * std::f64::consts::PI * FT * FT * g2,
+                Some(0.6 / 0.414 * 0.5 * FT),
+            ),
+            // A negative offset is zero; a crest below the outfall's invert is raised to it.
+            (
+                "OR J2 O1 SIDE -3 0.6",
+                "OR CIRCULAR 2 0 0 0",
+                99.0,
+                0.6 * std::f64::consts::PI * FT * FT * g2,
+                None,
+            ),
+        ] {
+            let text = deck(line, xs);
+            let mut im = parse_inp(&text, None).unwrap_or_else(|e| panic!("{line}: {e:?}"));
+            let st = im
+                .model
+                .net
+                .structures
+                .iter()
+                .find(|s| matches!(s.kind, StructureKind::Orifice { .. }))
+                .expect("orifice");
+            let StructureKind::Orifice {
+                crest,
+                c_orif: c,
+                h_crit: hc,
+                ..
+            } = st.kind
+            else {
+                unreachable!()
+            };
+            assert!(
+                (crest - crest_ft * FT).abs() < 1e-12,
+                "{line}: crest {crest}"
+            );
+            assert!(
+                (c - c_orif).abs() < 1e-12 * c_orif,
+                "{line}: {c} vs {c_orif}"
+            );
+            assert_eq!(
+                hc.map(|h| (h * 1e12).round()),
+                h_crit.map(|h: f64| (h * 1e12).round()),
+                "{line}"
+            );
+            assert!(im.model.link_ids.iter().any(|l| l == "OR"));
+            let mut s = im.model.initial_state();
+            let (_, sum) = simulate_inp(&mut im, &mut s, 20.0, 0.9).expect("runs");
+            assert!(sum.mass_error < 1e-6, "{line}: {sum:?}");
+        }
+        let text = TWO_PIPES
+            .replace("C2 J2 O1 500 0.015 0 0 0 0\n", "")
+            .replace("C2 TRAPEZOIDAL 3 4 1 1 1", "OR RECT_CLOSED 12 2 0 0")
+            .replace(
+                "[XSECTIONS]",
+                "[ORIFICES]\nOR J2 O1 SIDE 1 0.6\n[XSECTIONS]",
+            );
+        let im = parse_inp(&text, None).expect("parses");
+        // J2's rim: its 10 ft maximum depth raised to the side orifice's crown, 1 + 12 ft.
+        let i = im
+            .model
+            .node_ids
+            .iter()
+            .position(|n| n == "J2")
+            .expect("J2");
+        let rim = im
+            .model
+            .net
+            .structures
+            .iter()
+            .find_map(|s| match (s.from, &s.kind) {
+                (End::Volume(v), StructureKind::Outlet { z_outlet, .. }) if v == i => {
+                    Some(*z_outlet)
+                }
+                _ => None,
+            });
+        assert_eq!(rim.map(|z| (z / FT * 1e9).round() / 1e9), Some(99.0 + 13.0));
+        for (line, xs) in [
+            ("OR J2 O1 SIDE 0.5 0.6 YES", "OR RECT_CLOSED 1 2 0 0"),
+            ("OR J2 O1 SIDE 0.5 0.6", "OR RECT_OPEN 1 2 0 0"),
+            ("OR J2 O1 SIDE 0.5 0", "OR RECT_CLOSED 1 2 0 0"),
+        ] {
+            assert!(
+                matches!(parse_inp(&deck(line, xs), None), Err(ModelError::Unsupported(m)) if m.contains("OR")),
+                "{line} {xs} should be refused"
+            );
+        }
+        for (line, xs) in [
+            ("OR J2 O1 TOP 0.5 0.6", "OR RECT_CLOSED 1 2 0 0"),
+            ("OR J2 O1 SIDE 0.5 -1", "OR RECT_CLOSED 1 2 0 0"),
+            ("OR J2 O1 SIDE 0.5 0.6 MAYBE", "OR RECT_CLOSED 1 2 0 0"),
+            ("OR J2 O1 SIDE 0.5", "OR RECT_CLOSED 1 2 0 0"),
+        ] {
+            assert!(
+                matches!(parse_inp(&deck(line, xs), None), Err(ModelError::Parse(_))),
+                "{line} should be a parse error"
+            );
+        }
     }
 
     /// Dates as EPA SWMM 5.2 reads them (`datetime.c`, `datetime_strToDate`, month-day-year).

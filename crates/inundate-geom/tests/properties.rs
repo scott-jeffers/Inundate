@@ -1,12 +1,12 @@
 //! Property tests for the volume functions: the hypotheses the nested Newton solver relies on
 //! (design spec Section 5.2.1), checked on random instances.
 
-use inundate_geom::{Circular, Pixels, Prismatic, Section, VolumeFn};
+use inundate_geom::{Circular, Pixels, Prismatic, Section, Shape, ShapeKind, VolumeFn};
 use inundate_testkit::Rng;
 
 /// Random volume functions of every kind, including sums.
 fn random_fn(rng: &mut Rng, depth: u32) -> VolumeFn {
-    match rng.index(if depth == 0 { 4 } else { 5 }) {
+    match rng.index(if depth == 0 { 5 } else { 6 }) {
         0 => VolumeFn::Prismatic(Prismatic::new(rng.range(-5.0, 5.0), rng.range(0.1, 50.0))),
         1 => {
             let n = 1 + rng.index(40);
@@ -38,12 +38,43 @@ fn random_fn(rng: &mut Rng, depth: u32) -> VolumeFn {
             }
             .volume_fn(rng.range(-3.0, 3.0), rng.range(1.0, 200.0))
         }
+        4 => random_shape(rng).volume_fn(rng.range(-3.0, 3.0), rng.range(1.0, 200.0)),
         _ => VolumeFn::Sum(
             (0..2 + rng.index(3))
                 .map(|_| random_fn(rng, depth - 1))
                 .collect(),
         ),
     }
+}
+
+/// A random EPA SWMM shape of every kind (design spec 3.3).
+fn random_shape(rng: &mut Rng) -> Shape {
+    let h = rng.range(0.2, 4.0);
+    let w = rng.range(0.2, 5.0);
+    let kinds = [
+        ShapeKind::Egg,
+        ShapeKind::Horseshoe,
+        ShapeKind::Gothic,
+        ShapeKind::Catenary,
+        ShapeKind::SemiElliptical,
+        ShapeKind::BasketHandle,
+        ShapeKind::SemiCircular,
+    ];
+    let s = match rng.index(13) {
+        0 => Shape::rect_triangular(h, w, rng.range(0.01, 1.0) * h),
+        1 => Shape::rect_round(h.max(w), w, rng.range(0.5, 3.0) * w),
+        2 => Shape::mod_basket(h.max(w), w, rng.range(0.5, 3.0) * w),
+        3 => Shape::filled_circular(h, rng.range(0.0, 0.95) * h),
+        4 => Shape::parabolic(h, w),
+        5 => Shape::power(h, w, rng.range(0.1, 10.0)),
+        6 => Shape::ellipse_or_arch(ShapeKind::HorizEllipse, h, w),
+        7 => Shape::ellipse_or_arch(ShapeKind::VertEllipse, h, w),
+        8 => Shape::ellipse_or_arch(ShapeKind::Arch, h, w),
+        9 => Shape::standard_size(ShapeKind::Arch, 1 + rng.index(102)),
+        10 => Shape::standard_size(ShapeKind::HorizEllipse, 1 + rng.index(23)),
+        _ => Shape::tabulated(kinds[rng.index(kinds.len())], h),
+    };
+    s.expect("valid random shape")
 }
 
 /// Sample levels spanning below the bottom to well above any crown, plus the breakpoints.

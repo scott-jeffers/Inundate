@@ -1,0 +1,56 @@
+[TITLE]
+;;Inundate: dated time series, checked against EPA SWMM 5.2.4 (crates/inundate-io/tests/inp_swmm.rs)
+
+[OPTIONS]
+FLOW_UNITS           CFS
+FLOW_ROUTING         DYNWAVE
+LINK_OFFSETS         DEPTH
+START_DATE           02/28/2024
+START_TIME           06:00:00
+REPORT_START_DATE    02/28/2024
+REPORT_START_TIME    06:00:00
+END_DATE             03/01/2024
+END_TIME             03:00:00
+REPORT_STEP          00:15:00
+ROUTING_STEP         0:01:00
+VARIABLE_STEP        0
+MIN_SURFAREA         12.566
+
+[JUNCTIONS]
+;;Name  Elev  MaxDepth  InitDepth  SurDepth  Aponded
+J1      100   10        0          0         0
+J2      99    10        0          0         0
+J3      98    10        0          0         0
+
+[OUTFALLS]
+O1      97    FREE      NO
+
+[CONDUITS]
+C1  J1  J2  400  0.013  0  0  0  0
+C2  J2  J3  400  0.013  0  0  0  0
+C3  J3  O1  400  0.013  0  0  0  0
+
+[XSECTIONS]
+C1  CIRCULAR  3  0  0  0  1
+C2  CIRCULAR  3  0  0  0  1
+C3  CIRCULAR  3  0  0  0  1
+
+[INFLOWS]
+;;Node  Constituent  Series  Type  Mfactor  Sfactor  Baseline
+J1      FLOW         TSA     FLOW  1.0      1.0      0
+J2      FLOW         TSB     FLOW  1.0      2.0      0.5
+J3      FLOW         TSC     FLOW  1.0      1.0      0
+
+[TIMESERIES]
+;; Dated, starting before the simulation, several entries on a line, month names and '-'.
+TSA  02/27/2024  23:00  1.0  02/28/2024  04:30  2.0  09:15  6.5
+TSA  FEB-28-2024  13.25  4.0
+;; No date on this line: the time is after the last date's midnight (02/28), not the start.
+TSA  20:00  3.0
+TSA  2/29/2024  0:00  8.0  12:00:30  1.5  03/01/2024  01:00  0.25
+;; Relative: hours after the simulation start, decimal or H:MM, several on a line.
+TSB  0  0  0:30  1.0  2.5  4.0
+TSB  10  4.0  20:00  0.0
+;; Dated, beginning after the start and ending before the end: zero outside.
+TSC  02/28/2024  10:00  0.0  2/28/2024  11:00  5.0
+TSC  02-29-2024  6:00  5.0  7.5  0.0

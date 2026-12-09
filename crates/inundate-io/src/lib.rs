@@ -21,6 +21,12 @@ use serde::Deserialize;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
+/// The default maximum conduit segment length of the command line, m (spec 3.1, 12.2).
+/// One link per long, steep conduit, with its area at the mean end depth, oscillates at
+/// steady inflow and admits a second, surcharged steady state; segments of 150 m or less
+/// removed both on EXTRAN Example 1 (`docs/results/stage1b-extran.md`).
+pub const DEFAULT_MAX_SEGMENT_M: f64 = 150.0;
+
 /// EPA SWMM's default minimum nodal surface area, 12.566 ft² (Rossman 2017), in m². Junctions
 /// in `network.json` have no plan area of their own, so this is their shaft area.
 pub const JUNCTION_AREA_M2: f64 = 12.566 * 0.3048 * 0.3048;

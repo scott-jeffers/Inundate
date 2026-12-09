@@ -13,11 +13,30 @@ pub fn manning_flow(section: &Section, n: f64, slope: f64, h: f64) -> f64 {
 }
 
 /// Top of the depth range over which the Manning flow increases: `0.9381 d` for a circle
-/// (the flow peaks near there), just below full for a trapezoid (it widens to the top).
+/// (the flow peaks near there), just below full for a trapezoid (it widens to the top). For
+/// any other shape, the first depth of greatest section factor `A R^(2/3)` on a grid of 2000
+/// depths below full, or just below full if that is greatest.
 fn rising_limit(section: &Section) -> f64 {
     match *section {
         Section::Circular { d } => 0.9381 * d,
         Section::Trapezoid { depth, .. } => (1.0 - 1e-12) * depth,
+        Section::Shaped(s) => {
+            let d = s.depth();
+            let factor = |h: f64| {
+                let a = s.area(h);
+                a * (a / s.perimeter(h)).powf(2.0 / 3.0)
+            };
+            let top = (1.0 - 1e-12) * d;
+            let mut best = (top, factor(top));
+            for i in 1..2000 {
+                let h = d * f64::from(i) / 2000.0;
+                let f = factor(h);
+                if f > best.1 {
+                    best = (h, f);
+                }
+            }
+            best.0
+        }
     }
 }
 

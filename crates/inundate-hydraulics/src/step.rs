@@ -324,9 +324,13 @@ pub enum FaceAdvection {
     StellingDuinmeijer,
 }
 
+/// EXPERIMENT (INUNDATE_SDU): face areas used in the previous step, so that the face velocity
+/// u^n = Q^n / A^{n-1} is the state of the momentum equation (Casulli; Stelling-Duinmeijer).
+pub static PREV_FACE_AREA: std::sync::Mutex<Vec<f64>> = std::sync::Mutex::new(Vec::new());
+
 /// Hydraulic depth below which a face carries no advection under
 /// [`FaceAdvection::StellingDuinmeijer`], m.
-pub const SD_MIN_DEPTH: f64 = 1e-3;
+pub static SD_MIN_DEPTH: std::sync::LazyLock<f64> = std::sync::LazyLock::new(|| std::env::var("SD_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(1e-3));
 
 /// The momentum model (spec 4.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -537,6 +541,13 @@ pub fn step(
         .collect();
     // A face's velocity for advection: zero where advection is switched off (dry, or
     // Fr ≥ 1, which includes the thin films at a moving shoreline; spec 4.3).
+    let sdu = std::env::var("INUNDATE_SDU").is_ok();
+    let prev_area: Vec<f64> = PREV_FACE_AREA.lock().unwrap().clone();
+    let mut used_area = vec![0.0; net.faces.len()];
+    let cell_xs = |e: End, l: f64, fallback: f64| match e {
+        End::Volume(i) => net.volumes[i].volume(state.eta[i]) / l,
+        End::Head(_) => fallback,
+    };
     let face_u = |k: usize| {
         let (a, w) = (
             face_area[k],
@@ -545,10 +556,15 @@ pub fn step(
         if a <= 0.0 {
             return 0.0;
         }
-        let u = state.q[nf0 + k] / a;
+        let u = if sdu && prev_area.len() == net.faces.len() {
+            if prev_area[k] > 0.0 { state.q[nf0 + k] / prev_area[k] } else { 0.0 }
+        } else {
+            state.q[nf0 + k] / a
+        };
         let active = match opts.face_advection {
             FaceAdvection::Damped => inertial_damping(u, a, w, g) > 0.0,
-            FaceAdvection::StellingDuinmeijer => a / w >= SD_MIN_DEPTH,
+            FaceAdvection::StellingDuinmeijer => a / w >= *SD_MIN_DEPTH
+                && (std::env::var("SD_FRCUT").is_err() || u.abs() < (g * a / w).sqrt()),
         };
         if active { u } else { 0.0 }
     };
@@ -565,14 +581,25 @@ pub fn step(
         let width = f.section.slope(face_level(f));
         q_old[j] = q;
         let r = area / width;
-        let u = q / area;
+        let u = if sdu && prev_area.len() == net.faces.len() {
+            if prev_area[f_idx] > 0.0 { q / prev_area[f_idx] } else { 0.0 }
+        } else {
+            q / area
+        };
+        used_area[f_idx] = area;
         let gamma = g * f.n * f.n * u.abs() / r.powf(4.0 / 3.0);
         let denom = 1.0 + dt * gamma;
         c[j] = g * area / (f.length * denom);
-        let mut adv = 0.0;
+        // EXPERIMENT (SD_WETU): a face wetting this step takes its upwind neighbour's velocity.
+        let u = if sdu && std::env::var("SD_WETU").is_ok() && prev_area.len() == net.faces.len()
+            && prev_area[f_idx] == 0.0 {
+            let up = if eta_f >= eta_t { f.prev } else { f.next };
+            up.map_or(u, |k| { let v = face_u(k); if (eta_f >= eta_t) == (v > 0.0) { v } else { u } })
+        } else { u };
+        let mut adv = if sdu { q - area * u } else { 0.0 };
         let sd = opts.face_advection == FaceAdvection::StellingDuinmeijer;
         let sigma = if sd {
-            if r >= SD_MIN_DEPTH { 1.0 } else { 0.0 }
+            if r >= *SD_MIN_DEPTH && (std::env::var("SD_FRCUT").is_err() || u.abs() < (g * r).sqrt()) { 1.0 } else { 0.0 }
         } else {
             inertial_damping(u, area, width, g)
         };
@@ -609,6 +636,11 @@ pub fn step(
                 } else {
                     (u_next, u < u_next)
                 };
+                let accelerating = match std::env::var("SD_BRANCH").as_deref() {
+                    Ok("energy") => true,
+                    Ok("momentum") => false,
+                    _ => accelerating,
+                };
                 let adv_u = if accelerating {
                     if q >= 0.0 {
                         u * (u - u_up) / f.length
@@ -626,9 +658,23 @@ pub fn step(
                         0.0
                     }
                 };
+                if sdu {
+                    // Velocity form with h̄ = mean cross-section of the two cells.
+                    let hbar = 0.5 * (cell_xs(f.from, f.length, area) + cell_xs(f.to, f.length, area));
+                    let adv_u = if accelerating {
+                        if q >= 0.0 { u * (u - u_up) / f.length } else { u * (u_up - u) / f.length }
+                    } else if hbar > 0.0 {
+                        ((flux_to - flux_from) - u * (qbar_to - qbar_from)) / (f.length * hbar)
+                    } else {
+                        0.0
+                    };
+                    // G = A^n (u^n − Δt adv_u); A^n u^n replaces Q^n below.
+                    adv = q - area * (u - dt * adv_u);
+                } else {
                 // In Q: ∂Q/∂t = A ∂u/∂t + u ∂A/∂t, and ∂A/∂t = −∂q/∂x, so the Q update adds
                 // u Δq̄ / Δx to A times the velocity form.
                 adv = dt * (area * adv_u + u * (qbar_to - qbar_from) / f.length);
+                }
             } else {
                 adv = sigma * dt * (flux_to - flux_from) / f.length;
             }
@@ -708,6 +754,7 @@ pub fn step(
     let mass_error = v_new - v_old - dt * sources.iter().sum::<f64>() - sol.boundary_inflow;
     state.eta = sol.eta;
     state.q = sol.q;
+    *PREV_FACE_AREA.lock().unwrap() = used_area;
     Ok(StepReport {
         newton: sol.newton,
         boundary_inflow: sol.boundary_inflow,
@@ -1081,20 +1128,40 @@ pub fn stable_dt(net: &Network, state: &State, opts: &StepOptions, courant: f64)
             dt = dt.min(courant * k.length * area / state.q[j].abs());
         }
     }
+    let cfl2d = std::env::var("INUNDATE_CFL2D").is_ok();
+    let sdu_dt = std::env::var("INUNDATE_SDU").is_ok();
+    let prev_dt: Vec<f64> = PREV_FACE_AREA.lock().unwrap().clone();
+    let mut rate = vec![0.0; net.volumes.len()];
     // Faces where advection is active (wet, Fr < 1), as in `step`.
     let nf0 = net.conduits.len() + net.structures.len();
     for (k, f) in net.faces.iter().enumerate() {
         let lev = level(f.from).max(level(f.to));
         let (area, width) = (f.section.volume(lev), f.section.slope(lev));
-        let q = state.q[nf0 + k];
+        let mut q = state.q[nf0 + k];
+        if sdu_dt && prev_dt.len() == net.faces.len() {
+            // velocity u^n = Q / A^{n-1}; express as an equivalent Q at today's area
+            q = if prev_dt[k] > 0.0 && area > 0.0 { q / prev_dt[k] * area } else { 0.0 };
+        }
         let active = match opts.face_advection {
             FaceAdvection::Damped => {
                 area > 0.0 && inertial_damping(q / area, area, width, opts.g) > 0.0
             }
-            FaceAdvection::StellingDuinmeijer => area > 0.0 && area / width >= SD_MIN_DEPTH,
+            FaceAdvection::StellingDuinmeijer => area > 0.0 && area / width >= *SD_MIN_DEPTH,
         };
         if active && q != 0.0 {
             dt = dt.min(courant * f.length * area / q.abs());
+            // EXPERIMENT: 2D upwind stability, sum over each cell's outflowing faces.
+            let out = if q > 0.0 { f.from } else { f.to };
+            if let End::Volume(i) = out {
+                rate[i] += q.abs() / (area * f.length);
+            }
+        }
+    }
+    if cfl2d {
+        for r in &rate {
+            if *r > 0.0 {
+                dt = dt.min(courant / r);
+            }
         }
     }
     dt

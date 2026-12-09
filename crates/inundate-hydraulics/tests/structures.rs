@@ -102,6 +102,7 @@ fn tank(area: f64, c: f64, b: f64, h0: f64, dt: f64, t_end: f64) -> (f64, f64) {
         eta: vec![10.0 + h0],
         q: vec![0.0],
         face_area: Vec::new(),
+        conduit_area: Vec::new(),
     };
     let (mut t, mut worst) = (0.0, 0.0_f64);
     while t < t_end - 1e-9 {
@@ -175,6 +176,7 @@ fn stiff_tank_drains_without_oscillating() {
         eta: vec![11.0],
         q: vec![0.0],
         face_area: Vec::new(),
+        conduit_area: Vec::new(),
     };
     for k in 0..10 {
         let r = step(&net, &mut s, &[0.0], 60.0, &StepOptions::default()).expect("steps");
@@ -207,6 +209,7 @@ fn pumped_wet_well_settles_on_the_curve() {
         eta: vec![1.0],
         q: vec![0.0],
         face_area: Vec::new(),
+        conduit_area: Vec::new(),
     };
     let (dt, tau) = (10.0, 8000.0 / 7.0);
     // Trapezoidal weighting of the linear segment: h_n − h* = g^n (h_0 − h*),
@@ -278,6 +281,7 @@ fn random_networks_with_structures_conserve_mass() {
                 .collect(),
             q: vec![0.0; net.links()],
             face_area: Vec::new(),
+            conduit_area: Vec::new(),
         };
         let src: Vec<f64> = (0..n).map(|_| rng.range(0.0, 0.05)).collect();
         for _ in 0..200 {
@@ -396,6 +400,7 @@ fn exchange_equalizes_two_tanks_both_ways() {
             eta: vec![h0, h1],
             q: vec![0.0],
             face_area: Vec::new(),
+            conduit_area: Vec::new(),
         };
         let v0 = 4.0 * h0 + 9.0 * h1;
         for _ in 0..2000 {
@@ -434,6 +439,7 @@ fn flap_gate_blocks_reverse_flow() {
             eta: vec![h_from, h_to],
             q: vec![0.0],
             face_area: Vec::new(),
+            conduit_area: Vec::new(),
         };
         for _ in 0..50 {
             step(&net, &mut s, &[0.0, 0.0], 1.0, &StepOptions::default()).expect("steps");
@@ -466,6 +472,7 @@ fn free_outlet_into_nearly_empty_volume_keeps_to_its_rating() {
             eta: vec![0.01, eta_b],
             q: vec![0.0],
             face_area: Vec::new(),
+            conduit_area: Vec::new(),
         };
         let r = step(&net, &mut s, &[0.0, 0.0], dt, &StepOptions::default()).expect("steps");
         let moved = net.volumes[0].volume(0.01) - net.volumes[0].volume(s.eta[0]);
@@ -506,6 +513,7 @@ fn free_exchange_never_pushes_water_uphill() {
             eta: vec![2.0, -1e-9],
             q: vec![0.0],
             face_area: Vec::new(),
+            conduit_area: Vec::new(),
         };
         let r = step(&net, &mut s, &[0.0, 0.0], dt, &StepOptions::default()).expect("steps");
         assert!(
@@ -549,6 +557,7 @@ fn outlet_to_a_fixed_head_never_drains_below_its_control_level() {
             eta: vec![eta0],
             q: vec![0.0],
             face_area: Vec::new(),
+            conduit_area: Vec::new(),
         };
         step(&net, &mut s, &[0.0], dt, &StepOptions::default())
             .unwrap_or_else(|e| panic!("case {case}: {e}"));
@@ -616,6 +625,7 @@ fn structures_keep_to_their_law_and_never_push_water_uphill() {
             eta: eta0.clone(),
             q: vec![0.0],
             face_area: Vec::new(),
+            conduit_area: Vec::new(),
         };
         let r = step(&net, &mut s, &[0.0, 0.0], dt, &StepOptions::default()).unwrap_or_else(|e| {
             panic!(
@@ -819,6 +829,7 @@ fn orifice_equalizes_two_tanks_both_ways() {
                 eta: vec![h0, h1],
                 q: vec![0.0],
                 face_area: Vec::new(),
+                conduit_area: Vec::new(),
             };
             let v0 = 40.0 * h0 + 90.0 * h1;
             for _ in 0..4000 {
@@ -1031,6 +1042,7 @@ fn weir_equalizes_two_tanks_both_ways() {
             eta: vec![h0, h1],
             q: vec![0.0],
             face_area: Vec::new(),
+            conduit_area: Vec::new(),
         };
         let v0 = 40.0 * h0 + 90.0 * h1;
         for _ in 0..4000 {
@@ -1229,6 +1241,7 @@ fn rating_equalizes_two_tanks_both_ways() {
             eta: vec![h0, h1],
             q: vec![0.0],
             face_area: Vec::new(),
+            conduit_area: Vec::new(),
         };
         let v0 = 40.0 * h0 + 90.0 * h1;
         for _ in 0..4000 {
@@ -1410,6 +1423,7 @@ fn pumped_wet_well_empties_without_going_dry() {
             eta: vec![rng.range(0.0, 1.0)],
             q: vec![0.0],
             face_area: Vec::new(),
+            conduit_area: Vec::new(),
         };
         let dt = 10f64.powf(rng.range(-0.5, 2.0));
         for n in 0..3000 {
@@ -1482,6 +1496,7 @@ fn a_step_pump_settles_on_its_step() {
             eta: vec![0.0, 4.0],
             q: vec![0.0],
             face_area: Vec::new(),
+            conduit_area: Vec::new(),
         };
         let dt = rng.range(1.0, 30.0);
         let mut last = Vec::new();
@@ -1541,6 +1556,7 @@ fn pumps_between_volumes_never_draw_below_the_inlet() {
             eta: eta0.clone(),
             q: vec![0.0],
             face_area: Vec::new(),
+            conduit_area: Vec::new(),
         };
         let r = step(&net, &mut s, &[0.0, 0.0], dt, &StepOptions::default()).unwrap_or_else(|e| {
             panic!(

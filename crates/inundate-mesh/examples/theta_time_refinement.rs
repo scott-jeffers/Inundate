@@ -48,6 +48,7 @@ fn main() {
             eta: (0..grid.cells()).map(|c| zs0(centre(c).0)).collect(),
             q: vec![0.0; net.links()],
             face_area: Vec::new(),
+            conduit_area: Vec::new(),
         };
         let opts = StepOptions {
             g,

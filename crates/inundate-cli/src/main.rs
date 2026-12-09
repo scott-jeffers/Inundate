@@ -152,6 +152,7 @@ fn run_inp(a: &Args) -> Result<(), String> {
     let mut im = parse_inp(&text, max_segment).map_err(|e| e.to_string())?;
     if a.swmm5 {
         im.options.normal_flow_limit = im.swmm_normal_flow;
+        im.options.swmm_momentum = true;
     } else if im.swmm_normal_flow.is_some() {
         im.notes
             .push("option NORMAL_FLOW_LIMITED: applied only under --swmm5 (spec 8)".to_string());

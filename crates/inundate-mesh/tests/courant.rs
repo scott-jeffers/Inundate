@@ -34,6 +34,7 @@ fn spreading(u: f64) -> (inundate_hydraulics::step::Network, State, usize) {
             eta,
             q,
             face_area: Vec::new(),
+            conduit_area: Vec::new(),
         },
         centre,
     )

@@ -73,6 +73,7 @@ fn still_water_stays_still() {
             eta: vec![level; n],
             q: vec![0.0; net.conduits.len()],
             face_area: Vec::new(),
+            conduit_area: Vec::new(),
         };
         for _ in 0..20 {
             step(&net, &mut s, &vec![0.0; n], 30.0, &StepOptions::default()).expect("steps");
@@ -108,6 +109,7 @@ fn closed_networks_conserve_mass_every_step() {
                     .collect(),
                 q: vec![0.0; net.conduits.len()],
                 face_area: Vec::new(),
+                conduit_area: Vec::new(),
             };
             let src: Vec<f64> = (0..n).map(|_| rng.range(0.0, 0.05)).collect();
             let opts = StepOptions {
@@ -162,6 +164,7 @@ fn theta_is_admitted_from_0_7_to_1() {
         eta: vec![1.0; 4],
         q: vec![0.0; net.conduits.len()],
         face_area: Vec::new(),
+        conduit_area: Vec::new(),
     };
     let try_step = |theta: f64, experimental_theta: bool| {
         let mut s = s0.clone();
@@ -213,6 +216,7 @@ fn large_steps_stay_conservative_and_bounded() {
                 .collect(),
             q: vec![0.0; net.conduits.len()],
             face_area: Vec::new(),
+            conduit_area: Vec::new(),
         };
         let src: Vec<f64> = (0..n)
             .map(|_| {
@@ -262,6 +266,7 @@ fn theta_sweep() {
                             .collect(),
                         q: vec![0.0; net.conduits.len()],
                         face_area: Vec::new(),
+                        conduit_area: Vec::new(),
                     };
                     let src: Vec<f64> = (0..n)
                         .map(|_| {
@@ -328,6 +333,7 @@ fn draining_to_a_boundary_balances() {
                 .collect(),
             q: vec![0.0; net.conduits.len()],
             face_area: Vec::new(),
+            conduit_area: Vec::new(),
         };
         let v0: f64 = net
             .volumes
@@ -427,6 +433,7 @@ fn a1d001_normal_depth_by_time_stepping() {
             eta: inverts.clone(),
             q: vec![0.0; 10],
             face_area: Vec::new(),
+            conduit_area: Vec::new(),
         };
         let mut steps = 0;
         loop {
@@ -507,6 +514,7 @@ fn a1d002_surcharged_grade_line_by_time_stepping() {
         eta: vec![101.5; 5],
         q: vec![0.0; 5],
         face_area: Vec::new(),
+        conduit_area: Vec::new(),
     };
     for _ in 0..20_000 {
         let before = s.eta.clone();
@@ -601,6 +609,7 @@ fn a1d005_backwater_through_manholes() {
         eta: inverts.iter().map(|z| z + 0.7).collect(),
         q: vec![0.0; 20],
         face_area: Vec::new(),
+        conduit_area: Vec::new(),
     };
     for _ in 0..4000 {
         let before = s.eta.clone();
@@ -658,6 +667,7 @@ fn backflow_fills_a_nearly_dry_storage() {
         eta: vec![0.001],
         q: vec![0.0],
         face_area: Vec::new(),
+        conduit_area: Vec::new(),
     };
     let opts = StepOptions::default();
     let mut highest = 0.0_f64;
@@ -717,6 +727,7 @@ fn normal_flow_limit_caps_a_steep_pipe_at_its_upstream_normal_flow() {
             eta: vec![h1, -drop + h2],
             q: vec![q0],
             face_area: Vec::new(),
+            conduit_area: Vec::new(),
         };
         let opts = StepOptions {
             normal_flow_limit: rule,
@@ -736,4 +747,84 @@ fn normal_flow_limit_caps_a_steep_pipe_at_its_upstream_normal_flow() {
     }
     assert!(!capped(run(0.1, Some(Slope))));
     assert!(run(0.4, None) > 1.5 * q_norm);
+}
+
+/// `--swmm5` conduit momentum: one step reproduces EPA SWMM 5's update
+/// (`dwflow.c`, `dwflow_findConduitFlow`, transcribed here term by term) with `Q^n` as the
+/// iterate, at a Froude number between 1/2 and 1 so that the upstream weighting is partial,
+/// and with `INERTIAL_DAMPING NONE` as in EXTRAN Example 1 (spec 8).
+#[test]
+fn swmm_momentum_reproduces_epa_swmm_conduit_update() {
+    let (d, len, n, g, dt): (f64, f64, f64, f64, f64) = (1.0, 100.0, 0.013, 9.80665, 5.0);
+    let section = Section::circular(d);
+    let (z1, z2) = (1.0, 0.5);
+    let (h1, h2) = (1.6, 1.05); // end depths 0.6 and 0.55
+    let a_old = 0.40;
+    let big = 1.0e12; // node areas so large that the levels do not move in one step
+    let net = Network {
+        volumes: vec![
+            VolumeFn::Prismatic(Prismatic::new(z1, big)),
+            VolumeFn::Prismatic(Prismatic::new(z2, big)),
+        ],
+        conduits: vec![Conduit {
+            from: End::Volume(0),
+            to: End::Volume(1),
+            section,
+            length: len,
+            n,
+            z_from: z1,
+            z_to: z2,
+            flap_gate: false,
+            closed: false,
+        }],
+        structures: Vec::new(),
+        faces: Vec::new(),
+    };
+    // EPA SWMM's terms, with SI gravity and roughness factor g n².
+    let (y1, y2) = (h1 - z1, h2 - z2);
+    let ym = 0.5 * (y1 + y2);
+    let (a1, a2, am) = (circle_area(d, y1), circle_area(d, y2), circle_area(d, ym));
+    let (r1, rm) = (a1 / circle_perimeter(d, y1), am / circle_perimeter(d, ym));
+    let wm = 2.0 * (ym * (d - ym)).sqrt();
+    let q_old = 0.75 * am * (g * am / wm).sqrt(); // Froude 0.75 at mid-section
+    let v = q_old / am;
+    let fr = v / (g * am / wm).sqrt();
+    let sigma_fr = 2.0 * (1.0 - fr);
+    let rho = sigma_fr; // flowing forwards, not full, h1 ≥ h2
+    let (aw, rw) = (a1 + (am - a1) * rho, r1 + (rm - r1) * rho);
+    let sigma = 1.0; // INERTIAL_DAMPING NONE
+    let dq1 = dt * g * n * n / rw.powf(4.0 / 3.0) * v.abs();
+    let dq2 = dt * g * aw * (h2 - h1) / len;
+    let dq3 = 2.0 * v * (am - a_old) * sigma;
+    let dq4 = dt * v * v * (a2 - a1) / len * sigma;
+    let expected = (q_old - dq2 + dq3 + dq4) / (1.0 + dq1);
+
+    let mut s = State {
+        eta: vec![h1, h2],
+        q: vec![q_old],
+        face_area: Vec::new(),
+        conduit_area: vec![a_old],
+    };
+    let opts = StepOptions {
+        swmm_momentum: true,
+        conduit_damping: false,
+        ..StepOptions::default()
+    };
+    step(&net, &mut s, &[0.0, 0.0], dt, &opts).expect("step");
+    assert!(
+        (s.q[0] - expected).abs() < 1e-9 * expected,
+        "{} vs {expected}",
+        s.q[0]
+    );
+    // The mid-section area is kept as the next step's `aOld`.
+    assert_eq!(s.conduit_area, vec![am]);
+    // The default engine keeps no conduit areas.
+    let mut s = State {
+        eta: vec![h1, h2],
+        q: vec![q_old],
+        face_area: Vec::new(),
+        conduit_area: Vec::new(),
+    };
+    step(&net, &mut s, &[0.0, 0.0], dt, &StepOptions::default()).expect("step");
+    assert!(s.conduit_area.is_empty());
 }

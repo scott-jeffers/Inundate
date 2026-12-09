@@ -50,6 +50,7 @@ fn main() {
             eta: eta_c,
             q: vec![0.0; net.links()],
             face_area: Vec::new(),
+            conduit_area: Vec::new(),
         };
         // After the output directory: `--damped-advection` selects the damped face advection,
         // `--theta T` the implicitness (spec 4.1).

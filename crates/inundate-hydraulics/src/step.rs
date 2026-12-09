@@ -306,6 +306,21 @@ pub struct Face {
     pub next: Option<usize>,
 }
 
+/// When a conduit's flow is limited to normal flow at its upstream depth (EPA SWMM's
+/// `NORMAL_FLOW_LIMITED`, spec 8). The limit applies when the test passes and the flow at
+/// time `n` has reached that normal flow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NormalFlowLimit {
+    /// Never.
+    Off,
+    /// When the water surface slopes less than the bed.
+    Slope,
+    /// When the Froude number is at least 1.
+    Froude,
+    /// When either holds (SWMM's default).
+    Both,
+}
+
 /// The momentum model (spec 4.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Momentum {
@@ -329,6 +344,9 @@ pub struct StepOptions {
     /// SWMM's partial inertial damping of conduit advection (`INERTIAL_DAMPING PARTIAL`,
     /// spec 4.3). `false` keeps the full advection term at every Froude number (`NONE`).
     pub conduit_damping: bool,
+    /// SWMM's `NORMAL_FLOW_LIMITED` for conduits (spec 8): when the test passes, a conduit's
+    /// flow is the Manning normal flow at its upstream depth, a function of that depth only.
+    pub normal_flow_limit: NormalFlowLimit,
     /// Least weight of the new flow in each structure's volume transfer over a step: 1/2 is
     /// trapezoidal (EPA SWMM averages old and new flows), 1 fully implicit. Each structure
     /// raises it to `1 − 1/z` when stiff (spec 6.1).
@@ -346,6 +364,7 @@ impl Default for StepOptions {
             experimental_theta: false,
             momentum: Momentum::Full,
             conduit_damping: true,
+            normal_flow_limit: NormalFlowLimit::Off,
             structure_theta: 0.5,
             g: STANDARD_GRAVITY,
             newton: NewtonOptions::default(),
@@ -619,6 +638,7 @@ pub fn step(
         c[j] = k / (theta_j * dt);
         q_old[j] = q_now;
     }
+    let free_init = normal_flow_limited(net, state, opts, nl);
     let sol = solve_links(
         net,
         state,
@@ -632,6 +652,7 @@ pub fn step(
         &big_g,
         &c,
         &q_old,
+        free_init,
     )?;
     let v_new: f64 = (0..nv).map(|i| net.volumes[i].volume(sol.eta[i])).sum();
     let mass_error = v_new - v_old - dt * sources.iter().sum::<f64>() - sol.boundary_inflow;
@@ -676,6 +697,7 @@ fn solve_links(
     big_g: &[f64],
     c: &[f64],
     q_old: &[f64],
+    free_init: Vec<Option<(bool, f64, f64)>>,
 ) -> Result<Solved, SolveError> {
     // One-way links (outlets and pumps, spec 6.1) whose new flow comes out negative are closed
     // and the step is solved again, at most MAX_ONE_WAY_RESOLVES times.
@@ -694,12 +716,13 @@ fn solve_links(
         (End::Volume(f), End::Volume(t)) => Some((f, t)),
         _ => None,
     };
+    // Conduits limited to normal flow (spec 8) arrive in `free_init`; they are free links too.
     let mut free: Vec<Option<(bool, f64, f64)>> = (0..nl)
         .map(|j| {
             if (nc..nc + ns).contains(&j) && vol_ends(j).is_some() {
                 free_exchange(&net.structures[j - nc], lev_n(ends[j].0), lev_n(ends[j].1))
             } else {
-                None
+                free_init[j]
             }
         })
         .collect();
@@ -715,7 +738,20 @@ fn solve_links(
         }
         let mut ends_eff = ends.to_vec();
         for j in 0..nl {
-            let (Some((from_up, q, k)), Some((f, t))) = (free[j], vol_ends(j)) else {
+            let Some((from_up, q, k)) = free[j] else {
+                continue;
+            };
+            // A free link to a fixed head is an outflow of its upstream volume in both passes.
+            if let (End::Volume(u), End::Head(_)) = ends[j]
+                && from_up
+            {
+                ends_eff[j] = (End::Volume(u), End::Head(state.eta[u]));
+                big_g[j] = q;
+                c[j] = k / (th[j] * dt);
+                q_old[j] = q;
+                continue;
+            }
+            let Some((f, t)) = vol_ends(j) else {
                 continue;
             };
             if transfers.is_some() {
@@ -750,8 +786,7 @@ fn solve_links(
         };
         let clipped: Vec<bool> = (0..nl)
             .map(|j| {
-                (nc..nc + ns).contains(&j)
-                    && (one_way(j) || free[j].is_some())
+                (free[j].is_some() || ((nc..nc + ns).contains(&j) && one_way(j)))
                     && c[j] > 0.0
                     && matches!(ends[j], (End::Volume(_), End::Head(_)))
             })
@@ -925,9 +960,10 @@ fn solve_links(
                 resolves += 1;
                 continue;
             }
-            if free.iter().any(Option::is_some) {
+            if (0..nl).any(|j| free[j].is_some() && vol_ends(j).is_some()) {
                 transfers = Some(
                     (0..nl)
+                        .filter(|&j| vol_ends(j).is_some())
                         .filter_map(|j| {
                             free[j].map(|(from_up, _, _)| {
                                 let moved = dt * (th[j] * q_new[j] + (1.0 - th[j]) * q_old[j]);
@@ -952,6 +988,72 @@ fn solve_links(
             resolves,
         });
     }
+}
+
+/// Conduits whose flow is limited to normal flow this step (spec 8): for each, whether `from`
+/// is the upstream end, and the Manning normal flow at the upstream depth with its slope.
+/// The upstream end is the higher invert, and must be a volume; the limit applies when the
+/// option's test passes and the flow at time `n`, run downhill, has reached that normal flow.
+fn normal_flow_limited(
+    net: &Network,
+    state: &State,
+    opts: &StepOptions,
+    nl: usize,
+) -> Vec<Option<(bool, f64, f64)>> {
+    let mut free = vec![None; nl];
+    if opts.normal_flow_limit == NormalFlowLimit::Off {
+        return free;
+    }
+    let level = |e: End| match e {
+        End::Volume(i) => state.eta[i],
+        End::Head(h) => h,
+    };
+    for (j, k) in net.conduits.iter().enumerate() {
+        let from_up = k.z_from > k.z_to;
+        let (up, z_up, dn, z_dn) = if from_up {
+            (k.from, k.z_from, k.to, k.z_to)
+        } else {
+            (k.to, k.z_to, k.from, k.z_from)
+        };
+        if k.z_from == k.z_to || !matches!(up, End::Volume(_)) {
+            continue;
+        }
+        let s0 = (z_up - z_dn) / k.length;
+        let h_up = level(up) - z_up;
+        let d = k.section.depth();
+        let rising = match k.section {
+            Section::Circular { d } => 0.9381 * d,
+            Section::Trapezoid { depth, .. } => depth,
+        };
+        if !(h_up > 0.0 && h_up < rising) {
+            continue;
+        }
+        let q_down = if from_up { state.q[j] } else { -state.q[j] };
+        let slope_test = (level(up) - level(dn)) / k.length < s0;
+        let froude_test = {
+            let h = 0.5 * ((level(k.from) - k.z_from).max(0.0) + (level(k.to) - k.z_to).max(0.0));
+            let (a, w) = (k.section.area(h), k.section.top_width(h));
+            a > 0.0 && w > 0.0 && (q_down / a).abs() >= (opts.g * a / w).sqrt()
+        };
+        let applies = match opts.normal_flow_limit {
+            NormalFlowLimit::Off => false,
+            NormalFlowLimit::Slope => slope_test,
+            NormalFlowLimit::Froude => froude_test,
+            NormalFlowLimit::Both => slope_test || froude_test,
+        };
+        let qn = |h: f64| crate::section::manning_flow(&k.section, k.n, s0, h);
+        let q_normal = qn(h_up);
+        if !applies || q_down < q_normal || q_normal <= 0.0 {
+            continue;
+        }
+        let dh = 1e-7 * d;
+        let slope = (qn((h_up + dh).min(rising)) - qn((h_up - dh).max(0.0)))
+            / ((h_up + dh).min(rising) - (h_up - dh).max(0.0));
+        if slope > 0.0 {
+            free[j] = Some((from_up, q_normal, slope));
+        }
+    }
+    free
 }
 
 /// The free regime of an exchange between two volumes (spec 7): with the lower level below

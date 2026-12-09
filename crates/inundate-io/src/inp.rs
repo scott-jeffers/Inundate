@@ -18,7 +18,7 @@ use super::{
 };
 use inundate_geom::Section;
 use inundate_hydraulics::step::{
-    End, State, StepOptions, Structure, StructureKind, stable_dt, step,
+    End, NormalFlowLimit, State, StepOptions, Structure, StructureKind, stable_dt, step,
 };
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -56,7 +56,6 @@ const SOLVER_OPTIONS: &[&str] = &[
     "WET_STEP",
     "DRY_STEP",
     "RULE_STEP",
-    "NORMAL_FLOW_LIMITED",
     "FORCE_MAIN_EQUATION",
     "VARIABLE_STEP",
     "LENGTHENING_STEP",
@@ -207,6 +206,16 @@ pub fn parse_inp(text: &str, max_segment: Option<f64>) -> Result<InpModel, Model
     let offsets_are_depths =
         !opt("LINK_OFFSETS").is_some_and(|v| v.eq_ignore_ascii_case("ELEVATION"));
     let mut options = StepOptions::default();
+    // SWMM's default is BOTH.
+    options.normal_flow_limit = match opt("NORMAL_FLOW_LIMITED")
+        .map(str::to_ascii_uppercase)
+        .as_deref()
+    {
+        None | Some("BOTH") => NormalFlowLimit::Both,
+        Some("SLOPE") => NormalFlowLimit::Slope,
+        Some("FROUDE") => NormalFlowLimit::Froude,
+        Some(o) => return Err(bad(format!("NORMAL_FLOW_LIMITED {o} is not supported"))),
+    };
     match opt("INERTIAL_DAMPING")
         .map(str::to_ascii_uppercase)
         .as_deref()
@@ -268,6 +277,7 @@ pub fn parse_inp(text: &str, max_segment: Option<f64>) -> Result<InpModel, Model
             "ALLOW_PONDING",
             "LINK_OFFSETS",
             "INERTIAL_DAMPING",
+            "NORMAL_FLOW_LIMITED",
             "START_DATE",
             "START_TIME",
             "END_DATE",

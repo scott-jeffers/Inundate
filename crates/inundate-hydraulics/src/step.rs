@@ -11,7 +11,7 @@
 //! `n`. These choices were measured on Benchmark1D2D A1D-005; see spec 4.3.
 
 use crate::newton::{ATOL_FLOOR, Edge, NewtonOptions, NewtonStats, SolveError, solve};
-use crate::section::critical_depth;
+use crate::section::{critical_depth, normal_depth};
 use inundate_geom::{Hinges, Pixels, Prismatic, Section, VolumeFn};
 
 /// Standard gravity, m/s² (the value Benchmark1D2D's references use).
@@ -1300,19 +1300,33 @@ pub fn step(
         let from_upwind = q > 0.0 || (q == 0.0 && eta_f >= eta_t);
         let (h_from, h_to) = (eta_f - k.z_from, eta_t - k.z_to);
         let h_up = if from_upwind { h_from } else { h_to };
-        let swmm = opts
-            .swmm_momentum
-            .then(|| SwmmEnds::new(k, h_from, h_to))
-            .filter(|e| {
-                // EPA SWMM keeps the end-mean area of a dry conduit as its next `aOld`.
-                new_conduit_area[j] = 0.5 * (e.a1 + e.a2);
-                e.a_mid > SWMM_FUDGE * SWMM_FUDGE
-            });
-        if k.section.area(h_up) <= 0.0 || (opts.swmm_momentum && swmm.is_none()) {
+        let swmm = opts.swmm_momentum.then(|| {
+            let offset = |e: End, z: f64| match e {
+                End::Volume(i) => z - net.volumes[i].bottom(),
+                // An outfall's offset counts from its water level (EPA SWMM's getFlowClass).
+                End::Head(h) => (z - h).max(0.0),
+            };
+            SwmmEnds::new(
+                k,
+                q,
+                (eta_f, eta_t),
+                (offset(k.from, k.z_from), offset(k.to, k.z_to)),
+                g,
+            )
+        });
+        if let Some(e) = &swmm {
+            // EPA SWMM keeps the end-mean area of a dry conduit as its next `aOld`.
+            new_conduit_area[j] = 0.5 * (e.a1 + e.a2);
+        }
+        let dry = match &swmm {
+            Some(e) => e.class == SwmmClass::Dry || e.a_mid <= SWMM_FUDGE * SWMM_FUDGE,
+            None => k.section.area(h_up) <= 0.0,
+        };
+        if dry {
             continue; // dry link: no flow, no conductance
         }
         q_old[j] = q;
-        if let Some(e) = swmm {
+        if let Some(e) = &swmm {
             // EPA SWMM 5's momentum update (spec 8), with Q^n in place of EPA SWMM's
             // Picard iterate and θ-weighted gravity.
             new_conduit_area[j] = e.a_mid;
@@ -1322,11 +1336,25 @@ pub fn step(
                 .copied()
                 .unwrap_or(e.a_mid)
                 .max(SWMM_FUDGE * SWMM_FUDGE);
-            let t = swmm_momentum(k, &e, q, a_old, eta_f >= eta_t, opts, dt);
+            let t = swmm_momentum(k, e, q, a_old, e.h1 >= e.h2, opts, dt);
             max_courant = max_courant.max(t.v.abs() * dt / k.length);
-            c[j] = g * t.a_wtd / (k.length * t.denom);
-            big_g[j] = (q + t.dq34 - g * dt * (1.0 - theta) * t.a_wtd / k.length * (eta_t - eta_f))
-                / t.denom;
+            let k_head = g * t.a_wtd / (k.length * t.denom);
+            if e.class == SwmmClass::Subcritical {
+                c[j] = k_head;
+                big_g[j] = (q + t.dq34
+                    - g * dt * (1.0 - theta) * t.a_wtd / k.length * (eta_t - eta_f))
+                    / t.denom;
+            } else {
+                // One end at critical (or normal) depth: its head is fixed, and the flow
+                // follows the other end only. Taken, as the normal flow limit is, as the
+                // tangent at the time-n levels in the symmetric form of structures
+                // (Section 6.1): Q = Q* + k (Δη_from − Δη_to).
+                let q_star = (q + t.dq34 - g * dt * t.a_wtd / k.length * (e.h2 - e.h1)) / t.denom;
+                let dq = theta * dt * k_head;
+                th[j] = 1.0;
+                big_g[j] = q_star - dq * (eta_f - eta_t);
+                c[j] = dq / dt;
+            }
         } else {
             let h = 0.5 * (h_from.max(0.0) + h_to.max(0.0));
             let area = k.section.area(h);
@@ -1370,7 +1398,12 @@ pub fn step(
             big_g[j] =
                 (q - adv - g * dt * (1.0 - theta) * area / k.length * (eta_t - eta_f)) / denom;
         }
-        if let Some(rule) = opts.normal_flow_limit {
+        // EPA SWMM checks the normal flow limit only for its subcritical and supercritical
+        // classes, never at a critical end.
+        let swmm_sub = swmm
+            .as_ref()
+            .is_none_or(|e| e.class == SwmmClass::Subcritical);
+        if let (Some(rule), true) = (opts.normal_flow_limit, swmm_sub) {
             // EPA SWMM 5's normal flow limit (dwflow.c, checkNormalFlow; public domain),
             // decided at time n against the dynamic flow at time-n levels (spec 8).
             let q_dyn = big_g[j] - theta * dt * c[j] * (eta_t - eta_f);
@@ -2309,9 +2342,27 @@ enum Regime {
 /// EPA SWMM 5's `FUDGE` (0.0001 ft), m: the least depth of a conduit end (`dwflow.c`).
 const SWMM_FUDGE: f64 = 0.0001 * 0.3048;
 
+/// EPA SWMM 5's flow classes of a conduit (`dwflow.c`, `getFlowClass`), as Inundate uses
+/// them: its supercritical class acts as subcritical here, and its three dry classes as one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SwmmClass {
+    Subcritical,
+    /// The upstream end at the lesser of critical and normal depth.
+    UpCritical,
+    /// The downstream end at the lesser of critical and normal depth.
+    DnCritical,
+    /// No flow: both ends dry, or one end dry with the other end's head below its invert.
+    Dry,
+}
+
 /// A conduit's end and mid-section geometry as EPA SWMM 5 takes it (`dwflow.c`,
-/// `dwflow_findConduitFlow`; public domain): depths at least [`SWMM_FUDGE`] and at most full.
+/// `dwflow_findConduitFlow`, `getFlowClass` and `findSurfArea`; public domain): heads raised
+/// to the end inverts, depths at least [`SWMM_FUDGE`] and at most full, and an end at the
+/// lesser of critical and normal depth where its class says so.
 struct SwmmEnds {
+    class: SwmmClass,
+    h1: f64,
+    h2: f64,
     y1: f64,
     y2: f64,
     a1: f64,
@@ -2321,12 +2372,89 @@ struct SwmmEnds {
 }
 
 impl SwmmEnds {
-    fn new(k: &Conduit, h_from: f64, h_to: f64) -> Self {
+    /// `levels` are the end nodes' levels, `offsets` the conduit's end offsets above its
+    /// nodes' inverts (for an outfall, above its level), `q` the flow at time `n`.
+    fn new(k: &Conduit, q: f64, levels: (f64, f64), offsets: (f64, f64), g: f64) -> Self {
         let full = k.section.depth();
-        let y1 = h_from.max(SWMM_FUDGE).min(full);
-        let y2 = h_to.max(SWMM_FUDGE).min(full);
+        let mut h1 = levels.0.max(k.z_from);
+        let mut h2 = levels.1.max(k.z_to);
+        // Unclamped depths decide the class; EPA SWMM's `y > FUDGE` tests them.
+        let (d1, d2) = (h1 - k.z_from, h2 - k.z_to);
+        let mut y1 = d1.max(SWMM_FUDGE).min(full);
+        let mut y2 = d2.max(SWMM_FUDGE).min(full);
+        // The lesser of critical and normal depth for |q| (link_getYcrit, link_getYnorm).
+        let end_depth = || {
+            let s0 = ((k.z_from - k.z_to) / k.length).abs();
+            let yc = critical_depth(&k.section, q.abs(), g);
+            let yn = normal_depth(&k.section, k.n, s0, q.abs());
+            (yc, yn)
+        };
+        let wet = |d: f64| d > SWMM_FUDGE;
+        let class = if y1 >= full && y2 >= full {
+            SwmmClass::Subcritical
+        } else if wet(d1) && wet(d2) {
+            if q < 0.0 && offsets.0 > 0.0 {
+                let (yc, yn) = end_depth();
+                if y1 < yc.min(yn) {
+                    SwmmClass::UpCritical
+                } else {
+                    SwmmClass::Subcritical
+                }
+            } else if q >= 0.0 && offsets.1 > 0.0 {
+                let (yc, yn) = end_depth();
+                if y2 < yc.min(yn) {
+                    SwmmClass::DnCritical
+                } else {
+                    SwmmClass::Subcritical
+                }
+            } else {
+                SwmmClass::Subcritical
+            }
+        } else if !wet(d1) && !wet(d2) {
+            SwmmClass::Dry
+        } else if wet(d2) {
+            if h2 < k.z_from {
+                SwmmClass::Dry // UP_DRY
+            } else if offsets.0 > 0.0 {
+                SwmmClass::UpCritical
+            } else {
+                SwmmClass::Subcritical
+            }
+        } else if h1 < k.z_to {
+            SwmmClass::Dry // DN_DRY
+        } else if offsets.1 > 0.0 {
+            SwmmClass::DnCritical
+        } else {
+            SwmmClass::Subcritical
+        };
+        // findSurfArea: a critical end takes the lesser of critical and normal depth, and a
+        // dry end of a dry class the least depth.
+        match class {
+            SwmmClass::UpCritical => {
+                let (yc, yn) = end_depth();
+                y1 = yc.min(yn).max(SWMM_FUDGE);
+                h1 = k.z_from + y1;
+            }
+            SwmmClass::DnCritical => {
+                let (yc, yn) = end_depth();
+                y2 = yc.min(yn).max(SWMM_FUDGE);
+                h2 = k.z_to + y2;
+            }
+            SwmmClass::Dry => {
+                if !wet(d1) {
+                    y1 = SWMM_FUDGE;
+                }
+                if !wet(d2) {
+                    y2 = SWMM_FUDGE;
+                }
+            }
+            SwmmClass::Subcritical => {}
+        }
         let y_mid = 0.5 * (y1 + y2);
         Self {
+            class,
+            h1,
+            h2,
             y1,
             y2,
             a1: k.section.area(y1),

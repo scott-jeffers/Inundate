@@ -828,3 +828,66 @@ fn swmm_momentum_reproduces_epa_swmm_conduit_update() {
     step(&net, &mut s, &[0.0, 0.0], dt, &StepOptions::default()).expect("step");
     assert!(s.conduit_area.is_empty());
 }
+
+/// `--swmm5` end conditions (EPA SWMM 5's `getFlowClass` and `findSurfArea`; spec 8). A
+/// conduit dropping into a junction through an offset sees the lesser of critical and normal
+/// depth at that end whenever the junction is lower, so its flow does not depend on how much
+/// lower; without the offset it does. And a conduit whose upstream head is below its
+/// downstream invert, with that end dry, carries nothing.
+#[test]
+fn swmm_end_conditions_hold_an_offset_end_at_critical_depth() {
+    let (d, len, n) = (1.0, 100.0, 0.013);
+    let big = 1.0e12;
+    let net = |z_to: f64, node_to: f64, z_from: f64| Network {
+        volumes: vec![
+            VolumeFn::Prismatic(Prismatic::new(z_from, big)),
+            VolumeFn::Prismatic(Prismatic::new(node_to, big)),
+        ],
+        conduits: vec![Conduit {
+            from: End::Volume(0),
+            to: End::Volume(1),
+            section: Section::circular(d),
+            length: len,
+            n,
+            z_from,
+            z_to,
+            flap_gate: false,
+            closed: false,
+        }],
+        structures: Vec::new(),
+        faces: Vec::new(),
+    };
+    let opts = StepOptions {
+        swmm_momentum: true,
+        ..StepOptions::default()
+    };
+    let run = |net: &Network, eta: [f64; 2], q0: f64| {
+        let mut s = State {
+            eta: eta.to_vec(),
+            q: vec![q0],
+            face_area: Vec::new(),
+            conduit_area: Vec::new(),
+        };
+        step(net, &mut s, &[0.0, 0.0], 1.0, &opts).expect("step");
+        s.q[0]
+    };
+    let q0 = 0.3;
+    // Offset of 0.5 m at the downstream end: the junction's level, from dry to a few
+    // centimetres into the pipe (below critical depth for 0.3 m³/s), leaves the flow alone.
+    let offset = net(0.5, 0.0, 1.0);
+    let flows: Vec<f64> = [0.2, 0.52, 0.55]
+        .iter()
+        .map(|&lv| run(&offset, [1.4, lv], q0))
+        .collect();
+    assert!(flows[0] > 0.0);
+    for f in &flows[1..] {
+        assert!((f - flows[0]).abs() < 1e-9 * flows[0], "{flows:?}");
+    }
+    // No offset: the downstream level counts.
+    let flush = net(0.5, 0.5, 1.0);
+    let (a, b) = (run(&flush, [1.4, 0.52], q0), run(&flush, [1.4, 0.55], q0));
+    assert!((a - b).abs() > 1e-4 * a, "{a} {b}");
+    // DN_DRY: upstream head (0.3 m) below the downstream invert (0.5 m), downstream end dry.
+    let adverse = net(0.5, -1.0, 0.0);
+    assert_eq!(run(&adverse, [0.3, -0.9], 0.1), 0.0);
+}

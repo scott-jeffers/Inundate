@@ -12,7 +12,7 @@ from pathlib import Path
 
 EXPECTED_PASS = [
     "A1D-001", "A1D-002", "A1D-003", "A1D-004", "A1D-005",
-    "A2A-001",
+    "A2A-001", "A2A-010",
     "A12-010", "A12-011", "A12-012",
     "A1F-001", "A1F-043",
 ]
@@ -20,7 +20,6 @@ EXPECTED_PASS = [
 OPTIONAL_PASS = ["A2C-EA4"]
 KNOWN_FAILING = {
     "B-EXTRAN-001": "docs/results/stage1b-extran.md",
-    "A2A-010": "docs/results/stage2a-boundaries.md (convergence inconclusive; benchmark1d2d#21)",
     "A1F-040": "docs/results/stage2a-1d-cases.md",
     "A1F-010": "docs/results/stage2a-1d-cases.md",
 }

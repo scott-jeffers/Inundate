@@ -13,9 +13,11 @@
 use std::f64::consts::PI;
 
 mod shape;
+mod storage;
 mod swmm_tables;
 
 pub use shape::{Shape, ShapeKind, ShapedVolume};
+pub use storage::{AreaCurve, StorageVolume};
 
 /// A volume function with its convex split `V = P − Q`.
 #[derive(Debug, Clone, PartialEq)]
@@ -32,6 +34,9 @@ pub enum VolumeFn {
     /// A conduit segment of any other EPA SWMM shape ([`Shape`]), closed at full depth, with
     /// the Jordan split of its width. `Q ≠ 0` wherever the width falls, and above full.
     Shaped(ShapedVolume),
+    /// A storage unit whose plan area varies with depth ([`AreaCurve`]), with the Jordan
+    /// split of its area. `Q ≠ 0` wherever the area falls.
+    Storage(StorageVolume),
     /// The sum of several volume functions, for example a manhole shaft plus the pipe ends.
     Sum(Vec<VolumeFn>),
 }
@@ -46,6 +51,7 @@ impl VolumeFn {
             Self::Circular(s) => s.invert,
             Self::Trapezoid(s) => s.invert,
             Self::Shaped(s) => s.invert,
+            Self::Storage(s) => s.invert,
             Self::Sum(v) => v.iter().map(Self::bottom).fold(f64::INFINITY, f64::min),
         }
     }
@@ -59,6 +65,7 @@ impl VolumeFn {
             Self::Circular(s) => s.p(eta),
             Self::Trapezoid(s) => s.p(eta),
             Self::Shaped(s) => s.p(eta),
+            Self::Storage(s) => s.p(eta),
             Self::Sum(v) => v.iter().map(|f| f.p(eta)).sum(),
         }
     }
@@ -71,6 +78,7 @@ impl VolumeFn {
             Self::Circular(s) => s.q(eta),
             Self::Trapezoid(s) => s.q(eta),
             Self::Shaped(s) => s.q(eta),
+            Self::Storage(s) => s.q(eta),
             Self::Sum(v) => v.iter().map(|f| f.q(eta)).sum(),
         }
     }
@@ -84,6 +92,7 @@ impl VolumeFn {
             Self::Circular(s) => s.p_slope(eta),
             Self::Trapezoid(s) => s.p_slope(eta),
             Self::Shaped(s) => s.p_slope(eta),
+            Self::Storage(s) => s.p_slope(eta),
             Self::Sum(v) => v.iter().map(|f| f.p_slope(eta)).sum(),
         }
     }
@@ -96,6 +105,7 @@ impl VolumeFn {
             Self::Circular(s) => s.q_slope(eta),
             Self::Trapezoid(s) => s.q_slope(eta),
             Self::Shaped(s) => s.q_slope(eta),
+            Self::Storage(s) => s.q_slope(eta),
             Self::Sum(v) => v.iter().map(|f| f.q_slope(eta)).sum(),
         }
     }
@@ -109,6 +119,7 @@ impl VolumeFn {
             Self::Circular(s) => s.volume(eta),
             Self::Trapezoid(s) => s.volume(eta),
             Self::Shaped(s) => s.volume(eta),
+            Self::Storage(s) => s.volume(eta),
             Self::Sum(v) => v.iter().map(|f| f.volume(eta)).sum(),
         }
     }
@@ -122,7 +133,20 @@ impl VolumeFn {
             Self::Circular(s) => s.surface_width(eta) * s.length,
             Self::Trapezoid(s) => s.section.top_width(eta - s.invert) * s.length,
             Self::Shaped(s) => s.slope(eta),
+            Self::Storage(s) => s.slope(eta),
             Self::Sum(v) => v.iter().map(|f| f.slope(eta)).sum(),
+        }
+    }
+
+    /// The volume's full plan area, which scales the solver's level tolerance (spec 5.2.1):
+    /// `p` at the top of its range. That is `p` far above everything except for a storage
+    /// unit, whose area curve goes on growing above its full depth: there, `p` at full depth.
+    #[must_use]
+    pub fn full_area(&self) -> f64 {
+        match self {
+            Self::Storage(s) => s.full_area(),
+            Self::Sum(v) => v.iter().map(Self::full_area).sum(),
+            _ => self.p_slope(1e300),
         }
     }
 
@@ -132,6 +156,7 @@ impl VolumeFn {
         match self {
             Self::Prismatic(_) | Self::Pixels(_) => true,
             Self::Circular(_) | Self::Trapezoid(_) | Self::Shaped(_) => false,
+            Self::Storage(s) => s.is_convex(),
             Self::Sum(v) => v.iter().all(Self::is_convex),
         }
     }

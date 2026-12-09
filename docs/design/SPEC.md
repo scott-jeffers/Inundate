@@ -203,7 +203,7 @@ The user sets the maximum step. The engine reduces it only when an explicit cons
   - every volume stays non-negative, `V_i(η_i) ≥ 0`, and continuity holds exactly. So no volume is drained below empty, and no depth clipping is needed. (A dry volume's `η` may sit below its bed; its depth is `0`.)
 - **Where the textbook guarantees can fail:** Inundate's code must meet those hypotheses exactly, so any departure is a spec change. A known trap, found in related work, is a volume function that returns a non-zero slope below the bed. That breaks finite termination while monotone convergence still holds.
 - **Tolerance and reporting:** the stopping test is on each volume's residual, in m³. It is at most `atol_level · A_i + rtol · scale_i + 10⁻¹⁵ m³`, where:
-  - `A_i` is the volume's full plan area;
+  - `A_i` is the volume's full plan area: `p_i` far above everything, except for a storage unit, whose area curve keeps growing above its full depth (Section 6.1). There it is `p_i` at the unit's full depth. Taking `p_i` far above a growing curve gave an infinite tolerance, and with it a mass error of 0.018 m³ over a 360-step test run (`reads_every_storage_shape`);
   - `atol_level` is 10⁻¹² m;
   - `scale_i` is the size of the residual's terms, including the rounding from representing levels (`rtol = 10⁻¹²`).
 
@@ -215,6 +215,7 @@ This is written from the method as understood here. Checking it line by line aga
 
 1. **The split.** Each `V_i = P_i − Q_i`, with `P_i` and `Q_i` non-decreasing and convex, and slopes `p_i = P_i'` and `q_i = Q_i'`. Both are zero below the volume's lowest point.
    - Open terrain and prismatic storage: `Q_i = 0`.
+   - A storage unit with an area curve (Section 6.1): the Jordan split of the area. `p_i` collects every rise of the area and `q_i` every fall, so `Q_i = 0` unless the curve narrows with depth.
    - A closed conduit: `p_i` is the running maximum of the top width (times length), and `q_i = p_i − V_i'`.
 2. **Outer iteration (`m`).** `Q` is replaced by its tangent at `η^m`. Because `Q` is convex, the tangent lies below `Q`, so the linearized volume function lies at or above `V`. Each outer solution is therefore at or below the true solution, and the outer iterates increase monotonically. The first outer iterate starts from each volume's lowest point, where `q = 0`.
 3. **Inner iteration (`k`).** Starting from `max(η^m, starting level)`, where the starting level is normally the previous time level, Newton's method is applied to `P(η) − Q(η^m) − q(η^m)(η − η^m) + T η = b`, which is convex in `η`. Each step solves the symmetric system `(diag(p(η^{m,k}) − q(η^m)) + T) η^{m,k+1} = right-hand side`. After the first step the iterates lie at or above the outer solution and decrease monotonically. For piecewise-linear volume functions, such as subgrid pixels, Newton's method terminates in finitely many steps in exact arithmetic.
@@ -274,7 +275,18 @@ On the chord, `Q^{n+1} = k_s (η_l − η_r)` (or `k_s max(0, η_l − level)` w
 - The curve is given as points `(H_i, Q_i)`, with `Q` not increasing in `H`, interpolated linearly and clipped at the ends.
 - Its tangent on the segment containing the time-`n` head rise is the segment itself, so the update is exact while the operating point stays on that segment.
 
-**Storage units:** prismatic storage (constant plan area) is read in Stage 1b. Functional and tabular curves come later.
+**Storage units:** a storage unit's volume is `V = ∫ A(d)`, integrated exactly, with plan area `A(d)` given as one of three forms (EPA SWMM 5.2.4 `node.c`, `storage_getSurfArea` and `storage_getVolume`):
+- **Tabular:** `(depth, area)` points, linear between them. From zero depth up to the first point the area is linear from zero, or constant if that point is at zero depth. Above the last point it continues along the last segment, or stays level if that segment falls, as in `table_lookupEx`.
+- **Functional:** `A = a0 + a1 d^a2`, with `a0 ≥ 0`, `a1 ≥ 0` and `a2 ≥ 0`. An area that would fall below zero is refused.
+- **Shapes (cylindrical, conical, paraboloid, pyramidal):** `A = a0 + a1 d + a2 d²`, with coefficients from the shape's dimensions as EPA SWMM computes them.
+
+A network.json storage keeps its constant area. The volume's convex split is the Jordan decomposition of the area, as for conduit shapes (Section 5.2.1).
+
+Above its full depth a unit keeps its curve. EPA SWMM instead caps the volume there, which leaves the unit no storage slope. The flooding overflow (Section 8) holds the level within millimetres of the rim, and the positive slope keeps Section 3.4's condition.
+
+EPA SWMM's own volume beyond a table's last point follows the falling last segment down to zero area, and adds nothing beyond a one-point table. That disagrees with the area its depth update uses. Inundate integrates the area it uses, so the two agree, and the difference matters only for a table that ends below the unit's full depth.
+
+EPA SWMM's dynamic wave floors every node's surface area, storage units included, at `MIN_SURFAREA`. Inundate gives a storage unit only its own curve plus half of each attached conduit (Section 3.1). That differs only while a curve's area near empty is smaller than `MIN_SURFAREA`.
 
 **Outfalls joined by a structure:** a fixed outfall holds its stage. Free and normal outfalls sit at their invert, because there is no conduit section to set a normal or critical depth from.
 
@@ -331,11 +343,19 @@ A12-011's 3.1 mm is the weir's tail, not an error. With `dh/dt = −a h^{3/2}`, 
 
 ## 8. SWMM compatibility
 
-**Implemented (Stage 1b, first part).** `inundate run model.inp` reads `[OPTIONS]`, `[JUNCTIONS]`, `[OUTFALLS]` (FREE, NORMAL, FIXED, gated), `[CONDUITS]`, `[XSECTIONS]` (every EPA SWMM shape but `CUSTOM`, `IRREGULAR`, `STREET` and `FORCE_MAIN`; Section 3.3), `[INFLOWS]` (flow, time series, scale factor, baseline; as in EPA SWMM's `inflow.c`, `Q = sfactor · ts(t) + baseline`, with the series zero outside its time range and the baseline constant throughout), `[TIMESERIES]` (relative and dated entries; see below) and `[EVAPORATION]` (zero only), in CFS or CMS. Map, tag, label and report sections are skipped. SWMM's own solver controls (`HEAD_TOLERANCE`, `MAX_TRIALS`, `VARIABLE_STEP` and the like) are listed as notes. Any other section, option or element type is refused by name.
+**Implemented (Stage 1b, first part).** `inundate run model.inp` reads `[OPTIONS]`, `[JUNCTIONS]`, `[OUTFALLS]` (FREE, NORMAL, FIXED, gated), `[STORAGE]` and `[CURVES]` (see below), `[CONDUITS]`, `[XSECTIONS]` (every EPA SWMM shape but `CUSTOM`, `IRREGULAR`, `STREET` and `FORCE_MAIN`; Section 3.3), `[INFLOWS]` (flow, time series, scale factor, baseline; as in EPA SWMM's `inflow.c`, `Q = sfactor · ts(t) + baseline`, with the series zero outside its time range and the baseline constant throughout), `[TIMESERIES]` (relative and dated entries; see below) and `[EVAPORATION]` (zero only), in CFS or CMS. Map, tag, label and report sections are skipped. SWMM's own solver controls (`HEAD_TOLERANCE`, `MAX_TRIALS`, `VARIABLE_STEP` and the like) are listed as notes. Any other section, option or element type is refused by name.
 
 As in EPA SWMM, a line with fewer fields than SWMM requires (junctions 2, outfalls 3, cross-sections 6, conduits 7, inflows 3, time series 3) is an error. A FREE or NORMAL outfall reached by a conduit that enters above its invert sits at its invert (`node.c`, `outfall_setOutletDepth`); otherwise it takes the conduit's critical-or-normal (or normal) depth.
 - **Time series** are read as EPA SWMM 5.2.4 reads them (`table.c`, `table_readTimeseries`; `datetime.c`). A line holds the series name and any number of `[date] time value` entries. A date (month, day, year separated by `/` or `-`; the month a number or its first three letters) sets the series' current day. A time (decimal hours or `H:MM[:SS]`) counts from that day's midnight, or from the simulation start while the series has seen no date. So a dateless entry after a dated one is timed from that date's midnight, not from the start. Entries may lie before the start. Times must increase strictly (`table_validate`). A series in an external file is refused. Checked against EPA SWMM 5.2.4: every node's external inflow, at 540 instants over 45 hours of a deck with all of these forms, agrees to 1.4 × 10⁻⁶ cfs (`crates/inundate-io/tests/inp_swmm.rs`; EPA SWMM looks series up 1 ms after each step's start).
 - **Cross-sections** follow EPA SWMM's `link_readXsectParams`: four numeric geometry fields in the file's length unit (a `POWER` exponent and trapezoid side slopes are pure numbers), then barrels and a culvert code. More than one barrel, a culvert code (inlet control), and `RECT_OPEN` with sides left out of the perimeter are refused by name. For `HORIZ_ELLIPSE`, `VERT_ELLIPSE` and `ARCH`, a zero width makes the first field EPA SWMM's standard size code, and otherwise a positive third field is one. On a steady-flow deck with one conduit of each shape (`crates/inundate-io/tests/swmm/shapes_steady.inp`), every conduit carries the inflow in both engines, and the new shapes' upstream depths fall in the band of the circle, rectangle and trapezoid read before (`docs/results/inp-shapes.md`).
+- **Storage units** are read as EPA SWMM 5.2.4 reads them (`node.c`, `storage_readParams`; `table.c`, `table_readCurve` and `table_validate`). Every shape is read, with the conversion of Section 6.1: `TABULAR` with a curve, `FUNCTIONAL` (`a1 a2 a0`), `CYLINDRICAL`, `CONICAL`, `PARABOLIC` (EPA SWMM's keyword for the paraboloid) and `PYRAMIDAL`. A curve's x values must increase strictly. A unit floods above its maximum depth, which, as in EPA SWMM (`link.c`, `link_setParams`), is not raised to the crowns of its conduits. The following are refused by name:
+  - a maximum depth of zero;
+  - a surcharge depth (a closed, pressurised unit);
+  - exfiltration (`Ksat > 0`).
+
+  An evaporation factor is listed as a note, because only zero evaporation is read. Checked against EPA SWMM 5.2.4 on six units, one per shape, filled by a hydrograph and draining through a pipe to a held outfall (`crates/inundate-io/tests/swmm/storage_units.inp`):
+  - EPA SWMM's own depth–volume pairs agree with Inundate's volume functions to 1.3 × 10⁻¹⁰, which is EPA SWMM's π;
+  - peak depths agree within 0.02 ft and peak flows within 0.3 % (`docs/results/inp-storage.md`).
 - **Units:** converted to SI on input and back on output. Manning's `n` is the same number in both systems.
 - **Open channels** are closed at their full depth, as EPA SWMM treats a full conduit: area and volume stop growing, and the convex split is that of Section 5.2.1 with `p` the running maximum of the top width.
 - **Flooding** (`ALLOW_PONDING NO`): water above a junction's rim (full depth plus surcharge depth; a zero full depth means the highest connecting crown, as in SWMM) leaves the system through a clipped outflow of conductance 10³ m²/s, solved exactly. A flooding junction sits within millimetres of its rim.

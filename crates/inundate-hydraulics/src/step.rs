@@ -162,11 +162,25 @@ impl Structure {
         Ok(())
     }
 
-    /// The flow of an exchange in its free regime (the receiving side below the crest) with
-    /// the upstream level at `up`: the lesser of the weir and the orifice; zero for other
-    /// structures.
+    /// The level that controls the structure's free regime: an outlet's `z_outlet`, an
+    /// exchange's crest; `None` for a pump.
+    #[must_use]
+    pub fn control_level(&self) -> Option<f64> {
+        match self.kind {
+            StructureKind::Outlet { z_outlet, .. } => Some(z_outlet),
+            StructureKind::Exchange { crest, .. } => Some(crest),
+            StructureKind::Pump { .. } => None,
+        }
+    }
+
+    /// The flow in the free regime (the receiving side at or below the control level) with
+    /// the upstream level at `up`: an outlet's regularized rating, or the lesser of an
+    /// exchange's weir and orifice; zero for a pump.
     #[must_use]
     pub fn free_flow(&self, up: f64) -> f64 {
+        if let StructureKind::Outlet { z_outlet, c, b } = self.kind {
+            return outlet_rating(up - z_outlet, c, b).0;
+        }
         let StructureKind::Exchange {
             crest,
             weir,
@@ -190,6 +204,9 @@ impl Structure {
     /// The slope of [`Self::free_flow`] at `up`.
     #[must_use]
     pub fn free_slope(&self, up: f64) -> f64 {
+        if let StructureKind::Outlet { z_outlet, c, b } = self.kind {
+            return outlet_rating(up - z_outlet, c, b).1;
+        }
         let StructureKind::Exchange {
             crest,
             weir,
@@ -216,6 +233,11 @@ impl Structure {
 
     /// The tangent linearization `Q ≈ a + k (η_from − η_to)` at the given levels: exact at
     /// those levels, with `k` the law's slope there (spec 6.1).
+    ///
+    /// In the free regime (the receiving level at or below the control level) the law depends
+    /// on the upstream level only, so this form is its tangent only while the receiving level
+    /// is fixed (a fixed head). Between two volumes [`step`] solves the free regime separately
+    /// (spec 6.1, 7).
     #[must_use]
     pub fn linearize(&self, eta_from: f64, eta_to: f64) -> (f64, f64) {
         match &self.kind {
@@ -225,18 +247,10 @@ impl Structure {
                 if h <= 0.0 {
                     return (0.0, 0.0);
                 }
-                // Secant conductance of the regularized rating: linear through zero below
-                // OUTLET_H_REG, so the conductance stays bounded as the head vanishes (spec 6.1).
-                // Tangent of the regularized rating at this head: f = c h^b for h ≥ h_r, the
-                // line through zero and (h_r, c h_r^b) below. If the downstream level controls
-                // (submerged), f depends on η_from − η_to; otherwise on η_from alone, and the
-                // fixed control level z* is folded into a.
-                let (f, df) = if h >= OUTLET_H_REG {
-                    (c * h.powf(*b), c * b * h.powf(b - 1.0))
-                } else {
-                    let k_lin = c * OUTLET_H_REG.powf(b - 1.0);
-                    (k_lin * h, k_lin)
-                };
+                // Tangent of the regularized rating at this head (spec 6.1). If the downstream
+                // level controls (submerged), f depends on η_from − η_to; otherwise on η_from
+                // alone, and the fixed control level z* is folded into a.
+                let (f, df) = outlet_rating(h, *c, *b);
                 (f - df * (eta_from - eta_to), df)
             }
             StructureKind::Exchange {
@@ -409,8 +423,13 @@ pub struct StepReport {
     pub one_way_resolves: usize,
 }
 
-/// Re-solves allowed per step when one-way links reverse (spec 6.1).
+/// Re-solves allowed per step when one-way links reverse or structures change regime
+/// (spec 6.1, 7).
 pub const MAX_ONE_WAY_RESOLVES: usize = 8;
+
+/// A reversal of two levels smaller than this is not counted as water carried past its
+/// source's level, m (spec 6.1).
+const LEVEL_TOL: f64 = 1e-9;
 
 /// Advances `state` by `dt` seconds with point inflows `sources` (m³/s per volume).
 ///
@@ -619,14 +638,7 @@ pub fn step(
             }
             End::Head(_) => 0.0,
         };
-        let z = k * dt * (inv_area(st.from) + inv_area(st.to));
-        let theta_j = if z.is_nan() || z <= 0.0 {
-            ts
-        } else if z.is_infinite() {
-            1.0
-        } else {
-            ts.max(1.0 - 1.0 / z)
-        };
+        let theta_j = stiff_weight(k, dt, inv_area(st.from) + inv_area(st.to), ts);
         // Linearly implicit: Q^{n+1} = Q^n + k Δ(η_from − η_to), i.e. G = Q^n − k (η_f^n − η_t^n).
         th[j] = theta_j;
         big_g[j] = q_now - k * (lev(st.from) - lev(st.to));
@@ -692,57 +704,133 @@ fn solve_links(
     q_old: &[f64],
 ) -> Result<Solved, SolveError> {
     // One-way links (outlets and pumps, spec 6.1) whose new flow comes out negative are closed
-    // and the step is solved again, at most MAX_ONE_WAY_RESOLVES times.
+    // and the step is solved again. Structures between two volumes whose regime changes within
+    // the step are solved again too. All re-solves share the budget MAX_ONE_WAY_RESOLVES.
     let (nv, nl) = (net.volumes.len(), ends.len());
     let mut closed = vec![false; nl];
+    // All re-solves, and those that closed one-way links (bounded by MAX_ONE_WAY_RESOLVES).
+    // Regime changes need no budget: each link only moves forward through Tangent → Free →
+    // Free on the chord → Secant, so they end after at most three per link.
     let mut resolves = 0;
-    // Exchanges in their free regime (spec 7): the flow depends on the upstream level only.
-    // Pass A solves each as a clipped outflow of its upstream volume, exact inside the
-    // Newton solve; pass B moves the volumes pass A found, as fixed transfers, so the water
-    // arrives downstream and the step conserves mass exactly.
-    let lev_n = |e: End| match e {
-        End::Volume(i) => state.eta[i],
-        End::Head(h) => h,
-    };
+    let mut closings = 0;
     let vol_ends = |j: usize| match ends[j] {
         (End::Volume(f), End::Volume(t)) => Some((f, t)),
         _ => None,
     };
-    let mut free: Vec<Option<(bool, f64, f64)>> = (0..nl)
+    // Outlets and exchanges, the links whose regime is chosen here.
+    let law = |j: usize| {
+        let st = (nc..nc + ns)
+            .contains(&j)
+            .then(|| &net.structures[j - nc])?;
+        st.control_level().is_some().then_some(st)
+    };
+    // Structures in their free regime (spec 6.1, 7): the flow depends on the upstream level
+    // only. Pass A solves each as a clipped outflow of its upstream volume, exact inside the
+    // Newton solve; pass B moves the volumes pass A found, as fixed transfers, so the water
+    // arrives downstream and the step conserves mass exactly.
+    let mut regime: Vec<Regime> = (0..nl)
         .map(|j| {
-            if (nc..nc + ns).contains(&j) && vol_ends(j).is_some() {
-                free_exchange(&net.structures[j - nc], lev_n(ends[j].0), lev_n(ends[j].1))
-            } else {
-                None
-            }
+            law(j)
+                .and_then(|st| {
+                    let (f, t) = vol_ends(j)?;
+                    free_regime(st, state.eta[f], state.eta[t])
+                })
+                .map_or(Regime::Tangent, |(from_up, q, k)| Regime::Free {
+                    from_up,
+                    q0: q,
+                    g: q,
+                    k,
+                    w: th[j],
+                    chord: false,
+                })
         })
         .collect();
+    // The chord through zero for link j (spec 6.1): k_s = |Q^n| / h^n, h^n the time-n head
+    // above the control level. Below its time-n head the law (concave in the head) lies above
+    // this chord, so the chord never carries water past the level of its source.
+    let inv_area = |i: usize| {
+        let area = net.volumes[i].slope(state.eta[i]);
+        if area > 0.0 {
+            1.0 / area
+        } else {
+            f64::INFINITY
+        }
+    };
+    // The chord of a clipped outflow from volume u, discharging above `control` (spec 6.1):
+    // Q^{n+1} = k_s max(0, η_u − control), with k_s = Q^n / (η_u^n − control). The law
+    // (concave in the head) lies above it, so it never drains the source below the control
+    // level. As a clipped term about the level `H`, G = k_s (H − control).
+    let chord = |q0: f64, u: usize, control: f64, h_ref: f64| {
+        let head = state.eta[u] - control;
+        let ks = if head > 0.0 { q0.abs() / head } else { 0.0 };
+        let w = stiff_weight(ks, dt, inv_area(u), opts.structure_theta);
+        (ks * (h_ref - control), ks, w)
+    };
+    let secant = |j: usize| {
+        let st = law(j).expect("outlet or exchange");
+        let (f, t) = vol_ends(j).expect("between volumes");
+        let (lf, lt) = (state.eta[f], state.eta[t]);
+        let (up, down) = (lf.max(lt), lf.min(lt));
+        let head = up - down.max(st.control_level().expect("has a control level"));
+        let ks = if head > 0.0 {
+            q_old[j].abs() / head
+        } else {
+            0.0
+        };
+        let w = stiff_weight(ks, dt, inv_area(f) + inv_area(t), opts.structure_theta);
+        Regime::Secant(ks, w)
+    };
+    // Each structure's law at time n, before the limiter scales the explicit parts.
+    let q_law = q_old;
     let mut transfers: Option<Vec<(usize, f64, f64)>> = None;
     loop {
         let mut big_g = big_g.to_vec();
         let mut c = c.to_vec();
         let mut q_old = q_old.to_vec();
+        let mut th = th.to_vec();
+        let mut ends_eff = ends.to_vec();
+        for j in 0..nl {
+            match regime[j] {
+                Regime::Tangent => {}
+                Regime::Secant(ks, w) => {
+                    // Q^{n+1} = k_s (η_from − η_to); Q^n stays the law at time n.
+                    th[j] = w;
+                    big_g[j] = 0.0;
+                    c[j] = ks / (w * dt);
+                }
+                Regime::Free {
+                    from_up,
+                    q0,
+                    g,
+                    k,
+                    w,
+                    ..
+                } => {
+                    let (f, t) = vol_ends(j).expect("between volumes");
+                    if transfers.is_some() {
+                        big_g[j] = 0.0;
+                        c[j] = 0.0;
+                        q_old[j] = 0.0;
+                    } else {
+                        let u = if from_up { f } else { t };
+                        ends_eff[j] = (End::Volume(u), End::Head(state.eta[u]));
+                        th[j] = w;
+                        big_g[j] = g;
+                        c[j] = k / (w * dt);
+                        q_old[j] = q0;
+                    }
+                }
+                Regime::HeadChord(g, k, w) => {
+                    th[j] = w;
+                    big_g[j] = g;
+                    c[j] = k / (w * dt);
+                }
+            }
+        }
         for j in (0..nl).filter(|&j| closed[j]) {
             big_g[j] = 0.0;
             c[j] = 0.0;
             q_old[j] = 0.0;
-        }
-        let mut ends_eff = ends.to_vec();
-        for j in 0..nl {
-            let (Some((from_up, q, k)), Some((f, t))) = (free[j], vol_ends(j)) else {
-                continue;
-            };
-            if transfers.is_some() {
-                big_g[j] = 0.0;
-                c[j] = 0.0;
-                q_old[j] = 0.0;
-            } else {
-                let u = if from_up { f } else { t };
-                ends_eff[j] = (End::Volume(u), End::Head(state.eta[u]));
-                big_g[j] = q;
-                c[j] = k / (th[j] * dt);
-                q_old[j] = q;
-            }
         }
         let ends = &ends_eff[..];
 
@@ -765,7 +853,7 @@ fn solve_links(
         let clipped: Vec<bool> = (0..nl)
             .map(|j| {
                 (nc..nc + ns).contains(&j)
-                    && (one_way(j) || free[j].is_some())
+                    && (one_way(j) || matches!(regime[j], Regime::Free { .. }))
                     && c[j] > 0.0
                     && matches!(ends[j], (End::Volume(_), End::Head(_)))
             })
@@ -811,7 +899,10 @@ fn solve_links(
             .map(|i| net.volumes[i].volume(state.eta[i]) + dt * sources[i])
             .collect();
         for &(j, moved, _) in transfers.iter().flatten() {
-            let ((f, t), (from_up, _, _)) = (vol_ends(j).expect("free"), free[j].expect("free"));
+            let (f, t) = vol_ends(j).expect("free");
+            let Regime::Free { from_up, .. } = regime[j] else {
+                unreachable!("transfers are free links")
+            };
             let (u, d) = if from_up { (f, t) } else { (t, f) };
             b[u] -= moved;
             b[d] += moved;
@@ -901,57 +992,130 @@ fn solve_links(
             .filter(|&j| one_way(j) && !closed[j] && !clipped[j] && q_new[j] < -1e-12)
             .collect();
         if !reversed.is_empty() {
-            if resolves == MAX_ONE_WAY_RESOLVES {
+            if closings == MAX_ONE_WAY_RESOLVES {
                 return Err(SolveError::BadInput(format!(
-                    "one-way links {reversed:?} still reverse after {resolves} re-solves"
+                    "one-way links {reversed:?} still reverse after {closings} re-solves"
                 )));
             }
             for j in reversed {
                 closed[j] = true;
             }
+            closings += 1;
             resolves += 1;
             continue;
         }
 
-        if transfers.is_none() {
-            // A submerged exchange whose lower side fell below the crest during the step was
-            // linearized in the wrong regime: solve again with it free.
-            let mut switched = false;
-            for j in nc..nc + ns {
-                let Some((f, t)) = vol_ends(j) else { continue };
-                if free[j].is_some()
-                    || !matches!(net.structures[j - nc].kind, StructureKind::Exchange { .. })
+        // Regime checks on outlets and exchanges (spec 6.1, 7).
+        let mut switched = Vec::new();
+        for j in (nc..nc + ns).filter(|&j| !closed[j]) {
+            let Some(st) = law(j) else { continue };
+            let control = st.control_level().expect("has a control level");
+            let Some((f, t)) = vol_ends(j) else {
+                // A clipped outflow to a fixed head H discharges above max(control, H). Its
+                // tangent's root lies below that level for a law concave in the head: if the
+                // source fell below it, past the level where the law stops, solve again on
+                // the chord. (Other links may also drain it below; that needs no chord.)
+                if let (true, Regime::Tangent, (End::Volume(u), End::Head(hh))) =
+                    (clipped[j], regime[j], ends[j])
                 {
-                    continue;
+                    let control = control.max(hh);
+                    let root = state.eta[u] - q_law[j] / (c[j] * th[j] * dt);
+                    if state.eta[u] > control
+                        && eta[u] < control - LEVEL_TOL
+                        && root < control - LEVEL_TOL
+                    {
+                        let (g, k, w) = chord(q_law[j], u, control, hh);
+                        regime[j] = Regime::HeadChord(g, k, w);
+                        switched.push(j);
+                    }
                 }
-                let st = &net.structures[j - nc];
-                if free_exchange(st, eta[f], eta[t]).is_some() {
-                    let from_up = state.eta[f] >= state.eta[t];
-                    let up = if from_up { state.eta[f] } else { state.eta[t] };
-                    let k = st.free_slope(up);
-                    if k > 0.0 {
-                        free[j] = Some((from_up, st.free_flow(up), k));
-                        switched = true;
+                continue;
+            };
+            match regime[j] {
+                Regime::Secant(..) | Regime::HeadChord(..) => {}
+                Regime::Free {
+                    from_up,
+                    q0,
+                    k: k0,
+                    chord: c0,
+                    ..
+                } => {
+                    let (u, d) = if from_up { (f, t) } else { (t, f) };
+                    if transfers.is_none() {
+                        // Pass A: the source fell below the control level, past the tangent's
+                        // root. Solve again on the chord.
+                        let root = state.eta[u] - q0 / k0;
+                        if !c0 && eta[u] < control - LEVEL_TOL && root < control - LEVEL_TOL {
+                            let (g, k, w) = chord(q0, u, control, state.eta[u]);
+                            regime[j] = Regime::Free {
+                                from_up,
+                                q0,
+                                g,
+                                k,
+                                w,
+                                chord: true,
+                            };
+                            switched.push(j);
+                        }
+                    } else if eta[d] > control {
+                        // Free → submerged: once pass B has delivered the water, a receiving
+                        // level above the control level means the free law overstated the
+                        // flow, and could have carried water past the source's level. Solve
+                        // again with the chord between the two levels.
+                        regime[j] = secant(j);
+                        switched.push(j);
+                    }
+                }
+                Regime::Tangent => {
+                    let d0 = state.eta[f] - state.eta[t];
+                    let d1 = eta[f] - eta[t];
+                    let moved = th[j] * q_new[j] + (1.0 - th[j]) * q_old[j];
+                    if moved * d0 > 0.0 && d1 * d0.signum() < -LEVEL_TOL {
+                        // The tangent carried water past the level of its source: the levels
+                        // move by Q^n / k at most, the tangent's root, which lies beyond equal
+                        // levels for a law concave in the head (spec 6.1). Use the chord.
+                        regime[j] = secant(j);
+                        switched.push(j);
+                    } else if free_regime(st, eta[f], eta[t]).is_some() {
+                        // Submerged → free: the lower side fell below the control level
+                        // during the step, so the tangent was in the wrong regime.
+                        let from_up = st.kind.one_way() || state.eta[f] >= state.eta[t];
+                        let up = if from_up { state.eta[f] } else { state.eta[t] };
+                        let k = st.free_slope(up);
+                        if k > 0.0 {
+                            let q = st.free_flow(up);
+                            regime[j] = Regime::Free {
+                                from_up,
+                                q0: q,
+                                g: q,
+                                k,
+                                w: th[j],
+                                chord: false,
+                            };
+                            switched.push(j);
+                        }
                     }
                 }
             }
-            if switched && resolves < MAX_ONE_WAY_RESOLVES {
-                resolves += 1;
-                continue;
-            }
-            if free.iter().any(Option::is_some) {
-                transfers = Some(
-                    (0..nl)
-                        .filter_map(|j| {
-                            free[j].map(|(from_up, _, _)| {
-                                let moved = dt * (th[j] * q_new[j] + (1.0 - th[j]) * q_old[j]);
-                                (j, moved, if from_up { q_new[j] } else { -q_new[j] })
-                            })
-                        })
-                        .collect(),
-                );
-                continue;
-            }
+        }
+        if !switched.is_empty() {
+            resolves += 1;
+            transfers = None;
+            continue;
+        }
+        if transfers.is_none() && regime.iter().any(|r| matches!(r, Regime::Free { .. })) {
+            transfers = Some(
+                (0..nl)
+                    .filter_map(|j| {
+                        let Regime::Free { from_up, .. } = regime[j] else {
+                            return None;
+                        };
+                        let moved = dt * (th[j] * q_new[j] + (1.0 - th[j]) * q_old[j]);
+                        Some((j, moved, if from_up { q_new[j] } else { -q_new[j] }))
+                    })
+                    .collect(),
+            );
+            continue;
         }
         for &(j, _, q) in transfers.iter().flatten() {
             q_new[j] = q;
@@ -968,23 +1132,89 @@ fn solve_links(
     }
 }
 
-/// The free regime of an exchange between two volumes (spec 7): with the lower level below
-/// the crest and the higher above it, the flow depends on the higher level only. Returns
-/// whether `from` is the upstream end, and the law's flow and slope at the upstream level.
-fn free_exchange(st: &Structure, l_from: f64, l_to: f64) -> Option<(bool, f64, f64)> {
-    let StructureKind::Exchange { crest, .. } = st.kind else {
-        return None;
-    };
-    let (from_up, up, down) = if l_from >= l_to {
-        (true, l_from, l_to)
+/// An outlet's regularized rating and its slope at head `h > 0` (spec 6.1): `c h^b` for
+/// `h ≥ OUTLET_H_REG`, the line through zero and `(h_r, c h_r^b)` below, which keeps the slope
+/// bounded as the head vanishes for `b < 1`. Zero for `h ≤ 0`.
+fn outlet_rating(h: f64, c: f64, b: f64) -> (f64, f64) {
+    if h <= 0.0 {
+        (0.0, 0.0)
+    } else if h >= OUTLET_H_REG {
+        (c * h.powf(b), c * b * h.powf(b - 1.0))
     } else {
-        (false, l_to, l_from)
-    };
-    if !(down < crest && up > crest) {
-        return None;
+        let k_lin = c * OUTLET_H_REG.powf(b - 1.0);
+        (k_lin * h, k_lin)
     }
+}
+
+/// The free regime of a structure between two volumes (spec 6.1, 7): the receiving level at
+/// or below the control level, the source level above it, so the flow depends on the source
+/// level only. An exchange receives on its lower side, strictly below the crest; an outlet
+/// always discharges from `from`, and is free with `to` at or below `z_outlet` (its control
+/// level is then `z* = z_outlet`). Returns whether `from` is the upstream end, and the law's
+/// flow and slope at the upstream level.
+fn free_regime(st: &Structure, l_from: f64, l_to: f64) -> Option<(bool, f64, f64)> {
+    let (from_up, up) = match st.kind {
+        StructureKind::Exchange { crest, .. } => {
+            let (from_up, up, down) = if l_from >= l_to {
+                (true, l_from, l_to)
+            } else {
+                (false, l_to, l_from)
+            };
+            if !(down < crest && up > crest) {
+                return None;
+            }
+            (from_up, up)
+        }
+        StructureKind::Outlet { z_outlet, .. } => {
+            if !(l_to <= z_outlet && l_from > z_outlet) {
+                return None;
+            }
+            (true, l_from)
+        }
+        StructureKind::Pump { .. } => return None,
+    };
     let (q, k) = (st.free_flow(up), st.free_slope(up));
     (k > 0.0).then_some((from_up, q, k))
+}
+
+/// The non-oscillatory weight of a structure (spec 6.1): with stiffness
+/// `z = k Δt (1/A_from + 1/A_to)`, `θ = max(least, 1 − 1/z)`; 1 when an end is dry
+/// (`inv_area` infinite).
+fn stiff_weight(k: f64, dt: f64, inv_area: f64, least: f64) -> f64 {
+    let z = k * dt * inv_area;
+    if z.is_nan() || z <= 0.0 {
+        least
+    } else if z.is_infinite() {
+        1.0
+    } else {
+        least.max(1.0 - 1.0 / z)
+    }
+}
+
+/// How an outlet or exchange is solved in a step (spec 6.1, 7).
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Regime {
+    /// The tangent at time `n`: an ordinary symmetric link between volumes, or a clipped
+    /// outflow to a fixed head.
+    Tangent,
+    /// Free, between two volumes: the flow depends on the upstream level only. Pass A solves
+    /// it as a clipped outflow `max(0, g + k (η_u − η_u^n))` of the upstream volume `u`, with
+    /// weight `w`; pass B moves the volume found as a fixed transfer. `q0` is the law at time
+    /// `n`. `chord` marks the chord (`g = k_s (η_u^n − control)`) in place of the tangent.
+    Free {
+        from_up: bool,
+        q0: f64,
+        g: f64,
+        k: f64,
+        w: f64,
+        chord: bool,
+    },
+    /// A clipped outflow to a fixed head on the chord: `G`, `k_s` and the weight.
+    HeadChord(f64, f64, f64),
+    /// The chord through zero, `Q^{n+1} = k_s (η_from − η_to)`, with `k_s = |Q^n| / h^n`
+    /// and the non-oscillatory weight `θ` for `k_s`. Used when the tangent or the free law
+    /// would carry water past the level of its source within the step.
+    Secant(f64, f64),
 }
 
 /// EPA SWMM's partial inertial damping (Rossman 2017, Vol. II, dynamic wave): the advection

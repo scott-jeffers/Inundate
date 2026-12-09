@@ -235,8 +235,17 @@ The weight is non-oscillatory: `θ_j = max(1/2, 1 − 1/z)`, with stiffness `z =
 - **To a fixed head:** a structure discharging to a fixed head is **clipped**, with `Q^{n+1} = max(0, Q^n + k Δη_l)`. This is convex and non-decreasing in `η_l`, so it is solved exactly inside the nested Newton. It is added to that volume's function as `θ_j Δt k · max(0, η_l − level)`, which keeps the solver's hypotheses intact. A draining tank therefore empties exactly, and never overshoots into reverse flow.
 - **Between two volumes:** a structure whose new flow comes out negative is closed, and the step is solved again (at most 8 times, reported per step).
 
+**Free regime between two volumes.** An outlet whose downstream volume is at or below `z_outlet`, or an exchange whose lower side is below its crest, is free: its law depends on the upstream level only. It is solved in two passes, as Section 7 describes for exchanges: pass A, a clipped outflow of the upstream volume; pass B, the volume found moved as a fixed transfer. The tangent in `η_l − η_r` must not be used here. With a large drop to a nearly empty downstream volume its intercept is a large reverse flow, which the explicit-outflow limiter removes, leaving the outlet's slope times the whole drop: an outlet rated 0.1 m³/s discharged 2 m³/s into a nearly empty junction 10 m below it (issue #10).
+
+**The chord.** The tangent of a law concave in its head (an outlet with `b < 1`, an orifice) reaches zero beyond the level where the law stops: for `b = 1/2`, at twice the head below it. Over a stiff step, the levels move to that root. So a structure is solved again on its **chord through zero**, `k_s = |Q^n| / h^n` with `h^n` the time-`n` head above the control level, when:
+- a tangent link between two volumes leaves the receiving side above the source side when it started below (water carried uphill);
+- a clipped outflow (pass A, or to a fixed head) drains its source below the level it discharges above, `max(z_outlet, H)` or the crest, and its tangent's root lies below that level (other links may drain it below; that needs no chord);
+- a free structure's receiving level ends above the control level after pass B: the structure became submerged within the step, and the free law ignored that. It is solved again as a symmetric link on the chord between the two levels.
+
+On the chord, `Q^{n+1} = k_s (η_l − η_r)` (or `k_s max(0, η_l − level)` when clipped), with the non-oscillatory weight for `k_s`. A concave law lies above its chord below its time-`n` head, and with that weight the level difference after the step has the sign it had before: `D^{n+1} (1 + θ z) ≥ D^n (1 − (1 − θ) z) ≥ 0`. So the chord never carries water past its source's level. It is first order, so it is used only where the tangent fails. A link changes regime only forwards (tangent, free, free on the chord, chord), so these re-solves end after at most three per structure and need no budget of their own; they are counted with the one-way re-solves in the step report. A 1 m² surface cell over a surcharging manhole, which the free law had filled to 3.76 m above a manhole level of 2.0 m in one second (issue #11), now ends below the manhole level at every step from 0.1 s to 60 s.
+
 **Outlet with a power-law rating** `Q = C h^b`, `0 ≤ b ≤ 3`:
-- The head `h` is measured above the control level `z* = max(z_outlet, η_r^n)`, with `z_outlet` the upstream invert plus the outlet's offset.
+- The head `h` is measured above the control level `z* = max(z_outlet, η_r^n)`, with `z_outlet` the upstream invert plus the outlet's offset. With `η_r^n ≤ z_outlet` between two volumes the outlet is free (above).
 - If the downstream level controls (submerged), the law acts on the head difference.
 - The rating is regularized below `h_r = 1 mm` by the line through zero and `(h_r, C h_r^b)`. This bounds the slope `C b h^{b−1}`, which is unbounded at `h = 0` for `b < 1`, and changes the flow only for heads under a millimetre.
 - The outlet carries no reverse flow.
@@ -262,7 +271,9 @@ The weight is non-oscillatory: `θ_j = max(1/2, 1 − 1/z)`, with stiffness `z =
 | Tangent, trapezoidal, closing reversed outlets | the stiff tank again stayed full: the tangent overshot, the outlet was closed every step |
 | **Tangent, linearly implicit trapezoidal, stiffness weight, clipped outflow solved exactly** | **second order (error ratio 4.0 per halving for b = 0.5, 0.7, 1); A1D-003 within 0.16 mm at 10 s steps; the stiff tank empties in one step; every random network conservative** |
 
-Moving every structure law into the nonlinear solve, not only those that discharge to a fixed head, is the remaining improvement. It would remove the close-and-re-solve rule.
+**Invariants tested** (`tests/structures.rs`, 20,000 random pairs of volumes with an outlet or an exchange, sizes 0.3 to 1000 m², steps 0.1 to 300 s; 5,000 random tanks draining through an outlet to a fixed head): over a step a structure never moves more than its law at the time-`n` levels allows, never leaves the receiving side above the source side, and never drains a tank below the level it discharges above. On `main` before the free regime and the chord, all three failed.
+
+Moving every structure law into the nonlinear solve, not only those that discharge to a fixed head, is the remaining improvement. It would remove the close-and-re-solve rule and the chord.
 
 Weirs, orifices, gates and the remaining pump types follow in Stage 1b, each checked against EPA SWMM's formulas.
 
@@ -278,25 +289,26 @@ Weirs, orifices, gates and the remaining pump types follow in Stage 1b, each che
   - **Submerged** (both levels above the crest): the flow depends on the difference of the levels, and the exchange is an ordinary symmetric link.
   - **Free** (the lower level below the crest): the flow depends on the upstream level only. A symmetric link would let the downstream level drive it: when a draining manhole fell during a step, the orifice tangent extrapolated across the change of regime and emptied a yard 1 cm below the crest (A12-011: 234 m³ discharged instead of 225). A free exchange is solved in two passes. Pass A treats it as a clipped outflow of its upstream volume, solved exactly inside the Newton iteration (Section 6.1). Pass B moves the volumes pass A found, as fixed transfers from the upstream to the downstream volume, so the water arrives and the step conserves mass exactly. If the two volumes are joined by no other path, pass B leaves the upstream side exactly as pass A found it.
   - A submerged exchange whose lower level falls below the crest during the step is solved again as free (counted with the one-way re-solves).
+  - A free exchange whose receiving level ends above the crest after pass B became submerged within the step, and one whose tangent carries water past the source's level, is solved again on its chord (Section 6.1). Outlets between volumes follow the same rules.
 - **Open boundaries:** a `normal_depth` edge drains each edge cell by the Manning rating of uniform sheet flow, `Q = Δx h^{5/3} √S / n`, with `S` the bed slope across the edge. This is an outlet with `b = 5/3` to a level below the bed, so it is clipped and solved exactly. Walls need nothing: a cell edge with no face is closed.
 - **Output landing.** The rest of each output interval is split into equal steps within the limits, not ended with one short step. A short step sampled the near field of the surcharging manhole at a different phase: the reported exchange flow sat at 0.5025 m³/s instead of 0.5000 (A12-010), and settled to 10⁻¹⁰ once steps were equal.
 - **Inlets:** street inlets (HEC-22 capture) are exchange links with a capture law. Later.
 - **1D channels and floodplains:** a 1D river or channel joins its 2D floodplain through lateral weir links along the banks. Later.
 - **Rain on grid:** rainfall and infiltration enter as `P_i` sources on 2D volumes. Later.
 
-**Evidence** (Benchmark1D2D e52d59c, its own scorer; details in `docs/results/stage2b-coupled.md`):
+**Evidence** (Benchmark1D2D f6151cf, its own scorer; details in `docs/results/stage2b-coupled.md`):
 
 | Case | Criterion | Result | Gate |
 | :--- | :--- | :--- | :--- |
-| A12-010 manhole surcharge onto a street | exchange flow | 6.0e-9 % | 1 % |
-| | street depth at normal depth | 8.4e-8 m | 3 mm |
-| | continuity | 1.3e-12 % | 0.5 % |
+| A12-010 manhole surcharge onto a street | exchange flow | 8.4e-9 % | 1 % |
+| | street depth at normal depth | 8.0e-8 m | 3 mm |
+| | continuity | 1.0e-12 % | 0.5 % |
 | A12-011 flooded yard draining into a pipe | final level | +3.1 mm | 10 mm |
 | | discharged volume | −1.30 % | 2 % |
 | | continuity | 1.4e-10 % | 0.5 % |
 | A12-012 surcharge and return | discharged volume | −7.5e-4 % | 2 % |
-| | surface empty | 6.8e-5 m³ | 1.8 m³ |
-| | continuity | 1.5e-9 % | 0.5 % |
+| | surface empty | 7.1e-5 m³ | 1.8 m³ |
+| | continuity | 1.7e-9 % | 0.5 % |
 
 A12-011's 3.1 mm is the weir's tail, not an error. With `dh/dt = −a h^{3/2}`, `a = c_w P √(2g) / A_yard`, the level over the crest is `h = (1/√h₀ + a t/2)⁻²`: even with the weir alone from the start (h₀ = 0.25 m), it is still 2.9 mm after 2 hours, and the pipe, not the weir, limited the first 20 minutes. A12-001 (Rubinato's measured manhole) is not yet run.
 

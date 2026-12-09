@@ -425,3 +425,188 @@ fn flap_gate_blocks_reverse_flow() {
         }
     }
 }
+
+/// Issue #10: a free outlet between two volumes discharges by its upstream level only. Into a
+/// nearly empty downstream volume far below the outlet, one step moves no more than the rating
+/// at the start level allows (0.1 m³/s here), however little the downstream volume holds.
+#[test]
+fn free_outlet_into_nearly_empty_volume_keeps_to_its_rating() {
+    for (eta_b, dt) in [(-10.0, 1.0), (-9.999, 1.0), (-9.0, 1.0), (-10.0, 60.0)] {
+        let net = Network {
+            volumes: vec![
+                VolumeFn::Prismatic(Prismatic::new(0.0, 100.0)),
+                VolumeFn::Prismatic(Prismatic::new(-10.0, 1000.0)),
+            ],
+            conduits: Vec::new(),
+            structures: vec![outlet(0.0, 1.0, 0.5, End::Volume(0), End::Volume(1))],
+            faces: Vec::new(),
+        };
+        let mut s = State {
+            eta: vec![0.01, eta_b],
+            q: vec![0.0],
+        };
+        let r = step(&net, &mut s, &[0.0, 0.0], dt, &StepOptions::default()).expect("steps");
+        let moved = net.volumes[0].volume(0.01) - net.volumes[0].volume(s.eta[0]);
+        assert!(
+            moved <= 0.1 * dt + 1e-12 && moved > 0.0,
+            "B at {eta_b}, dt {dt}: moved {moved} m³ (rating bound {})",
+            0.1 * dt
+        );
+        assert!(s.q[0] >= 0.0 && s.q[0] <= 0.1 + 1e-12, "Q {}", s.q[0]);
+        assert!(r.mass_error.abs() < 1e-10, "mass {}", r.mass_error);
+    }
+}
+
+/// Issue #11: a surcharging manhole over a small surface cell. The exchange starts free (the
+/// cell is at the crest) and becomes submerged within the step; the cell must not end above
+/// the manhole.
+#[test]
+fn free_exchange_never_pushes_water_uphill() {
+    for dt in [0.1, 1.0, 10.0, 60.0] {
+        let net = Network {
+            volumes: vec![
+                VolumeFn::Prismatic(Prismatic::new(-3.0, 1000.0)),
+                VolumeFn::Prismatic(Prismatic::new(0.0, 1.0)),
+            ],
+            conduits: Vec::new(),
+            structures: vec![Structure {
+                from: End::Volume(0),
+                to: End::Volume(1),
+                kind: StructureKind::Exchange {
+                    crest: 0.0,
+                    weir: 8.0,
+                    orifice: 2.66,
+                },
+            }],
+            faces: Vec::new(),
+        };
+        let mut s = State {
+            eta: vec![2.0, -1e-9],
+            q: vec![0.0],
+        };
+        let r = step(&net, &mut s, &[0.0, 0.0], dt, &StepOptions::default()).expect("steps");
+        assert!(
+            s.eta[1] <= s.eta[0] + 1e-9,
+            "dt {dt}: cell {} above manhole {}",
+            s.eta[1],
+            s.eta[0]
+        );
+        assert!(s.q[0] >= 0.0, "dt {dt}: Q {}", s.q[0]);
+        assert!(r.mass_error.abs() < 1e-9, "mass {}", r.mass_error);
+    }
+}
+
+/// A clipped outlet to a fixed head never drains its tank below the level it discharges above,
+/// `max(z_outlet, H)`, even with an offset outlet, a rating concave in the head (whose
+/// tangent's root lies below that level) and long steps.
+#[test]
+fn outlet_to_a_fixed_head_never_drains_below_its_control_level() {
+    let mut rng = Rng::new(54);
+    for case in 0..5000 {
+        let area = 10f64.powf(rng.range(-0.5, 3.0));
+        let z_outlet = rng.range(0.0, 1.0);
+        let head = rng.range(-1.0, 1.5);
+        let b = rng.range(0.0, 2.5);
+        let net = Network {
+            volumes: vec![VolumeFn::Prismatic(Prismatic::new(0.0, area))],
+            conduits: Vec::new(),
+            structures: vec![outlet(
+                z_outlet,
+                rng.range(0.05, 5.0),
+                b,
+                End::Volume(0),
+                End::Head(head),
+            )],
+            faces: Vec::new(),
+        };
+        let eta0 = rng.range(0.0, 3.0);
+        let control = z_outlet.max(head);
+        let dt = 10f64.powf(rng.range(-1.0, 2.5));
+        let mut s = State {
+            eta: vec![eta0],
+            q: vec![0.0],
+        };
+        step(&net, &mut s, &[0.0], dt, &StepOptions::default())
+            .unwrap_or_else(|e| panic!("case {case}: {e}"));
+        assert!(
+            s.eta[0] >= eta0.min(control) - 1e-9,
+            "case {case}: {eta0} → {} with control {control} (b {b}, dt {dt})",
+            s.eta[0]
+        );
+    }
+}
+
+/// Issue #14: the flow law, not only mass. Two volumes joined by a random outlet or exchange,
+/// random sizes, levels and steps. Over one step a structure never moves more than its law at
+/// the start levels allows (the upstream level only falls and the downstream only rises, so the
+/// law only falls), and never leaves the receiving side above the source side.
+#[test]
+fn structures_keep_to_their_law_and_never_push_water_uphill() {
+    let mut rng = Rng::new(53);
+    for case in 0..20_000 {
+        let (area_0, area_1) = (
+            10f64.powf(rng.range(-0.5, 3.0)),
+            10f64.powf(rng.range(-0.5, 3.0)),
+        );
+        let (bed_0, bed_1) = (rng.range(-3.0, 1.0), rng.range(-3.0, 1.0));
+        let control = rng.range(-1.0, 1.0);
+        let kind = if rng.unit() < 0.5 {
+            StructureKind::Outlet {
+                z_outlet: bed_0.max(control),
+                c: rng.range(0.05, 5.0),
+                b: rng.range(0.0, 2.5),
+            }
+        } else {
+            let crest = bed_1.max(control);
+            StructureKind::Exchange {
+                crest,
+                weir: rng.range(0.5, 20.0),
+                orifice: rng.range(0.1, 5.0),
+            }
+        };
+        let net = Network {
+            volumes: vec![
+                VolumeFn::Prismatic(Prismatic::new(bed_0, area_0)),
+                VolumeFn::Prismatic(Prismatic::new(bed_1, area_1)),
+            ],
+            conduits: Vec::new(),
+            structures: vec![Structure {
+                from: End::Volume(0),
+                to: End::Volume(1),
+                kind,
+            }],
+            faces: Vec::new(),
+        };
+        let eta0 = vec![bed_0 + rng.range(0.0, 3.0), bed_1 + rng.range(0.0, 3.0)];
+        let (a, k) = net.structures[0].linearize(eta0[0], eta0[1]);
+        let q_law = a + k * (eta0[0] - eta0[1]);
+        let dt = 10f64.powf(rng.range(-1.0, 2.5));
+        let mut s = State {
+            eta: eta0.clone(),
+            q: vec![0.0],
+        };
+        let r = step(&net, &mut s, &[0.0, 0.0], dt, &StepOptions::default())
+            .unwrap_or_else(|e| panic!("case {case}: {e}"));
+        let v_before = net.volumes[0].volume(eta0[0]);
+        let moved = v_before - net.volumes[0].volume(s.eta[0]);
+        let tol = 1e-9 * (1.0 + v_before + net.volumes[1].volume(eta0[1]));
+        assert!(
+            r.mass_error.abs() <= tol,
+            "case {case}: mass {}",
+            r.mass_error
+        );
+        assert!(
+            moved.abs() <= dt * q_law.abs() + tol && moved * q_law >= -tol,
+            "case {case}: moved {moved} m³ in {dt} s, law {q_law} m³/s at {eta0:?}"
+        );
+        let (d0, d1) = (eta0[0] - eta0[1], s.eta[0] - s.eta[1]);
+        if q_law != 0.0 {
+            assert!(
+                d1 * d0.signum() >= -1e-9,
+                "case {case}: levels {eta0:?} → {:?} (dt {dt}, areas {area_0} {area_1}, {:?})",
+                s.eta,
+                net.structures[0].kind,
+            );
+        }
+    }
+}

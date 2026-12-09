@@ -25,9 +25,11 @@ use inundate_hydraulics::step::{
     End, Rating, RatingCurve, State, StepOptions, Structure, StructureKind, Weir, stable_dt, step,
 };
 use std::collections::HashMap;
+
+use crate::controls::{Context as ControlContext, Controls};
 use std::fmt::Write as _;
 
-const FT: f64 = 0.3048;
+pub(crate) const FT: f64 = 0.3048;
 const CFS: f64 = FT * FT * FT;
 
 /// Conductance of a junction's flooding overflow, m²/s per m of head over its rim: large
@@ -59,7 +61,6 @@ const SOLVER_OPTIONS: &[&str] = &[
     "DRY_DAYS",
     "WET_STEP",
     "DRY_STEP",
-    "RULE_STEP",
     "NORMAL_FLOW_LIMITED",
     "FORCE_MAIN_EQUATION",
     "VARIABLE_STEP",
@@ -93,6 +94,8 @@ pub struct InpModel {
     pub file_links: usize,
     /// Options and settings read but not used, with the reason.
     pub notes: Vec<String>,
+    /// Control rules and pump switches, with their state (spec 6.2).
+    pub controls: Controls,
 }
 
 fn clock_seconds(s: &str) -> Option<f64> {
@@ -119,7 +122,7 @@ fn clock_seconds(s: &str) -> Option<f64> {
 /// month-day-year order): month, day and year separated by `/` or `-`, the month a number or
 /// its first three letters (`01/15/2002`, `1-15-2002`, `JAN-15-2002`), a year from 1 to 9999 and
 /// a day that exists in that month. A token without `/` or `-` is never a date.
-fn date_days(s: &str) -> Option<i64> {
+pub(crate) fn date_days(s: &str) -> Option<i64> {
     if !s.contains(['/', '-']) {
         return None;
     }
@@ -266,6 +269,7 @@ pub fn parse_inp(text: &str, max_segment: Option<f64>) -> Result<InpModel, Model
                 "WEIRS",
                 "OUTLETS",
                 "PUMPS",
+                "CONTROLS",
                 "XSECTIONS",
                 "INFLOWS",
                 "TIMESERIES",
@@ -376,6 +380,7 @@ pub fn parse_inp(text: &str, max_segment: Option<f64>) -> Result<InpModel, Model
             "REPORT_STEP",
             "ROUTING_STEP",
             "MIN_SURFAREA",
+            "RULE_STEP",
         ];
         if used.contains(&k.as_str()) {
             continue;
@@ -1061,6 +1066,7 @@ ratings are supported",
                 curve,
                 head,
                 gated,
+                setting: 1.0,
             },
         });
     }
@@ -1068,7 +1074,7 @@ ratings are supported",
     // Pumps (spec 6.1; EPA SWMM 5.2.4 link.c, pump_readParams, pump_validate and
     // pump_getInflow): Name From To Curve [ON|OFF] [Startup] [Shutoff]. The curve's type names
     // what it is a function of: volume (PUMP1, in steps), depth (PUMP2 in steps, PUMP4
-    // linear), or head rise (PUMP3; PUMP5 at full speed, as without control rules).
+    // linear), or head rise (PUMP3, and PUMP5 at the speed its setting gives).
     let mut swmm_pumps = Vec::new();
     for r in rows("PUMPS", 4)? {
         let id = r[0].clone();
@@ -1091,17 +1097,11 @@ ratings are supported",
             }
         };
         let pts: Vec<(f64, f64)> = pts.iter().map(|&(x, q)| (x * x_unit, q * flow)).collect();
-        if kind == "PUMP5" {
-            notes.push(format!(
-                "pump {id}: a variable-speed curve (PUMP5) runs at full speed without control \
-rules"
-            ));
-        }
         let curve = match kind.as_str() {
             "PUMP1" => SwmmPumpCurve::VolumeSteps(pts),
             "PUMP2" => SwmmPumpCurve::DepthSteps(pts),
             "PUMP4" => SwmmPumpCurve::Depth(pts),
-            _ => SwmmPumpCurve::Head(pts),
+            _ => SwmmPumpCurve::Head(pts, kind == "PUMP5"),
         };
         let on = match r.get(4).map(|t| t.to_ascii_uppercase()) {
             None => true,
@@ -1207,6 +1207,9 @@ rules"
             )
         }))
         .collect();
+    let conduit_ids: Vec<String> = conduits.iter().map(|c| c.id.clone()).collect();
+    let orifice_ids: Vec<String> = orifices.iter().map(|o| o.id.clone()).collect();
+    let weir_ids: Vec<String> = weirs.iter().map(|w| w.id.clone()).collect();
     let raw = RawNetwork {
         units: Some("SI".into()),
         junctions: js
@@ -1265,6 +1268,36 @@ conduits in the file, {} segments; --max-segment none keeps one link per conduit
             },
         });
     }
+    // Control rules and pump switches (spec 6.2).
+    #[allow(clippy::cast_possible_truncation)]
+    let start_day = (start / 86_400.0).floor() as i64;
+    #[allow(clippy::cast_precision_loss)]
+    let start_clock = start - start_day as f64 * 86_400.0;
+    let curve_points: HashMap<String, Vec<(f64, f64)>> = curves
+        .iter()
+        .map(|(k, (_, pts))| (k.clone(), pts.clone()))
+        .collect();
+    let mut controls = Controls::parse(
+        &get("CONTROLS"),
+        &ControlContext {
+            model: &model,
+            us_units,
+            start_day,
+            start_clock,
+            curves: &curve_points,
+            series: &series,
+            orifices: &orifice_ids,
+            weirs: &weir_ids,
+            conduits: &conduit_ids,
+        },
+    )
+    .map_err(parse)?;
+    if let Some(v) = opt("RULE_STEP") {
+        controls.rule_step = clock_seconds(v)
+            .or_else(|| v.parse().ok())
+            .filter(|s| *s >= 0.0)
+            .ok_or_else(|| parse(format!("RULE_STEP {v}")))?;
+    }
     Ok(InpModel {
         model,
         us_units,
@@ -1274,6 +1307,7 @@ conduits in the file, {} segments; --max-segment none keeps one link per conduit
         options,
         file_links,
         notes,
+        controls,
     })
 }
 
@@ -1540,14 +1574,15 @@ pub fn simulate_inp(
         if limit < dt_max {
             sum.courant_limited += 1;
         }
-        let left = next - t;
+        // Steps end at each report time, and at each rule time when RULE_STEP is set.
+        let stop = im.controls.next_rule_after(t).map_or(next, |r| r.min(next));
+        let left = stop - t;
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let pieces = (left / cap).ceil().max(1.0) as u32;
         let dt = left / f64::from(pieces);
         let sources = im.model.sources_over(t, t + dt);
-        for sw in &im.model.pump_switches {
-            sw.apply(&mut im.model.net, &state.eta);
-        }
+        let now = im.model.sources_over(t, t);
+        im.controls.apply(&mut im.model, state, t, dt, &now);
         let r = step(&im.model.net, state, &sources, dt, &opts).map_err(|e| {
             ModelError::Unsupported(format!("step from t = {t} s, dt = {dt} s failed: {e}"))
         })?;
@@ -2161,6 +2196,7 @@ J1 0 0
                     },
                     head: false,
                     gated: false,
+                    setting: 1.0,
                 },
             ),
             (
@@ -2173,6 +2209,7 @@ J1 0 0
                     },
                     head: true,
                     gated: true,
+                    setting: 1.0,
                 },
             ),
             // A negative offset is zero; a crest below the outfall's invert is raised to it.
@@ -2187,6 +2224,7 @@ J1 0 0
                     ]),
                     head: false,
                     gated: false,
+                    setting: 1.0,
                 },
             ),
         ] {
@@ -2304,18 +2342,37 @@ J1 0 0
             let pts = [(FT, 2.0 * CFS), (3.0 * FT, 5.0 * CFS)];
             let inlet_ok = |z: f64| close(z, 99.0 * FT);
             match (ty, &im.model.net.structures[pump].kind) {
-                ("PUMP3" | "PUMP5", StructureKind::Pump { curve, inlet, on }) => {
+                (
+                    "PUMP3" | "PUMP5",
+                    StructureKind::Pump {
+                        curve,
+                        inlet,
+                        setting,
+                        variable_speed,
+                    },
+                ) => {
                     let falling = [(FT, 5.0 * CFS), (3.0 * FT, 2.0 * CFS)];
-                    assert!(same(curve, &falling) && inlet_ok(*inlet) && *on, "{line}");
+                    assert!(same(curve, &falling) && inlet_ok(*inlet), "{line}");
+                    assert!(
+                        *setting == 1.0 && *variable_speed == (ty == "PUMP5"),
+                        "{line}"
+                    );
                 }
-                ("PUMP4", StructureKind::DepthPump { inlet, curve, on }) => {
-                    assert!(inlet_ok(*inlet) && !*on, "{line}");
+                (
+                    "PUMP4",
+                    StructureKind::DepthPump {
+                        inlet,
+                        curve,
+                        setting,
+                    },
+                ) => {
+                    assert!(inlet_ok(*inlet) && *setting == 0.0, "{line}");
                     assert!(same(curve, &pts), "{line}");
                 }
-                ("PUMP2", StructureKind::DepthPump { curve, on, .. }) => {
+                ("PUMP2", StructureKind::DepthPump { curve, setting, .. }) => {
                     // One step at 1 ft, from 2 to 5 cfs over the millimetre below it.
                     let ramps = [(FT - r, 2.0 * CFS), (FT, 5.0 * CFS)];
-                    assert!(*on, "{line}");
+                    assert!(*setting == 1.0, "{line}");
                     assert!(same(curve, &ramps), "{line}");
                 }
                 (_, k) => panic!("{line}: {k:?}"),

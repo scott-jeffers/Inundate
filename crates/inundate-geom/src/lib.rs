@@ -37,6 +37,10 @@ pub enum VolumeFn {
     /// A storage unit whose plan area varies with depth ([`AreaCurve`]), with the Jordan
     /// split of its area. `Q ≠ 0` wherever the area falls.
     Storage(StorageVolume),
+    /// A non-decreasing piecewise-linear function ([`Hinges`]), zero below its first level:
+    /// not a store of water but an outflow solved inside the Newton, such as a pump's rating
+    /// of its inlet depth times `Δt` (spec 6.1). `Q ≠ 0` wherever its slope falls.
+    Hinges(Hinges),
     /// The sum of several volume functions, for example a manhole shaft plus the pipe ends.
     Sum(Vec<VolumeFn>),
 }
@@ -52,6 +56,7 @@ impl VolumeFn {
             Self::Trapezoid(s) => s.invert,
             Self::Shaped(s) => s.invert,
             Self::Storage(s) => s.invert,
+            Self::Hinges(s) => s.bottom(),
             Self::Sum(v) => v.iter().map(Self::bottom).fold(f64::INFINITY, f64::min),
         }
     }
@@ -66,6 +71,7 @@ impl VolumeFn {
             Self::Trapezoid(s) => s.p(eta),
             Self::Shaped(s) => s.p(eta),
             Self::Storage(s) => s.p(eta),
+            Self::Hinges(s) => s.p(eta),
             Self::Sum(v) => v.iter().map(|f| f.p(eta)).sum(),
         }
     }
@@ -79,6 +85,7 @@ impl VolumeFn {
             Self::Trapezoid(s) => s.q(eta),
             Self::Shaped(s) => s.q(eta),
             Self::Storage(s) => s.q(eta),
+            Self::Hinges(s) => s.q(eta),
             Self::Sum(v) => v.iter().map(|f| f.q(eta)).sum(),
         }
     }
@@ -93,6 +100,7 @@ impl VolumeFn {
             Self::Trapezoid(s) => s.p_slope(eta),
             Self::Shaped(s) => s.p_slope(eta),
             Self::Storage(s) => s.p_slope(eta),
+            Self::Hinges(s) => s.p_slope(eta),
             Self::Sum(v) => v.iter().map(|f| f.p_slope(eta)).sum(),
         }
     }
@@ -106,6 +114,7 @@ impl VolumeFn {
             Self::Trapezoid(s) => s.q_slope(eta),
             Self::Shaped(s) => s.q_slope(eta),
             Self::Storage(s) => s.q_slope(eta),
+            Self::Hinges(s) => s.q_slope(eta),
             Self::Sum(v) => v.iter().map(|f| f.q_slope(eta)).sum(),
         }
     }
@@ -120,6 +129,7 @@ impl VolumeFn {
             Self::Trapezoid(s) => s.volume(eta),
             Self::Shaped(s) => s.volume(eta),
             Self::Storage(s) => s.volume(eta),
+            Self::Hinges(s) => s.volume(eta),
             Self::Sum(v) => v.iter().map(|f| f.volume(eta)).sum(),
         }
     }
@@ -134,6 +144,7 @@ impl VolumeFn {
             Self::Trapezoid(s) => s.section.top_width(eta - s.invert) * s.length,
             Self::Shaped(s) => s.slope(eta),
             Self::Storage(s) => s.slope(eta),
+            Self::Hinges(s) => s.slope(eta),
             Self::Sum(v) => v.iter().map(|f| f.slope(eta)).sum(),
         }
     }
@@ -157,6 +168,7 @@ impl VolumeFn {
             Self::Prismatic(_) | Self::Pixels(_) => true,
             Self::Circular(_) | Self::Trapezoid(_) | Self::Shaped(_) => false,
             Self::Storage(s) => s.is_convex(),
+            Self::Hinges(s) => s.is_convex(),
             Self::Sum(v) => v.iter().all(Self::is_convex),
         }
     }
@@ -261,6 +273,139 @@ impl Pixels {
     #[must_use]
     pub fn slope(&self, eta: f64) -> f64 {
         self.cum_a[self.count(eta)]
+    }
+}
+
+/// A non-decreasing piecewise-linear function, zero below its first level `z_0`:
+/// `V(η) = v_k + s_k (η − z_k)` on `[z_k, z_{k+1})`, with slopes `s_k ≥ 0`, the last one
+/// continuing above. As a sum of hinges `Σ a_k max(0, η − z_k)`, `a_k = s_k − s_{k−1}`, its
+/// convex split (spec 5.2.1) puts the rising hinges in `P` and the falling ones in `Q`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Hinges {
+    z: Vec<f64>,
+    s: Vec<f64>,
+    /// `v[k] = V(z_k)`.
+    v: Vec<f64>,
+    /// Cumulative sums over the hinges at or below a level, as for [`Pixels`]: the rising
+    /// hinges' `a` and `a z`, then the falling hinges' `|a|` and `|a| z`.
+    cum_p: Vec<f64>,
+    cum_pz: Vec<f64>,
+    cum_q: Vec<f64>,
+    cum_qz: Vec<f64>,
+}
+
+impl Hinges {
+    /// Builds the function from `(z_k, s_k)`: each level and the slope above it, up to the
+    /// next level. Panics if there are none, if a value is not finite, if the levels do not
+    /// increase, or if a slope is negative.
+    #[must_use]
+    pub fn new(segments: &[(f64, f64)]) -> Self {
+        assert!(!segments.is_empty(), "hinges need at least one segment");
+        for w in segments.windows(2) {
+            assert!(w[1].0 > w[0].0, "hinge levels must increase: {segments:?}");
+        }
+        for &(z, s) in segments {
+            assert!(
+                z.is_finite() && s.is_finite() && s >= 0.0,
+                "invalid hinge ({z}, {s})"
+            );
+        }
+        let n = segments.len();
+        let (mut z, mut s, mut v) = (Vec::with_capacity(n), Vec::with_capacity(n), vec![0.0]);
+        let mut cum = [vec![0.0], vec![0.0], vec![0.0], vec![0.0]];
+        let mut prev = 0.0;
+        for (k, &(zk, sk)) in segments.iter().enumerate() {
+            if k > 0 {
+                let (z0, s0) = segments[k - 1];
+                v.push(v[k - 1] + s0 * (zk - z0));
+            }
+            let a: f64 = sk - prev;
+            let (ip, iq) = if a >= 0.0 { (a, 0.0) } else { (0.0, -a) };
+            let last = |c: &Vec<f64>| c[c.len() - 1];
+            let next = [
+                last(&cum[0]) + ip,
+                last(&cum[1]) + ip * zk,
+                last(&cum[2]) + iq,
+                last(&cum[3]) + iq * zk,
+            ];
+            for (c, x) in cum.iter_mut().zip(next) {
+                c.push(x);
+            }
+            z.push(zk);
+            s.push(sk);
+            prev = sk;
+        }
+        let [cum_p, cum_pz, cum_q, cum_qz] = cum;
+        Self {
+            z,
+            s,
+            v,
+            cum_p,
+            cum_pz,
+            cum_q,
+            cum_qz,
+        }
+    }
+
+    /// The first level, below which the function is zero.
+    #[must_use]
+    pub fn bottom(&self) -> f64 {
+        self.z[0]
+    }
+
+    /// Number of levels at or below `eta`.
+    fn count(&self, eta: f64) -> usize {
+        self.z.partition_point(|&z| z <= eta)
+    }
+
+    /// `P(η)`, the rising hinges.
+    #[must_use]
+    pub fn p(&self, eta: f64) -> f64 {
+        let k = self.count(eta);
+        (self.cum_p[k] * eta - self.cum_pz[k]).max(0.0)
+    }
+
+    /// `Q(η)`, the falling hinges.
+    #[must_use]
+    pub fn q(&self, eta: f64) -> f64 {
+        let k = self.count(eta);
+        (self.cum_q[k] * eta - self.cum_qz[k]).max(0.0)
+    }
+
+    /// `P'(η)`, right derivative.
+    #[must_use]
+    pub fn p_slope(&self, eta: f64) -> f64 {
+        self.cum_p[self.count(eta)]
+    }
+
+    /// `Q'(η)`, right derivative.
+    #[must_use]
+    pub fn q_slope(&self, eta: f64) -> f64 {
+        self.cum_q[self.count(eta)]
+    }
+
+    /// `V(η)`, evaluated on its segment.
+    #[must_use]
+    pub fn volume(&self, eta: f64) -> f64 {
+        match self.count(eta) {
+            0 => 0.0,
+            k => self.v[k - 1] + self.s[k - 1] * (eta - self.z[k - 1]),
+        }
+    }
+
+    /// `V'(η)`, right derivative: the slope of its segment.
+    #[must_use]
+    pub fn slope(&self, eta: f64) -> f64 {
+        match self.count(eta) {
+            0 => 0.0,
+            k => self.s[k - 1],
+        }
+    }
+
+    /// Whether the slope never falls, so `Q ≡ 0`.
+    #[must_use]
+    pub fn is_convex(&self) -> bool {
+        self.cum_q[self.cum_q.len() - 1] == 0.0
     }
 }
 

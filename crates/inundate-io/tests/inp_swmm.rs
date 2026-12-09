@@ -408,3 +408,76 @@ fn outlets_discharge_as_epa_swmm_does() {
             .all(|(_, &v)| v >= 0.0)
     );
 }
+
+/// EPA SWMM's five pump types (spec 6.1), each wet well W1–W5 filled by the same hydrograph
+/// (0 to 15 cfs over an hour, 15 cfs for two hours, back to 0 over the fourth): pumps.inp,
+/// against EPA SWMM 5.2.4's report in pumps.report.csv. See docs/results/inp-pumps.md.
+#[test]
+fn pumps_discharge_as_epa_swmm_does() {
+    use inundate_io::inp::simulate_inp;
+    use std::collections::BTreeMap;
+    let mut im = parse_inp(include_str!("swmm/pumps.inp"), None).expect("parses");
+    let mut state = im.model.initial_state();
+    let (csv, sum) = simulate_inp(&mut im, &mut state, 5.0, 0.9).expect("runs");
+    assert!(sum.mass_error < 1e-5, "{sum:?}");
+    let series = |text: &str| -> BTreeMap<(String, u32), f64> {
+        let mut m = BTreeMap::new();
+        for l in text.lines().skip(1) {
+            let f: Vec<&str> = l.split(',').collect();
+            let col = if f[2] == "node" { 3 } else { 4 };
+            m.insert(
+                (f[1].to_string(), f[0].parse().expect("time")),
+                f[col].parse().expect("value"),
+            );
+        }
+        m
+    };
+    let ours = series(&csv);
+    let swmm = series(include_str!("swmm/pumps.report.csv"));
+    let window = |m: &BTreeMap<(String, u32), f64>, id: &str, t0: u32, t1: u32| -> Vec<f64> {
+        m.iter()
+            .filter(|((i, t), _)| i == id && (t0..=t1).contains(t))
+            .map(|(_, &v)| v)
+            .collect()
+    };
+    let mut worst: BTreeMap<&str, (f64, f64)> = BTreeMap::new();
+    for ((id, t), v) in &swmm {
+        let o = ours[&(id.clone(), *t)];
+        let w = worst.entry(id).or_insert((0.0, 0.0));
+        *w = (w.0.max((o - v).abs()), w.1.max(v.abs()));
+    }
+    assert_eq!(worst.len(), 17);
+    for (id, (diff, peak)) in &worst {
+        match *id {
+            // The head pumps (type 3) and the depth pump (type 4) with what they feed.
+            "P3" | "P4" | "C4" => assert!(*diff <= 0.03 * peak, "{id}: {diff} cfs of {peak}"),
+            "W2" | "W3" | "W4" | "J4" | "O4" => assert!(*diff <= 0.03, "{id}: {diff} ft"),
+            // EPA SWMM's levels lag by about a routing step, which W1's step pump and start-up
+            // depth leave in its level (one step's inflow is 0.106 ft).
+            "W1" => assert!(*diff <= 0.08, "{id}: {diff} ft"),
+            // Fixed outfalls; P1, P2, P5 and W5 are checked below.
+            _ => {}
+        }
+    }
+    // Step curves (types 1 and 2): with the inflow between two steps, Inundate's pump settles on
+    // the step and passes the inflow; EPA SWMM's alternates between the steps on either side.
+    for (t0, t1) in [(1800, 3300), (3900, 10_800)] {
+        let inflow = window(&ours, "P3", t0, t1);
+        let pump = if t0 == 1800 { "P1" } else { "P2" };
+        for (q, i) in window(&ours, pump, t0, t1).iter().zip(&inflow) {
+            assert!((q - i).abs() < 0.02, "{pump}: {q} cfs, inflow {i}");
+        }
+        let theirs = window(&swmm, pump, t0, t1);
+        let (lo, hi) = theirs
+            .iter()
+            .fold((f64::MAX, f64::MIN), |(lo, hi), &v| (lo.min(v), hi.max(v)));
+        assert!(hi - lo >= 6.0, "{pump}: EPA SWMM from {lo} to {hi} cfs");
+    }
+    // Startup and shutoff depths (type 5 here): W5 cycles between 2 and 4 ft, overshooting
+    // each by at most one step's inflow (0.106 ft) or pumping (0.184 ft), as EPA SWMM's does.
+    for m in [&ours, &swmm] {
+        for v in window(m, "W5", 1500, 43_200) {
+            assert!((2.0 - 0.184..=4.0 + 0.106).contains(&v), "W5 at {v} ft");
+        }
+    }
+}

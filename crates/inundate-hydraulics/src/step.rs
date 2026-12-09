@@ -12,7 +12,7 @@
 
 use crate::newton::{ATOL_FLOOR, Edge, NewtonOptions, NewtonStats, SolveError, solve};
 use crate::section::critical_depth;
-use inundate_geom::{Pixels, Prismatic, Section, VolumeFn};
+use inundate_geom::{Hinges, Pixels, Prismatic, Section, VolumeFn};
 
 /// Standard gravity, m/s² (the value Benchmark1D2D's references use).
 pub const STANDARD_GRAVITY: f64 = 9.806_65;
@@ -57,6 +57,10 @@ pub const OUTLET_H_REG: f64 = 1e-3;
 /// m (spec 7). It bounds the law's slope; the flow changes only for heads under a millimetre.
 pub const EXCHANGE_H_REG: f64 = 1e-3;
 
+/// Inlet depth below which a pump's flow is scaled linearly to zero, m (spec 6.1): a pump
+/// cannot draw from an empty inlet.
+pub const PUMP_DRY_DEPTH: f64 = 1e-3;
+
 /// Head, and difference of levels, below which an orifice's law is regularized, m (spec 6.1):
 /// the flow changes only within a millimetre.
 pub const ORIFICE_H_REG: f64 = 1e-3;
@@ -79,10 +83,30 @@ pub enum StructureKind {
         b: f64,
     },
     /// Head–flow pump curve: `(head rise, flow)` points, head ascending and flow not
-    /// increasing, interpolated linearly and clipped at the ends.
+    /// increasing, interpolated linearly and clipped at the ends (EPA SWMM types 3 and 5).
+    /// Within `PUMP_DRY_DEPTH` of the `inlet` level the flow is scaled linearly to zero, so the
+    /// pump cannot draw from an empty inlet (spec 6.1).
     Pump {
         /// The curve.
         curve: Vec<(f64, f64)>,
+        /// The inlet's bottom, m: the `from` node's invert (`-∞` for a fixed head).
+        inlet: f64,
+        /// Whether the pump is running (EPA SWMM's on/off depths and initial status).
+        on: bool,
+    },
+    /// Pump whose flow is a rating of its inlet depth `η_from − inlet` (EPA SWMM types 4, 2 and
+    /// 1, spec 6.1), whatever the outlet level: one-way, and regularized to zero within 1 mm of
+    /// an empty inlet as an outlet's rating is. The step solves it exactly, fully implicit in
+    /// the inlet level, so a steep rating (a step of EPA SWMM's types 1 and 2) neither
+    /// overshoots nor chatters.
+    DepthPump {
+        /// The inlet's bottom, m.
+        inlet: f64,
+        /// `Q(depth)`: `(depth, flow)` points, depth increasing and flow non-decreasing,
+        /// interpolated linearly and flat beyond the ends, as a [`RatingCurve::Table`].
+        curve: Vec<(f64, f64)>,
+        /// Whether the pump is running.
+        on: bool,
     },
     /// Two-way manhole–surface exchange (spec 7), from the manhole (`from`) to the surface
     /// cell (`to`). With `up` and `down` the higher and lower of the two levels, the flow is
@@ -134,24 +158,28 @@ pub enum RatingCurve {
 }
 
 impl RatingCurve {
+    /// Whether the rating is usable: a power law with `c > 0` and `0 ≤ b ≤ 3`, or a table
+    /// with increasing heads, non-decreasing non-negative flows and some flow.
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        match self {
+            Self::Power { c, b } => c.is_finite() && *c > 0.0 && (0.0..=3.0).contains(b),
+            Self::Table(t) => {
+                !t.is_empty()
+                    && t.iter()
+                        .all(|(h, q)| h.is_finite() && q.is_finite() && *q >= 0.0)
+                    && t.windows(2).all(|w| w[1].0 > w[0].0 && w[1].1 >= w[0].1)
+                    && t[t.len() - 1].1 > 0.0
+            }
+        }
+    }
+
     /// `R(h)` and its slope for `h > 0`, without regularization. A table's slope at a point
     /// is that of the segment below it.
     fn eval(&self, h: f64) -> (f64, f64) {
         match self {
             Self::Power { c, b } => (c * h.powf(*b), c * b * h.powf(b - 1.0)),
-            Self::Table(t) => {
-                let (first, last) = (t[0], t[t.len() - 1]);
-                if h <= first.0 {
-                    return (first.1, 0.0);
-                }
-                if h > last.0 {
-                    return (last.1, 0.0);
-                }
-                let i = t.partition_point(|&(x, _)| x < h) - 1;
-                let ((x0, y0), (x1, y1)) = (t[i], t[i + 1]);
-                let s = (y1 - y0) / (x1 - x0);
-                (y0 + s * (h - x0), s)
-            }
+            Self::Table(t) => table_eval(t, h),
         }
     }
 
@@ -168,6 +196,54 @@ impl RatingCurve {
             (k * h, k)
         }
     }
+}
+
+/// A table's `R(h)` and slope: linear between points, flat beyond the ends. The slope at a
+/// point is that of the segment below it.
+fn table_eval(t: &[(f64, f64)], h: f64) -> (f64, f64) {
+    let (first, last) = (t[0], t[t.len() - 1]);
+    if h <= first.0 {
+        return (first.1, 0.0);
+    }
+    if h > last.0 {
+        return (last.1, 0.0);
+    }
+    let i = t.partition_point(|&(x, _)| x < h) - 1;
+    let ((x0, y0), (x1, y1)) = (t[i], t[i + 1]);
+    let s = (y1 - y0) / (x1 - x0);
+    (y0 + s * (h - x0), s)
+}
+
+/// A depth pump's flow at inlet depth `d` (spec 6.1): its table, and within `PUMP_DRY_DEPTH`
+/// of an empty inlet the line through zero and `(d_r, R(d_r))`; zero for `d ≤ 0`.
+fn depth_pump_rate(t: &[(f64, f64)], d: f64) -> f64 {
+    if d <= 0.0 {
+        0.0
+    } else if d >= PUMP_DRY_DEPTH {
+        table_eval(t, d).0
+    } else {
+        table_eval(t, PUMP_DRY_DEPTH).0 * d / PUMP_DRY_DEPTH
+    }
+}
+
+/// `Δt R(η − inlet)` for a depth pump's table (spec 6.1), as [`Hinges`]: zero up to the
+/// inlet, the dry-inlet line to `PUMP_DRY_DEPTH`, then the table's segments, flat above it.
+/// Pass A of a step adds it to the inlet's volume function, so the nested Newton solves the
+/// pump's outflow exactly.
+fn depth_pump_hinges(t: &[(f64, f64)], inlet: f64, dt: f64) -> Hinges {
+    let mut depths = vec![0.0, PUMP_DRY_DEPTH];
+    depths.extend(t.iter().map(|&(x, _)| x).filter(|&x| x > PUMP_DRY_DEPTH));
+    let mut segs: Vec<(f64, f64)> = depths
+        .windows(2)
+        .map(|w| {
+            let (r0, r1) = (depth_pump_rate(t, w[0]), depth_pump_rate(t, w[1]));
+            (inlet + w[0], dt * ((r1 - r0) / (w[1] - w[0])).max(0.0))
+        })
+        .collect();
+    segs.push((inlet + depths[depths.len() - 1], 0.0));
+    // Levels that coincide after adding the inlet (far above sea level) are merged.
+    segs.dedup_by(|b, a| b.0 <= a.0);
+    Hinges::new(&segs)
 }
 
 /// An EPA SWMM outlet (spec 6.1; EPA SWMM 5.2.4 `link.c`, `outlet_getInflow` and
@@ -361,6 +437,13 @@ impl Weir {
 }
 
 impl StructureKind {
+    /// Whether the structure is a pump: its flow may run uphill, and its control level is the
+    /// floor of its inlet, below which it cannot draw.
+    #[must_use]
+    pub fn lifts(&self) -> bool {
+        matches!(self, Self::Pump { .. } | Self::DepthPump { .. })
+    }
+
     /// Whether flow may only run from `from` to `to` (outlets and pumps); exchanges are
     /// two-way.
     #[must_use]
@@ -368,7 +451,7 @@ impl StructureKind {
         match self {
             Self::Exchange { .. } | Self::Orifice { .. } | Self::Weir(_) => false,
             Self::Rating(r) => r.gated,
-            Self::Outlet { .. } | Self::Pump { .. } => true,
+            Self::Outlet { .. } | Self::Pump { .. } | Self::DepthPump { .. } => true,
         }
     }
 }
@@ -552,26 +635,24 @@ coefficients with some flow, and a Villemonte exponent of 3/2, 5/3 or 5/2: {self
                 }
             }
             StructureKind::Rating(r) => {
-                let ok = match &r.curve {
-                    RatingCurve::Power { c, b } => {
-                        c.is_finite() && *c > 0.0 && (0.0..=3.0).contains(b)
-                    }
-                    RatingCurve::Table(t) => {
-                        !t.is_empty()
-                            && t.iter()
-                                .all(|(h, q)| h.is_finite() && q.is_finite() && *q >= 0.0)
-                            && t.windows(2).all(|w| w[1].0 > w[0].0 && w[1].1 >= w[0].1)
-                            && t[t.len() - 1].1 > 0.0
-                    }
-                };
-                if !(r.crest.is_finite() && ok) {
+                if !(r.crest.is_finite() && r.curve.is_valid()) {
                     return Err(format!(
                         "rating needs a finite crest and a power law with c > 0 and 0 ≤ b ≤ 3, \
 or a table with increasing heads, non-decreasing non-negative flows and some flow: {self:?}"
                     ));
                 }
             }
-            StructureKind::Pump { curve } => {
+            StructureKind::DepthPump { inlet, curve, .. } => {
+                if !(inlet.is_finite() && RatingCurve::Table(curve.clone()).is_valid()) {
+                    return Err(format!(
+                        "depth pump needs a finite inlet and a valid rising rating: {self:?}"
+                    ));
+                }
+            }
+            StructureKind::Pump { curve, inlet, .. } => {
+                if inlet.is_nan() || *inlet == f64::INFINITY {
+                    return Err(format!("pump needs an inlet level: {self:?}"));
+                }
                 if curve.is_empty() {
                     return Err("pump curve is empty".into());
                 }
@@ -606,7 +687,10 @@ or a table with increasing heads, non-decreasing non-negative flows and some flo
             }
             StructureKind::Weir(w) => Some(w.crest),
             StructureKind::Rating(Rating { crest, .. }) => Some(crest),
-            StructureKind::Pump { .. } => None,
+            // A pump's floor: it cannot draw its inlet below its bottom.
+            StructureKind::DepthPump { inlet, .. } | StructureKind::Pump { inlet, .. } => {
+                inlet.is_finite().then_some(inlet)
+            }
         }
     }
 
@@ -776,20 +860,43 @@ or a table with increasing heads, non-decreasing non-negative flows and some flo
                 let k = if down <= r.crest { du } else { 0.5 * (du - dd) };
                 (sign * q - k * (eta_from - eta_to), k)
             }
-            StructureKind::Pump { curve } => {
+            // The inlet depth alone sets the flow, whatever the outlet level: its value here,
+            // with no slope in η_from − η_to. The step solves it exactly in η_from (spec 6.1).
+            StructureKind::DepthPump { inlet, curve, on } => {
+                if *on {
+                    (depth_pump_rate(curve, eta_from - inlet), 0.0)
+                } else {
+                    (0.0, 0.0)
+                }
+            }
+            StructureKind::Pump { curve, inlet, on } => {
+                let depth = eta_from - inlet;
+                if !on || depth < 0.0 {
+                    return (0.0, 0.0);
+                }
                 let rise = eta_to - eta_from;
                 let first = curve[0];
                 let last = curve[curve.len() - 1];
-                if rise <= first.0 {
-                    return (first.1, 0.0);
+                // The curve's segment at this rise as Q = a + k (η_from − η_to): the segment
+                // itself, exact while the operating point stays on it; flat beyond the ends.
+                let (a, k) = if rise <= first.0 {
+                    (first.1, 0.0)
+                } else if rise >= last.0 {
+                    (last.1, 0.0)
+                } else {
+                    let i = curve.partition_point(|&(h, _)| h <= rise) - 1;
+                    let ((h0, q0), (h1, q1)) = (curve[i], curve[i + 1]);
+                    let s = (q1 - q0) / (h1 - h0);
+                    (q0 - s * h0, -s)
+                };
+                if depth >= PUMP_DRY_DEPTH {
+                    return (a, k);
                 }
-                if rise >= last.0 {
-                    return (last.1, 0.0);
-                }
-                let i = curve.partition_point(|&(h, _)| h <= rise) - 1;
-                let ((h0, q0), (h1, q1)) = (curve[i], curve[i + 1]);
-                let s = (q1 - q0) / (h1 - h0);
-                (q0 - s * h0, -s)
+                // Near an empty inlet: Q = (depth / d_r) H(rise), tangent in η_from (spec 6.1).
+                let h_q = a + k * (eta_from - eta_to);
+                let r = depth / PUMP_DRY_DEPTH;
+                let k = h_q / PUMP_DRY_DEPTH + r * k;
+                (r * h_q - k * (eta_from - eta_to), k)
             }
         }
     }
@@ -1398,8 +1505,35 @@ fn solve_links(
     // only. Pass A solves each as a clipped outflow of its upstream volume, exact inside the
     // Newton solve; pass B moves the volumes pass A found, as fixed transfers, so the water
     // arrives downstream and the step conserves mass exactly.
+    // A depth pump's outflow from a volume is solved exactly (`Regime::Exact`): pass A adds
+    // `Δt R(η − inlet)` to its inlet's volume function, and a pump between two volumes moves
+    // what pass A found as a transfer in pass B, as a free structure does.
+    let depth_pump = |j: usize| match (nc..nc + ns).contains(&j).then(|| &net.structures[j - nc]) {
+        Some(Structure {
+            from: End::Volume(u),
+            kind: StructureKind::DepthPump { inlet, curve, on },
+            ..
+        }) => Some((*u, *inlet, curve.as_slice(), *on)),
+        _ => None,
+    };
+    let hinges: Vec<Option<VolumeFn>> = (0..nl)
+        .map(|j| {
+            let (_, inlet, curve, on) = depth_pump(j)?;
+            on.then(|| VolumeFn::Hinges(depth_pump_hinges(curve, inlet, dt)))
+        })
+        .collect();
+    // Whether link j moves water between two volumes as a transfer in pass B, and from which
+    // end: free structures and depth pumps between volumes.
+    let transfer_from_up = |r: Regime, j: usize| match r {
+        Regime::Free { from_up, .. } => Some(from_up),
+        Regime::Exact => vol_ends(j).map(|_| true),
+        _ => None,
+    };
     let mut regime: Vec<Regime> = (0..nl)
         .map(|j| {
+            if depth_pump(j).is_some() {
+                return Regime::Exact;
+            }
             law(j)
                 .and_then(|st| {
                     let (f, t) = vol_ends(j)?;
@@ -1462,6 +1596,13 @@ fn solve_links(
         for j in 0..nl {
             match regime[j] {
                 Regime::Tangent => {}
+                Regime::Exact => {
+                    // Fully implicit, and nothing explicit: the hinges carry the flow.
+                    th[j] = 1.0;
+                    big_g[j] = 0.0;
+                    c[j] = 0.0;
+                    q_old[j] = 0.0;
+                }
                 Regime::Secant(ks, w) => {
                     // Q^{n+1} = k_s (η_from − η_to); Q^n stays the law at time n.
                     th[j] = w;
@@ -1586,9 +1727,7 @@ fn solve_links(
             .collect();
         for &(j, moved, _) in transfers.iter().flatten() {
             let (f, t) = vol_ends(j).expect("free");
-            let Regime::Free { from_up, .. } = regime[j] else {
-                unreachable!("transfers are free links")
-            };
+            let from_up = transfer_from_up(regime[j], j).expect("transfers are free links");
             let (u, d) = if from_up { (f, t) } else { (t, f) };
             b[u] -= moved;
             b[d] += moved;
@@ -1628,6 +1767,15 @@ fn solve_links(
             }
         }
 
+        for (j, h) in hinges.iter().enumerate() {
+            let Some(h) = h else { continue };
+            // Pass B moves a pump's water between volumes as a transfer; to a fixed head it
+            // stays an outflow solved in every pass.
+            if transfers.is_none() || vol_ends(j).is_none() {
+                let (u, ..) = depth_pump(j).expect("depth pump");
+                extra[u].push(h.clone());
+            }
+        }
         let mut eta = state.eta.clone();
         // Volumes with clipped outflows solve with their outflow term added (spec 6.1); the
         // mass account below uses the real volumes.
@@ -1663,6 +1811,9 @@ fn solve_links(
             q_new[j] = big_g[j] - th[j] * dt * c[j] * (lev(to) - lev(from));
             if clipped[j] {
                 q_new[j] = q_new[j].max(0.0);
+            }
+            if let (Some((u, inlet, curve, true)), Regime::Exact) = (depth_pump(j), regime[j]) {
+                q_new[j] = depth_pump_rate(curve, eta[u] - inlet);
             }
             let moved = dt * (th[j] * q_new[j] + (1.0 - th[j]) * q_old[j]);
             let entered = match (from, to) {
@@ -1704,7 +1855,12 @@ fn solve_links(
                 if let (true, Regime::Tangent, (End::Volume(u), End::Head(hh))) =
                     (clipped[j], regime[j], ends[j])
                 {
-                    let control = control.max(hh);
+                    // A pump discharges above its inlet's floor, whatever the head it lifts to.
+                    let control = if st.kind.lifts() {
+                        control
+                    } else {
+                        control.max(hh)
+                    };
                     let root = state.eta[u] - q_law[j] / (c[j] * th[j] * dt);
                     if state.eta[u] > control
                         && eta[u] < control - LEVEL_TOL
@@ -1718,7 +1874,7 @@ fn solve_links(
                 continue;
             };
             match regime[j] {
-                Regime::Secant(..) | Regime::HeadChord(..) => {}
+                Regime::Secant(..) | Regime::HeadChord(..) | Regime::Exact => {}
                 Regime::Free {
                     from_up,
                     q0,
@@ -1743,12 +1899,29 @@ fn solve_links(
                             };
                             switched.push(j);
                         }
-                    } else if eta[d] > control {
+                    } else if eta[d] > control && !st.kind.lifts() {
                         // Free → submerged: once pass B has delivered the water, a receiving
                         // level above the control level means the free law overstated the
                         // flow, and could have carried water past the source's level. Solve
                         // again with the chord between the two levels.
                         regime[j] = secant(j);
+                        switched.push(j);
+                    }
+                }
+                Regime::Tangent if st.kind.lifts() => {
+                    // A pump's tangent drained its inlet below its floor: solve again with the
+                    // chord from the floor to the time-n flow, as a clipped outflow of the inlet
+                    // (pass A) and a transfer (pass B), as for a free structure (spec 6.1).
+                    if state.eta[f] > control && eta[f] < control - LEVEL_TOL {
+                        let (g, k, w) = chord(q_law[j], f, control, state.eta[f]);
+                        regime[j] = Regime::Free {
+                            from_up: true,
+                            q0: q_law[j],
+                            g,
+                            k,
+                            w,
+                            chord: true,
+                        };
                         switched.push(j);
                     }
                 }
@@ -1789,12 +1962,10 @@ fn solve_links(
             transfers = None;
             continue;
         }
-        if transfers.is_none() && regime.iter().any(|r| matches!(r, Regime::Free { .. })) {
+        if transfers.is_none() && (0..nl).any(|j| transfer_from_up(regime[j], j).is_some()) {
             let mut t: Vec<(usize, f64, f64)> = (0..nl)
                 .filter_map(|j| {
-                    let Regime::Free { from_up, .. } = regime[j] else {
-                        return None;
-                    };
+                    let from_up = transfer_from_up(regime[j], j)?;
                     let moved = dt * (th[j] * q_new[j] + (1.0 - th[j]) * q_old[j]);
                     Some((j, moved, if from_up { q_new[j] } else { -q_new[j] }))
                 })
@@ -1805,21 +1976,32 @@ fn solve_links(
             // removed; a larger one is water the volume received from other links.
             let upstream = |j: usize| {
                 let (f, to) = vol_ends(j).expect("free");
-                match regime[j] {
-                    Regime::Free { from_up: true, .. } => f,
-                    _ => to,
+                if transfer_from_up(regime[j], j) == Some(true) {
+                    f
+                } else {
+                    to
                 }
             };
+            // Pass A's tolerance for the source is that of its equation there: a level
+            // tolerance over its plan area plus the slopes of its clipped outflows (pass A's
+            // `θ Δt k`, which can far exceed the area on a stiff chord), and round-off relative
+            // to the volume and the flows it carries.
             let mut sent = vec![0.0; nv];
+            let mut carried = vec![0.0; nv];
+            let mut slope = vec![0.0; nv];
             for &(j, moved, _) in &t {
-                sent[upstream(j)] += moved;
+                let u = upstream(j);
+                sent[u] += moved;
+                carried[u] += dt * (q_law[j].abs() + q_new[j].abs());
+                slope[u] += th[j] * dt * (c[j] * th[j] * dt);
+                slope[u] += hinges[j].as_ref().map_or(0.0, VolumeFn::full_area);
             }
             for (j, moved, _) in &mut t {
                 let u = upstream(*j);
                 let avail = net.volumes[u].volume(state.eta[u]) + dt * sources[u].max(0.0);
                 let n_opts = &opts.newton;
-                let tol = n_opts.atol_level * net.volumes[u].full_area()
-                    + n_opts.rtol * (avail + sent[u])
+                let tol = n_opts.atol_level * (net.volumes[u].full_area() + slope[u])
+                    + n_opts.rtol * (avail + sent[u] + carried[u])
                     + ATOL_FLOOR;
                 if sent[u] > avail && sent[u] <= avail + 2.0 * tol {
                     *moved *= avail / sent[u];
@@ -1895,7 +2077,7 @@ fn free_regime(st: &Structure, l_from: f64, l_to: f64) -> Option<(bool, f64, f64
             }
             (true, l_from)
         }
-        StructureKind::Pump { .. } => return None,
+        StructureKind::Pump { .. } | StructureKind::DepthPump { .. } => return None,
     };
     let (q, k) = (st.free_flow(up, from_up), st.free_slope(up, from_up));
     (k > 0.0).then_some((from_up, q, k))
@@ -1935,6 +2117,9 @@ enum Regime {
     },
     /// A clipped outflow to a fixed head on the chord: `G`, `k_s` and the weight.
     HeadChord(f64, f64, f64),
+    /// A depth pump from a volume, solved exactly and fully implicit: `Δt R(η_u − inlet)` in
+    /// its inlet's volume function (pass A), and to a volume, a transfer in pass B.
+    Exact,
     /// The chord through zero, `Q^{n+1} = k_s (η_from − η_to)`, with `k_s = |Q^n| / h^n`
     /// and the non-oscillatory weight `θ` for `k_s`. Used when the tangent or the free law
     /// would carry water past the level of its source within the step.

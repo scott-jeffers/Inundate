@@ -17,7 +17,8 @@
 
 use super::{
     Model, ModelError, Outside, RawConduit, RawInflow, RawJunction, RawNetwork, RawOrifice,
-    RawOutfall, RawRating, RawStorage, RawWeir, SEGMENT_MARK, build_model,
+    RawOutfall, RawRating, RawStorage, RawSwmmPump, RawWeir, SEGMENT_MARK, SwmmPumpCurve,
+    build_model,
 };
 use inundate_geom::{AreaCurve, Section, Shape, ShapeKind};
 use inundate_hydraulics::step::{
@@ -264,6 +265,7 @@ pub fn parse_inp(text: &str, max_segment: Option<f64>) -> Result<InpModel, Model
                 "ORIFICES",
                 "WEIRS",
                 "OUTLETS",
+                "PUMPS",
                 "XSECTIONS",
                 "INFLOWS",
                 "TIMESERIES",
@@ -1063,6 +1065,88 @@ ratings are supported",
         });
     }
 
+    // Pumps (spec 6.1; EPA SWMM 5.2.4 link.c, pump_readParams, pump_validate and
+    // pump_getInflow): Name From To Curve [ON|OFF] [Startup] [Shutoff]. The curve's type names
+    // what it is a function of: volume (PUMP1, in steps), depth (PUMP2 in steps, PUMP4
+    // linear), or head rise (PUMP3; PUMP5 at full speed, as without control rules).
+    let mut swmm_pumps = Vec::new();
+    for r in rows("PUMPS", 4)? {
+        let id = r[0].clone();
+        if r[3] == "*" {
+            return Err(bad(format!(
+                "pump {id}: an ideal pump (no curve) is not supported yet"
+            )));
+        }
+        let (kind, pts) = curves
+            .get(&r[3])
+            .ok_or_else(|| parse(format!("pump {id} names unknown curve {}", r[3])))?;
+        let x_unit = match kind.as_str() {
+            "PUMP1" => len * len * len,
+            "PUMP2" | "PUMP3" | "PUMP4" | "PUMP5" => len,
+            k => {
+                return Err(parse(format!(
+                    "pump {id}: curve {} is of type {k}, not PUMP1 to PUMP5",
+                    r[3]
+                )));
+            }
+        };
+        let pts: Vec<(f64, f64)> = pts.iter().map(|&(x, q)| (x * x_unit, q * flow)).collect();
+        if kind == "PUMP5" {
+            notes.push(format!(
+                "pump {id}: a variable-speed curve (PUMP5) runs at full speed without control \
+rules"
+            ));
+        }
+        let curve = match kind.as_str() {
+            "PUMP1" => SwmmPumpCurve::VolumeSteps(pts),
+            "PUMP2" => SwmmPumpCurve::DepthSteps(pts),
+            "PUMP4" => SwmmPumpCurve::Depth(pts),
+            _ => SwmmPumpCurve::Head(pts),
+        };
+        let on = match r.get(4).map(|t| t.to_ascii_uppercase()) {
+            None => true,
+            Some(t) if t == "ON" => true,
+            Some(t) if t == "OFF" => false,
+            Some(t) => {
+                return Err(parse(format!("pump {id}: status {t} is not ON or OFF")));
+            }
+        };
+        let depth = |i: usize, what: &str| -> Result<f64, ModelError> {
+            match r.get(i) {
+                None => Ok(0.0),
+                Some(t) => t
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|x| x.is_finite() && *x >= 0.0)
+                    .map(|x| x * len)
+                    .ok_or_else(|| parse(format!("pump {id}: bad {what} {t}"))),
+            }
+        };
+        let on_depth = depth(5, "startup depth")?;
+        let off_depth = depth(6, "shutoff depth")?;
+        // EPA SWMM (pump_validate, ERR_PUMP_LIMITS).
+        if on_depth > 0.0 && on_depth <= off_depth {
+            return Err(parse(format!(
+                "pump {id}: startup depth must exceed shutoff depth"
+            )));
+        }
+        if r.len() > 7 {
+            return Err(parse(format!(
+                "pump {id}: too many fields: {}",
+                r.join(" ")
+            )));
+        }
+        swmm_pumps.push(RawSwmmPump {
+            id,
+            from: r[1].clone(),
+            to: r[2].clone(),
+            curve,
+            on,
+            on_depth,
+            off_depth,
+        });
+    }
+
     // A junction's full depth is at least the highest crown of its links (EPA SWMM 5.2.4,
     // link.c, link_validate): conduits at either end, side orifices and weirs at their
     // upstream end, at the crest EPA SWMM raises to the downstream invert, and outlets, whose
@@ -1142,6 +1226,7 @@ ratings are supported",
         orifices,
         weirs,
         ratings,
+        swmm_pumps,
         pumps: Vec::new(),
         duration_s: Some(duration_s),
         report_step_s: Some(report_step_s),
@@ -1460,6 +1545,9 @@ pub fn simulate_inp(
         let pieces = (left / cap).ceil().max(1.0) as u32;
         let dt = left / f64::from(pieces);
         let sources = im.model.sources_over(t, t + dt);
+        for sw in &im.model.pump_switches {
+            sw.apply(&mut im.model.net, &state.eta);
+        }
         let r = step(&im.model.net, state, &sources, dt, &opts).map_err(|e| {
             ModelError::Unsupported(format!("step from t = {t} s, dt = {dt} s failed: {e}"))
         })?;
@@ -2165,6 +2253,105 @@ J1 0 0
             assert!(
                 matches!(parse_inp(&deck(line), None), Err(ModelError::Parse(_))),
                 "{line} should be a parse error"
+            );
+        }
+    }
+
+    /// Pumps (EPA SWMM 5.2.4 link.c, pump_readParams and pump_validate) in place of the second
+    /// conduit: each curve type's law in SI, the status and switch depths, and refusals.
+    #[test]
+    fn reads_pumps() {
+        use inundate_hydraulics::step::StructureKind;
+        let deck = |line: &str, ty: &str| {
+            TWO_PIPES
+                .replace("C2 J2 O1 500 0.015 0 0 0 0\n", "")
+                .replace("C2 TRAPEZOIDAL 3 4 1 1 1\n", "")
+                .replace(
+                    "[XSECTIONS]",
+                    &format!(
+                        "[CURVES]\nPC {ty} {}\n[PUMPS]\n{line}\n[XSECTIONS]",
+                        if ty.starts_with("PUMP3") || ty.starts_with("PUMP5") {
+                            "1 5 3 2"
+                        } else {
+                            "1 2 3 5"
+                        }
+                    ),
+                )
+        };
+        let close = |a: f64, b: f64| (a - b).abs() <= 1e-12 * (1.0 + b.abs());
+        let same = |t: &[(f64, f64)], u: &[(f64, f64)]| {
+            t.len() == u.len()
+                && t.iter()
+                    .zip(u)
+                    .all(|(p, q)| close(p.0, q.0) && close(p.1, q.1))
+        };
+        let r = 1e-3;
+        for (line, ty) in [
+            ("P J2 O1 PC", "PUMP3"),
+            ("P J2 O1 PC ON", "PUMP5"),
+            ("P J2 O1 PC OFF 2 1", "PUMP4"),
+            ("P J2 O1 PC ON 2", "PUMP2"),
+        ] {
+            let text = deck(line, ty);
+            let mut im = parse_inp(&text, None).unwrap_or_else(|e| panic!("{line}: {e:?}"));
+            let pump = im
+                .model
+                .net
+                .structures
+                .iter()
+                .position(|s| s.kind.lifts())
+                .expect("pump");
+            let pts = [(FT, 2.0 * CFS), (3.0 * FT, 5.0 * CFS)];
+            let inlet_ok = |z: f64| close(z, 99.0 * FT);
+            match (ty, &im.model.net.structures[pump].kind) {
+                ("PUMP3" | "PUMP5", StructureKind::Pump { curve, inlet, on }) => {
+                    let falling = [(FT, 5.0 * CFS), (3.0 * FT, 2.0 * CFS)];
+                    assert!(same(curve, &falling) && inlet_ok(*inlet) && *on, "{line}");
+                }
+                ("PUMP4", StructureKind::DepthPump { inlet, curve, on }) => {
+                    assert!(inlet_ok(*inlet) && !*on, "{line}");
+                    assert!(same(curve, &pts), "{line}");
+                }
+                ("PUMP2", StructureKind::DepthPump { curve, on, .. }) => {
+                    // One step at 1 ft, from 2 to 5 cfs over the millimetre below it.
+                    let ramps = [(FT - r, 2.0 * CFS), (FT, 5.0 * CFS)];
+                    assert!(*on, "{line}");
+                    assert!(same(curve, &ramps), "{line}");
+                }
+                (_, k) => panic!("{line}: {k:?}"),
+            }
+            let switches = &im.model.pump_switches;
+            match ty {
+                "PUMP4" => {
+                    assert_eq!(switches.len(), 1);
+                    assert!(close(switches[0].on_depth, 2.0 * FT));
+                    assert!(close(switches[0].off_depth, FT));
+                    assert_eq!(switches[0].structure, pump);
+                }
+                "PUMP2" => assert!(switches.len() == 1 && switches[0].off_depth == 0.0),
+                _ => assert!(switches.is_empty()),
+            }
+            let mut s = im.model.initial_state();
+            let (_, sum) = simulate_inp(&mut im, &mut s, 20.0, 0.9).expect("runs");
+            assert!(sum.mass_error < 1e-6, "{line}: {sum:?}");
+        }
+        for (line, ty) in [("P J2 O1 *", "PUMP3"), ("P J2 O1 PC", "PUMP1")] {
+            assert!(
+                matches!(parse_inp(&deck(line, ty), None), Err(ModelError::Unsupported(m)) if m.contains('P')),
+                "{line} {ty} should be refused"
+            );
+        }
+        for (line, ty) in [
+            ("P J2 O1 PC", "RATING"),
+            ("P J2 O1 NONE", "PUMP3"),
+            ("P J2 O1 PC MAYBE", "PUMP3"),
+            ("P J2 O1 PC ON 1 2", "PUMP3"),
+            ("P J2 O1 PC ON -1", "PUMP3"),
+            ("P J2 O1 PC ON 2 1 0", "PUMP3"),
+        ] {
+            assert!(
+                matches!(parse_inp(&deck(line, ty), None), Err(ModelError::Parse(_))),
+                "{line} {ty} should be a parse error"
             );
         }
     }

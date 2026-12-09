@@ -2,13 +2,14 @@
 //! (design spec Section 5.2.1), checked on random instances.
 
 use inundate_geom::{
-    AreaCurve, Circular, Pixels, Prismatic, Section, Shape, ShapeKind, StorageVolume, VolumeFn,
+    AreaCurve, Circular, Hinges, Pixels, Prismatic, Section, Shape, ShapeKind, StorageVolume,
+    VolumeFn,
 };
 use inundate_testkit::Rng;
 
 /// Random volume functions of every kind, including sums.
 fn random_fn(rng: &mut Rng, depth: u32) -> VolumeFn {
-    match rng.index(if depth == 0 { 6 } else { 7 }) {
+    match rng.index(if depth == 0 { 7 } else { 8 }) {
         0 => VolumeFn::Prismatic(Prismatic::new(rng.range(-5.0, 5.0), rng.range(0.1, 50.0))),
         1 => {
             let n = 1 + rng.index(40);
@@ -46,6 +47,25 @@ fn random_fn(rng: &mut Rng, depth: u32) -> VolumeFn {
             random_curve(rng),
             rng.range(0.5, 6.0),
         )),
+        6 => {
+            // Rising and flat segments, as a pump's rating of its inlet depth times Δt.
+            let mut z = rng.range(-3.0, 3.0);
+            let segs: Vec<(f64, f64)> = (0..1 + rng.index(8))
+                .map(|_| {
+                    let seg = (
+                        z,
+                        if rng.unit() < 0.3 {
+                            0.0
+                        } else {
+                            rng.range(0.0, 500.0)
+                        },
+                    );
+                    z += rng.range(1e-3, 2.0);
+                    seg
+                })
+                .collect();
+            VolumeFn::Hinges(Hinges::new(&segs))
+        }
         _ => VolumeFn::Sum(
             (0..2 + rng.index(3))
                 .map(|_| random_fn(rng, depth - 1))

@@ -57,6 +57,9 @@ struct RawNetwork {
     /// EPA SWMM outlets, from the `.inp` reader (spec 6.1).
     #[serde(skip)]
     ratings: Vec<RawRating>,
+    /// EPA SWMM pumps, from the `.inp` reader (spec 6.1).
+    #[serde(skip)]
+    swmm_pumps: Vec<RawSwmmPump>,
     #[serde(default)]
     pumps: Vec<RawPump>,
     duration_s: Option<f64>,
@@ -157,6 +160,89 @@ struct RawWeir {
     offset: f64,
     /// The law; its crest is set when the model is built.
     weir: Weir,
+}
+
+/// An EPA SWMM pump curve (spec 6.1), in SI: `(x, Q)` points with `x` as named.
+#[derive(Debug)]
+enum SwmmPumpCurve {
+    /// Type 3, and type 5 at full speed: head rise, linear between points.
+    Head(Vec<(f64, f64)>),
+    /// Type 4: inlet depth, linear between points.
+    Depth(Vec<(f64, f64)>),
+    /// Type 2: inlet depth, in steps (EPA SWMM's `table_intervalLookup`).
+    DepthSteps(Vec<(f64, f64)>),
+    /// Type 1: inlet volume, in steps.
+    VolumeSteps(Vec<(f64, f64)>),
+}
+
+/// An EPA SWMM pump (spec 6.1), in SI.
+#[derive(Debug)]
+struct RawSwmmPump {
+    id: String,
+    from: String,
+    to: String,
+    curve: SwmmPumpCurve,
+    /// Initial status.
+    on: bool,
+    /// Startup and shutoff depths of the inlet, m; 0 for none.
+    on_depth: f64,
+    off_depth: f64,
+}
+
+/// A pump's startup and shutoff depths (EPA SWMM 5.2.4 `link.c`, `link_setTargetSetting`),
+/// applied between steps (spec 6.1): an idle pump starts when its inlet is deeper than
+/// `on_depth`, a running one stops when it is shallower than `off_depth`; 0 disables either.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PumpSwitch {
+    /// The pump's index in the network's structures.
+    pub structure: usize,
+    /// The inlet volume.
+    pub inlet: usize,
+    /// The inlet's invert, m.
+    pub invert: f64,
+    /// Startup depth, m.
+    pub on_depth: f64,
+    /// Shutoff depth, m.
+    pub off_depth: f64,
+}
+
+impl PumpSwitch {
+    /// Sets the pump on or off from its inlet level, as EPA SWMM does before each step.
+    pub fn apply(&self, net: &mut Network, eta: &[f64]) {
+        let depth = eta[self.inlet] - self.invert;
+        if let StructureKind::Pump { on, .. } | StructureKind::DepthPump { on, .. } =
+            &mut net.structures[self.structure].kind
+        {
+            if *on && self.off_depth > 0.0 && depth < self.off_depth {
+                *on = false;
+            } else if !*on && self.on_depth > 0.0 && depth > self.on_depth {
+                *on = true;
+            }
+        }
+    }
+}
+
+/// Width of the ramp that replaces each step of an EPA SWMM step curve (types 1 and 2), m
+/// (spec 6.1): the flow rises linearly to the next step over the last millimetre below it.
+const PUMP_STEP_RAMP: f64 = 1e-3;
+
+/// A step curve as a continuous table: EPA SWMM's `table_intervalLookup` gives `Q_i` for
+/// `x_{i−1} ≤ x < x_i` and holds the last; each step is a ramp over the `PUMP_STEP_RAMP`
+/// below it.
+fn steps_to_ramps(pts: &[(f64, f64)]) -> Result<Vec<(f64, f64)>, String> {
+    if pts.len() == 1 {
+        return Ok(vec![pts[0]]);
+    }
+    if let Some(w) = pts.windows(2).find(|w| w[1].0 - w[0].0 <= PUMP_STEP_RAMP) {
+        return Err(format!(
+            "steps at {} and {} are closer than {PUMP_STEP_RAMP} m",
+            w[0].0, w[1].0
+        ));
+    }
+    Ok(pts
+        .windows(2)
+        .flat_map(|w| [(w[0].0 - PUMP_STEP_RAMP, w[0].1), (w[0].0, w[1].1)])
+        .collect())
 }
 
 /// An EPA SWMM outlet (spec 6.1), in SI.
@@ -275,6 +361,8 @@ pub struct Model {
     pub hydrographs: Vec<NodeHydrograph>,
     /// Simulation length from the file, s.
     pub duration_s: Option<f64>,
+    /// EPA SWMM pumps' startup and shutoff depths, applied between steps.
+    pub pump_switches: Vec<PumpSwitch>,
 }
 
 /// Errors reading or running a model.
@@ -591,13 +679,101 @@ fn build_model(mut raw: RawNetwork) -> Result<Model, ModelError> {
         link_ids.push(o.id.clone());
         link_ends.push((o.from.clone(), o.to.clone()));
     }
+    let mut pump_switches = Vec::new();
+    for p in &raw.swmm_pumps {
+        let unsupported = |m: String| ModelError::Unsupported(format!("pump {}: {m}", p.id));
+        let Ok(End::Volume(i)) = end(&p.from, &p.id) else {
+            return Err(unsupported(format!(
+                "its inlet {} is not a junction or storage unit",
+                p.from
+            )));
+        };
+        let inlet = node_inverts[i];
+        let kind = match &p.curve {
+            SwmmPumpCurve::Head(c) => StructureKind::Pump {
+                curve: c.clone(),
+                inlet,
+                on: p.on,
+            },
+            SwmmPumpCurve::Depth(c) => StructureKind::DepthPump {
+                inlet,
+                curve: c.clone(),
+                on: p.on,
+            },
+            SwmmPumpCurve::DepthSteps(c) => StructureKind::DepthPump {
+                inlet,
+                curve: steps_to_ramps(c).map_err(unsupported)?,
+                on: p.on,
+            },
+            SwmmPumpCurve::VolumeSteps(c) => {
+                // EPA SWMM looks up the storage unit's own volume; its depth for each step.
+                let Some(own) = node_own[i].as_ref().filter(|_| i >= raw.junctions.len()) else {
+                    return Err(unsupported(
+                        "a volume curve (type 1) is read only from a storage unit".into(),
+                    ));
+                };
+                let depth_of = |v: f64| -> f64 {
+                    let (mut lo, mut hi) = (0.0, 1.0);
+                    while own.volume(inlet + hi) < v {
+                        hi *= 2.0;
+                        if hi > 1e6 {
+                            return f64::INFINITY;
+                        }
+                    }
+                    for _ in 0..200 {
+                        let mid = 0.5 * (lo + hi);
+                        if own.volume(inlet + mid) < v {
+                            lo = mid;
+                        } else {
+                            hi = mid;
+                        }
+                    }
+                    0.5 * (lo + hi)
+                };
+                let pts: Vec<(f64, f64)> = c.iter().map(|&(v, q)| (depth_of(v), q)).collect();
+                StructureKind::DepthPump {
+                    inlet,
+                    curve: steps_to_ramps(&pts).map_err(unsupported)?,
+                    on: p.on,
+                }
+            }
+        };
+        let st = Structure {
+            from: End::Volume(i),
+            to: end(&p.to, &p.id)?,
+            kind,
+        };
+        st.validate().map_err(unsupported)?;
+        if p.on_depth > 0.0 || p.off_depth > 0.0 {
+            pump_switches.push(PumpSwitch {
+                structure: structures.len(),
+                inlet: i,
+                invert: inlet,
+                on_depth: p.on_depth,
+                off_depth: p.off_depth,
+            });
+        }
+        structures.push(st);
+        link_ids.push(p.id.clone());
+        link_ends.push((p.from.clone(), p.to.clone()));
+    }
     for p in &raw.pumps {
         let mut curve: Vec<(f64, f64)> = p.curve.iter().map(|&[h, q]| (h, q)).collect();
         curve.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let from = end(&p.from, &p.id)?;
+        // A pump draws from its inlet node down to the node's invert (spec 6.1).
+        let inlet = match from {
+            End::Volume(_) => invert_of(&p.from).expect("checked by end()"),
+            End::Head(_) => f64::NEG_INFINITY,
+        };
         let st = Structure {
-            from: end(&p.from, &p.id)?,
+            from,
             to: end(&p.to, &p.id)?,
-            kind: StructureKind::Pump { curve },
+            kind: StructureKind::Pump {
+                curve,
+                inlet,
+                on: true,
+            },
         };
         st.validate()
             .map_err(|e| ModelError::Unsupported(format!("pump {}: {e}", p.id)))?;
@@ -725,6 +901,7 @@ fn build_model(mut raw: RawNetwork) -> Result<Model, ModelError> {
         sources,
         hydrographs,
         duration_s: raw.duration_s,
+        pump_switches,
     })
 }
 

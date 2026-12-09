@@ -91,8 +91,11 @@ pub enum StructureKind {
         curve: Vec<(f64, f64)>,
         /// The inlet's bottom, m: the `from` node's invert (`-∞` for a fixed head).
         inlet: f64,
-        /// Whether the pump is running (EPA SWMM's on/off depths and initial status).
-        on: bool,
+        /// Its setting (spec 6.2): 0 when off, 1 at full speed. The flow is scaled by it; a
+        /// variable-speed pump's head is also divided by its square, by the affinity laws.
+        setting: f64,
+        /// A variable-speed pump (EPA SWMM type 5).
+        variable_speed: bool,
     },
     /// Pump whose flow is a rating of its inlet depth `η_from − inlet` (EPA SWMM types 4, 2 and
     /// 1, spec 6.1), whatever the outlet level: one-way, and regularized to zero within 1 mm of
@@ -105,8 +108,8 @@ pub enum StructureKind {
         /// `Q(depth)`: `(depth, flow)` points, depth increasing and flow non-decreasing,
         /// interpolated linearly and flat beyond the ends, as a [`RatingCurve::Table`].
         curve: Vec<(f64, f64)>,
-        /// Whether the pump is running.
-        on: bool,
+        /// Its setting (spec 6.2): 0 when off, 1 at full speed; the flow is scaled by it.
+        setting: f64,
     },
     /// Two-way manhole–surface exchange (spec 7), from the manhole (`from`) to the surface
     /// cell (`to`). With `up` and `down` the higher and lower of the two levels, the flow is
@@ -229,15 +232,15 @@ fn depth_pump_rate(t: &[(f64, f64)], d: f64) -> f64 {
 /// `Δt R(η − inlet)` for a depth pump's table (spec 6.1), as [`Hinges`]: zero up to the
 /// inlet, the dry-inlet line to `PUMP_DRY_DEPTH`, then the table's segments, flat above it.
 /// Pass A of a step adds it to the inlet's volume function, so the nested Newton solves the
-/// pump's outflow exactly.
-fn depth_pump_hinges(t: &[(f64, f64)], inlet: f64, dt: f64) -> Hinges {
+/// pump's outflow exactly. `scale` is `Δt` times the pump's setting.
+fn depth_pump_hinges(t: &[(f64, f64)], inlet: f64, scale: f64) -> Hinges {
     let mut depths = vec![0.0, PUMP_DRY_DEPTH];
     depths.extend(t.iter().map(|&(x, _)| x).filter(|&x| x > PUMP_DRY_DEPTH));
     let mut segs: Vec<(f64, f64)> = depths
         .windows(2)
         .map(|w| {
             let (r0, r1) = (depth_pump_rate(t, w[0]), depth_pump_rate(t, w[1]));
-            (inlet + w[0], dt * ((r1 - r0) / (w[1] - w[0])).max(0.0))
+            (inlet + w[0], scale * ((r1 - r0) / (w[1] - w[0])).max(0.0))
         })
         .collect();
     segs.push((inlet + depths[depths.len() - 1], 0.0));
@@ -260,6 +263,8 @@ pub struct Rating {
     pub head: bool,
     /// A flap gate: no flow from `to` to `from`.
     pub gated: bool,
+    /// Its setting in `[0, 1]` (spec 6.2), which scales the flow: 0 is closed.
+    pub setting: f64,
 }
 
 impl Rating {
@@ -280,6 +285,16 @@ impl Rating {
     /// levels cross above the crest; within 1 mm of equal levels the flow is the law at 1 mm
     /// of difference scaled linearly to zero, as for weirs.
     fn law(&self, up: f64, down: f64, forward: bool) -> (f64, f64, f64) {
+        let (q, du, dd) = self.open_law(up, down, forward);
+        if self.setting == 1.0 {
+            (q, du, dd)
+        } else {
+            (self.setting * q, self.setting * du, self.setting * dd)
+        }
+    }
+
+    /// [`Rating::law`] fully open.
+    fn open_law(&self, up: f64, down: f64, forward: bool) -> (f64, f64, f64) {
         if self.gated && !forward {
             return (0.0, 0.0, 0.0);
         }
@@ -635,23 +650,42 @@ coefficients with some flow, and a Villemonte exponent of 3/2, 5/3 or 5/2: {self
                 }
             }
             StructureKind::Rating(r) => {
-                if !(r.crest.is_finite() && r.curve.is_valid()) {
+                if !(r.crest.is_finite() && r.curve.is_valid() && (0.0..=1.0).contains(&r.setting))
+                {
                     return Err(format!(
                         "rating needs a finite crest and a power law with c > 0 and 0 ≤ b ≤ 3, \
-or a table with increasing heads, non-decreasing non-negative flows and some flow: {self:?}"
+or a table with increasing heads, non-decreasing non-negative flows and some flow, and a \
+setting in [0, 1]: {self:?}"
                     ));
                 }
             }
-            StructureKind::DepthPump { inlet, curve, .. } => {
-                if !(inlet.is_finite() && RatingCurve::Table(curve.clone()).is_valid()) {
+            StructureKind::DepthPump {
+                inlet,
+                curve,
+                setting,
+            } => {
+                if !(inlet.is_finite()
+                    && RatingCurve::Table(curve.clone()).is_valid()
+                    && setting.is_finite()
+                    && *setting >= 0.0)
+                {
                     return Err(format!(
-                        "depth pump needs a finite inlet and a valid rising rating: {self:?}"
+                        "depth pump needs a finite inlet, a valid rising rating and a setting \
+≥ 0: {self:?}"
                     ));
                 }
             }
-            StructureKind::Pump { curve, inlet, .. } => {
+            StructureKind::Pump {
+                curve,
+                inlet,
+                setting,
+                ..
+            } => {
                 if inlet.is_nan() || *inlet == f64::INFINITY {
                     return Err(format!("pump needs an inlet level: {self:?}"));
+                }
+                if !(setting.is_finite() && *setting >= 0.0) {
+                    return Err(format!("pump setting must be finite and ≥ 0: {self:?}"));
                 }
                 if curve.is_empty() {
                     return Err("pump curve is empty".into());
@@ -862,19 +896,32 @@ or a table with increasing heads, non-decreasing non-negative flows and some flo
             }
             // The inlet depth alone sets the flow, whatever the outlet level: its value here,
             // with no slope in η_from − η_to. The step solves it exactly in η_from (spec 6.1).
-            StructureKind::DepthPump { inlet, curve, on } => {
-                if *on {
-                    (depth_pump_rate(curve, eta_from - inlet), 0.0)
+            StructureKind::DepthPump {
+                inlet,
+                curve,
+                setting,
+            } => {
+                if *setting > 0.0 {
+                    (setting * depth_pump_rate(curve, eta_from - inlet), 0.0)
                 } else {
                     (0.0, 0.0)
                 }
             }
-            StructureKind::Pump { curve, inlet, on } => {
+            StructureKind::Pump {
+                curve,
+                inlet,
+                setting,
+                variable_speed,
+            } => {
                 let depth = eta_from - inlet;
-                if !on || depth < 0.0 {
+                if *setting <= 0.0 || depth < 0.0 {
                     return (0.0, 0.0);
                 }
-                let rise = eta_to - eta_from;
+                // At speed σ a variable-speed pump delivers σ Q(H / σ²) (EPA SWMM
+                // pump_getInflow); any pump's flow is scaled by its setting.
+                let sigma = *setting;
+                let s2 = if *variable_speed { sigma * sigma } else { 1.0 };
+                let rise = (eta_to - eta_from) / s2;
                 let first = curve[0];
                 let last = curve[curve.len() - 1];
                 // The curve's segment at this rise as Q = a + k (η_from − η_to): the segment
@@ -889,6 +936,7 @@ or a table with increasing heads, non-decreasing non-negative flows and some flo
                     let s = (q1 - q0) / (h1 - h0);
                     (q0 - s * h0, -s)
                 };
+                let (a, k) = (sigma * a, sigma * k / s2);
                 if depth >= PUMP_DRY_DEPTH {
                     return (a, k);
                 }
@@ -1511,15 +1559,20 @@ fn solve_links(
     let depth_pump = |j: usize| match (nc..nc + ns).contains(&j).then(|| &net.structures[j - nc]) {
         Some(Structure {
             from: End::Volume(u),
-            kind: StructureKind::DepthPump { inlet, curve, on },
+            kind:
+                StructureKind::DepthPump {
+                    inlet,
+                    curve,
+                    setting,
+                },
             ..
-        }) => Some((*u, *inlet, curve.as_slice(), *on)),
+        }) => Some((*u, *inlet, curve.as_slice(), *setting)),
         _ => None,
     };
     let hinges: Vec<Option<VolumeFn>> = (0..nl)
         .map(|j| {
-            let (_, inlet, curve, on) = depth_pump(j)?;
-            on.then(|| VolumeFn::Hinges(depth_pump_hinges(curve, inlet, dt)))
+            let (_, inlet, curve, setting) = depth_pump(j)?;
+            (setting > 0.0).then(|| VolumeFn::Hinges(depth_pump_hinges(curve, inlet, dt * setting)))
         })
         .collect();
     // Whether link j moves water between two volumes as a transfer in pass B, and from which
@@ -1812,8 +1865,10 @@ fn solve_links(
             if clipped[j] {
                 q_new[j] = q_new[j].max(0.0);
             }
-            if let (Some((u, inlet, curve, true)), Regime::Exact) = (depth_pump(j), regime[j]) {
-                q_new[j] = depth_pump_rate(curve, eta[u] - inlet);
+            if let (Some((u, inlet, curve, setting)), Regime::Exact) = (depth_pump(j), regime[j])
+                && setting > 0.0
+            {
+                q_new[j] = setting * depth_pump_rate(curve, eta[u] - inlet);
             }
             let moved = dt * (th[j] * q_new[j] + (1.0 - th[j]) * q_old[j]);
             let entered = match (from, to) {

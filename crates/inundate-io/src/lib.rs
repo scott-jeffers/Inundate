@@ -8,6 +8,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod controls;
 pub mod coupled;
 pub mod inp;
 
@@ -165,8 +166,8 @@ struct RawWeir {
 /// An EPA SWMM pump curve (spec 6.1), in SI: `(x, Q)` points with `x` as named.
 #[derive(Debug)]
 enum SwmmPumpCurve {
-    /// Type 3, and type 5 at full speed: head rise, linear between points.
-    Head(Vec<(f64, f64)>),
+    /// Types 3 and 5: head rise, linear between points; whether it is variable-speed (5).
+    Head(Vec<(f64, f64)>, bool),
     /// Type 4: inlet depth, linear between points.
     Depth(Vec<(f64, f64)>),
     /// Type 2: inlet depth, in steps (EPA SWMM's `table_intervalLookup`).
@@ -190,8 +191,9 @@ struct RawSwmmPump {
 }
 
 /// A pump's startup and shutoff depths (EPA SWMM 5.2.4 `link.c`, `link_setTargetSetting`),
-/// applied between steps (spec 6.1): an idle pump starts when its inlet is deeper than
-/// `on_depth`, a running one stops when it is shallower than `off_depth`; 0 disables either.
+/// applied between steps by [`controls::Controls`] (spec 6.2): an idle pump starts when its
+/// inlet is deeper than `on_depth`, a running one stops when it is shallower than
+/// `off_depth`; 0 disables either.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PumpSwitch {
     /// The pump's index in the network's structures.
@@ -204,22 +206,6 @@ pub struct PumpSwitch {
     pub on_depth: f64,
     /// Shutoff depth, m.
     pub off_depth: f64,
-}
-
-impl PumpSwitch {
-    /// Sets the pump on or off from its inlet level, as EPA SWMM does before each step.
-    pub fn apply(&self, net: &mut Network, eta: &[f64]) {
-        let depth = eta[self.inlet] - self.invert;
-        if let StructureKind::Pump { on, .. } | StructureKind::DepthPump { on, .. } =
-            &mut net.structures[self.structure].kind
-        {
-            if *on && self.off_depth > 0.0 && depth < self.off_depth {
-                *on = false;
-            } else if !*on && self.on_depth > 0.0 && depth > self.on_depth {
-                *on = true;
-            }
-        }
-    }
 }
 
 /// Width of the ramp that replaces each step of an EPA SWMM step curve (types 1 and 2), m
@@ -690,20 +676,21 @@ fn build_model(mut raw: RawNetwork) -> Result<Model, ModelError> {
         };
         let inlet = node_inverts[i];
         let kind = match &p.curve {
-            SwmmPumpCurve::Head(c) => StructureKind::Pump {
+            SwmmPumpCurve::Head(c, variable_speed) => StructureKind::Pump {
                 curve: c.clone(),
                 inlet,
-                on: p.on,
+                setting: if p.on { 1.0 } else { 0.0 },
+                variable_speed: *variable_speed,
             },
             SwmmPumpCurve::Depth(c) => StructureKind::DepthPump {
                 inlet,
                 curve: c.clone(),
-                on: p.on,
+                setting: if p.on { 1.0 } else { 0.0 },
             },
             SwmmPumpCurve::DepthSteps(c) => StructureKind::DepthPump {
                 inlet,
                 curve: steps_to_ramps(c).map_err(unsupported)?,
-                on: p.on,
+                setting: if p.on { 1.0 } else { 0.0 },
             },
             SwmmPumpCurve::VolumeSteps(c) => {
                 // EPA SWMM looks up the storage unit's own volume; its depth for each step.
@@ -734,7 +721,7 @@ fn build_model(mut raw: RawNetwork) -> Result<Model, ModelError> {
                 StructureKind::DepthPump {
                     inlet,
                     curve: steps_to_ramps(&pts).map_err(unsupported)?,
-                    on: p.on,
+                    setting: if p.on { 1.0 } else { 0.0 },
                 }
             }
         };
@@ -772,7 +759,8 @@ fn build_model(mut raw: RawNetwork) -> Result<Model, ModelError> {
             kind: StructureKind::Pump {
                 curve,
                 inlet,
-                on: true,
+                setting: 1.0,
+                variable_speed: false,
             },
         };
         st.validate()

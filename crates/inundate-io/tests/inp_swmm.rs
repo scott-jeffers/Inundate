@@ -481,3 +481,80 @@ fn pumps_discharge_as_epa_swmm_does() {
         }
     }
 }
+
+/// EPA SWMM control rules on pumps and outlets (spec 6.2): controls.inp, six wet wells filled
+/// by the same hydrograph as pumps.inp, against EPA SWMM 5.2.4's report in
+/// controls.report.csv. See docs/results/inp-controls.md.
+#[test]
+fn control_rules_act_as_in_epa_swmm() {
+    use inundate_io::inp::simulate_inp;
+    use std::collections::BTreeMap;
+    let mut im = parse_inp(include_str!("swmm/controls.inp"), None).expect("parses");
+    let mut state = im.model.initial_state();
+    let (csv, sum) = simulate_inp(&mut im, &mut state, 5.0, 0.9).expect("runs");
+    assert!(sum.mass_error < 1e-5, "{sum:?}");
+    let series = |text: &str| -> BTreeMap<(String, u32), f64> {
+        let mut m = BTreeMap::new();
+        for l in text.lines().skip(1) {
+            let f: Vec<&str> = l.split(',').collect();
+            let col = if f[2] == "node" { 3 } else { 4 };
+            m.insert(
+                (f[1].to_string(), f[0].parse().expect("time")),
+                f[col].parse().expect("value"),
+            );
+        }
+        m
+    };
+    let ours = series(&csv);
+    let swmm = series(include_str!("swmm/controls.report.csv"));
+    let of = |m: &BTreeMap<(String, u32), f64>, id: &str| -> Vec<(u32, f64)> {
+        m.iter()
+            .filter(|((i, _), _)| i == id)
+            .map(|((_, t), &v)| (*t, v))
+            .collect()
+    };
+    let mut worst: BTreeMap<&str, (f64, f64)> = BTreeMap::new();
+    for ((id, t), v) in &swmm {
+        // P2's speed changes as W2 crosses 2 ft and 6 ft; a report time within 0.05 ft of
+        // either can fall on different sides in the two engines.
+        let w2 = swmm[&("W2".to_string(), *t)];
+        if id == "P2" && ((w2 - 2.0).abs() < 0.05 || (w2 - 6.0).abs() < 0.05) {
+            continue;
+        }
+        let o = ours[&(id.clone(), *t)];
+        let w = worst.entry(id).or_insert((0.0, 0.0));
+        *w = (w.0.max((o - v).abs()), w.1.max(v.abs()));
+    }
+    assert_eq!(worst.len(), 18);
+    for (id, (diff, peak)) in &worst {
+        match *id {
+            // Settings from a fixed value with priorities (P2), a control curve (R3), a time
+            // series on an inflow premise (R4) and a PID controller (R5).
+            "P2" | "R3" | "R4" | "R5" => {
+                assert!(*diff <= 0.03 * peak, "{id}: {diff} cfs of {peak}");
+            }
+            "W2" | "W3" | "W4" | "W5" => assert!(*diff <= 0.03, "{id}: {diff} ft"),
+            // P1 and P6 switch on and off at depths, times and flows; see below.
+            _ => {}
+        }
+    }
+    // R1 (`TIME > 2 AND DEPTH > 3 OR HEAD > 108`): P1 stays off for the first 2 h, although W1
+    // fills to its rim, because a false AND ends EPA SWMM's evaluation before the OR.
+    for m in [&ours, &swmm] {
+        assert!(of(m, "P1").iter().all(|&(t, q)| t > 7200 || q == 0.0));
+        assert!(of(m, "P1").iter().any(|&(t, q)| t <= 7800 && q > 0.0));
+    }
+    // P1 and P6 start as often in both engines (report times when a pump went from idle to
+    // running).
+    let starts = |m: &BTreeMap<(String, u32), f64>, id: &str| {
+        of(m, id)
+            .windows(2)
+            .filter(|w| w[0].1 == 0.0 && w[1].1 > 0.0)
+            .count()
+    };
+    for id in ["P1", "P6"] {
+        assert_eq!(starts(&ours, id), starts(&swmm, id), "{id}");
+    }
+    // R6A starts P6 once W6 passes 4 ft: W6 overshoots by at most one step's inflow.
+    assert!(of(&ours, "W6").iter().all(|&(_, h)| h <= 4.0 + 0.106));
+}

@@ -4,14 +4,14 @@
 
 > **Status: Stages 1a, 2a (first part) and 2b (first part) under review; Stage 1b in progress.** What exists:
 > - volume functions and the nested Newton water-level solver;
-> - a semi-implicit time step for pipe networks: conduits of every closed and tabulated EPA SWMM shape, storage units with area curves, EPA SWMM orifices, weirs, outlets and pumps of all five curve types, power-law outlets, flap gates, flooding;
+> - a semi-implicit time step for pipe networks: conduits of every closed and tabulated EPA SWMM shape, storage units with area curves, EPA SWMM orifices, weirs, outlets and pumps of all five curve types, control rules on pumps and outlets, power-law outlets, flap gates, flooding;
 > - a first 2D model on Cartesian grids with subgrid terrain;
 > - 1D–2D coupling in one solve: manhole–surface exchange, normal-depth edges;
 > - readers for Benchmark1D2D networks and coupled models, and for EPA SWMM 5 `.inp` files (hydraulics subset).
 >
 > On Benchmark1D2D's own scorer it passes the five drainage cases (A1D-001 to 005, [results](docs/results/stage1a-benchmark1d2d.md)), the 2D Thacker bowl (A2A-001) with its convergence-order test, the three analytic coupled cases (A12-010 to 012, [results](docs/results/stage2b-coupled.md)), and the accuracy and mass criteria of the MacDonald 2D channel (A2A-010, [results](docs/results/stage2a-boundaries.md); its convergence-order criterion is held back by a rounded outlet depth in the case). It does **not** yet match EPA SWMM 5.2.4 on EXTRAN Example 1 within the 1 % parity gate ([results and diagnosis](docs/results/stage1b-extran.md)).
 >
-> Not built yet: control rules, custom, irregular and street cross-sections, 2D input files, hydrology. **Nothing here is ready for engineering use.**
+> Not built yet: control of orifices, weirs and conduits, custom, irregular and street cross-sections, 2D input files, hydrology. **Nothing here is ready for engineering use.**
 
 ## Aims
 

@@ -29,7 +29,8 @@ fn pump_from(curve: &[(f64, f64)], inlet: f64, from: End, to: End) -> Structure 
         kind: StructureKind::Pump {
             curve: curve.to_vec(),
             inlet,
-            on: true,
+            setting: 1.0,
+            variable_speed: false,
         },
     }
 }
@@ -1083,6 +1084,12 @@ fn random_rating(rng: &mut Rng, crest: f64) -> Rating {
         curve,
         head: rng.unit() < 0.5,
         gated: rng.unit() < 0.3,
+        // Partly open at times, as a control rule sets it (spec 6.2).
+        setting: if rng.unit() < 0.2 {
+            rng.range(0.0, 1.0)
+        } else {
+            1.0
+        },
     }
 }
 
@@ -1108,6 +1115,7 @@ fn rating_law_follows_epa_swmm_and_is_monotone() {
         curve: RatingCurve::Power { c: 2.0, b: 0.5 },
         head: false,
         gated: false,
+        setting: 1.0,
     };
     // A depth rating: c (up − crest)^b, whatever the lower level, reversing with the levels.
     assert!(close(q(&depth, 1.5, 0.0), 2.0 * 0.5f64.sqrt()));
@@ -1243,9 +1251,14 @@ fn rating_equalizes_two_tanks_both_ways() {
     }
 }
 
-/// A pump of either kind (head–flow, or a rating of its inlet depth), on or off.
+/// A pump of either kind (head–flow, or a rating of its inlet depth), off, at full speed or
+/// at another setting (spec 6.2).
 fn random_pump(rng: &mut Rng, inlet: f64) -> StructureKind {
-    let on = rng.unit() < 0.9;
+    let setting = match rng.index(10) {
+        0 => 0.0,
+        1..=3 => rng.range(0.2, 1.5),
+        _ => 1.0,
+    };
     if rng.unit() < 0.5 {
         let mut h = rng.range(0.0, 2.0);
         let mut q = rng.range(0.05, 3.0);
@@ -1255,7 +1268,12 @@ fn random_pump(rng: &mut Rng, inlet: f64) -> StructureKind {
             q = (q - rng.range(0.0, 1.0)).max(0.0);
             curve.push((h, q));
         }
-        StructureKind::Pump { curve, inlet, on }
+        StructureKind::Pump {
+            curve,
+            inlet,
+            setting,
+            variable_speed: rng.unit() < 0.5,
+        }
     } else {
         // A rising table, with steps a millimetre wide as EPA SWMM's types 1 and 2 become.
         let mut d = rng.range(0.0, 0.5);
@@ -1270,7 +1288,11 @@ fn random_pump(rng: &mut Rng, inlet: f64) -> StructureKind {
             q += rng.range(0.0, 2.0);
             curve.push((d, q));
         }
-        StructureKind::DepthPump { inlet, curve, on }
+        StructureKind::DepthPump {
+            inlet,
+            curve,
+            setting,
+        }
     }
 }
 
@@ -1292,7 +1314,7 @@ fn pumps_follow_their_curves_and_stop_at_an_empty_inlet() {
     let depth = StructureKind::DepthPump {
         inlet: 1.0,
         curve: vec![(0.0, 0.5), (1.0, 1.0), (2.0, 3.0)],
-        on: true,
+        setting: 1.0,
     };
     // A rating of the inlet depth, whatever the outlet level, even far above.
     assert!(close(q(&depth, 2.5, 0.0), 2.0));
@@ -1304,13 +1326,14 @@ fn pumps_follow_their_curves_and_stop_at_an_empty_inlet() {
     let off = StructureKind::DepthPump {
         inlet: 1.0,
         curve: vec![(0.0, 0.5), (1.0, 1.0)],
-        on: false,
+        setting: 0.0,
     };
     assert_eq!(q(&off, 2.5, 0.0), 0.0);
     let head = StructureKind::Pump {
         curve: vec![(6.0, 0.15), (10.0, 0.08), (12.0, 0.0)],
         inlet: 1.0,
-        on: true,
+        setting: 1.0,
+        variable_speed: false,
     };
     assert!(close(q(&head, 2.0, 10.0), 0.15 - 0.07 * 2.0 / 4.0));
     assert!(close(
@@ -1351,7 +1374,9 @@ fn pumped_wet_well_empties_without_going_dry() {
         let kind = loop {
             let k = random_pump(&mut rng, 0.0);
             let on = match &k {
-                StructureKind::Pump { on, .. } | StructureKind::DepthPump { on, .. } => *on,
+                StructureKind::Pump { setting, .. } | StructureKind::DepthPump { setting, .. } => {
+                    *setting > 0.0
+                }
                 _ => unreachable!(),
             };
             if on {
@@ -1447,7 +1472,7 @@ fn a_step_pump_settles_on_its_step() {
                 kind: StructureKind::DepthPump {
                     inlet: 0.0,
                     curve: steps.clone(),
-                    on: true,
+                    setting: 1.0,
                 },
             }],
             faces: Vec::new(),

@@ -13,8 +13,8 @@
 //! source is ported here.
 
 use super::{
-    Model, ModelError, RawConduit, RawInflow, RawJunction, RawNetwork, RawOutfall, SEGMENT_MARK,
-    build_model,
+    Model, ModelError, Outside, RawConduit, RawInflow, RawJunction, RawNetwork, RawOutfall,
+    SEGMENT_MARK, build_model,
 };
 use inundate_geom::Section;
 use inundate_hydraulics::step::{
@@ -492,21 +492,28 @@ pub fn parse_inp(text: &str, max_segment: Option<f64>) -> Result<InpModel, Model
                 r[0]
             )));
         }
-        let pts: Vec<(f64, f64)> = if ts == "\"\"" {
-            vec![(0.0, baseline * flow)]
-        } else {
-            series
+        // EPA SWMM (inflow.c, inflow_getExtInflow): Q = cf · (sfactor · ts(t) + baseline),
+        // with the series zero outside its time range (table_tseriesLookup, extend FALSE)
+        // and the baseline a constant of its own.
+        if ts != "\"\"" {
+            let pts = series
                 .get(ts)
-                .ok_or_else(|| bad(format!("inflow at {} names unknown time series {ts}", r[0])))?
-                .iter()
-                .map(|&(t, v)| (t, (sfactor * v + baseline) * flow))
-                .collect()
-        };
-        inflows.push(RawInflow {
-            node: r[0].clone(),
-            q: None,
-            series: Some(pts.iter().map(|&(t, q)| [t, q]).collect()),
-        });
+                .ok_or_else(|| bad(format!("inflow at {} names unknown time series {ts}", r[0])))?;
+            inflows.push(RawInflow {
+                node: r[0].clone(),
+                q: None,
+                series: Some(pts.iter().map(|&(t, v)| [t, sfactor * v * flow]).collect()),
+                outside: Outside::Zero,
+            });
+        }
+        if baseline != 0.0 {
+            inflows.push(RawInflow {
+                node: r[0].clone(),
+                q: Some(baseline * flow),
+                series: None,
+                outside: Outside::Hold,
+            });
+        }
     }
 
     // A junction with no maximum depth reaches the highest crown of its conduits (SWMM).
@@ -761,6 +768,30 @@ J1 0 0
         assert_eq!(csv.lines().filter(|l| l.contains(",link,")).count(), 8 * 2);
         // Nothing floods with 10 ft of junction depth.
         assert!(sum.outflow > 0.0 && sum.outflow <= sum.inflow);
+    }
+
+    /// Issue #12: as in EPA SWMM (`inflow.c`, `table_tseriesLookup` with `extend` FALSE), an
+    /// inflow time series gives zero outside its time range, while the baseline goes on.
+    #[test]
+    fn inflow_series_end_at_zero_and_the_baseline_goes_on() {
+        let text = TWO_PIPES
+            .replace("END_TIME 02:00:00", "END_TIME 03:00:00")
+            .replace("TS 2.0 5", "TS 1.0 5");
+        let im = parse_inp(&text, None).expect("parses");
+        let m = &im.model;
+        let q = |t0: f64, t1: f64| m.sources_over(t0, t1)[0] / CFS;
+        // On the plateau: 2 · 5 + 1 = 11 cfs. After the series ends: the baseline, 1 cfs.
+        assert!((q(3000.0, 3100.0) - 11.0).abs() < 1e-12);
+        assert!(
+            (q(5400.0, 5500.0) - 1.0).abs() < 1e-12,
+            "{}",
+            q(5400.0, 5500.0)
+        );
+        // Straddling the end: (11 · 100 + 1 · 100) / 200 = 6 cfs.
+        assert!((q(3500.0, 3700.0) - 6.0).abs() < 1e-12);
+        // Over the run: 2 · (½ · 5 · 1800 + 5 · 1800) + 1 · 10,800 = 37,800 cfs·s.
+        let total = 10_800.0 * q(0.0, 10_800.0);
+        assert!((total - 37_800.0).abs() < 1e-8, "{total}");
     }
 
     #[test]

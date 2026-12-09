@@ -90,3 +90,35 @@ Finding 4 (unbounded advection at the free outfall) is resolved. The case still 
 | `--swmm5` without the critical-depth floor | +157.3 % (16009) | −7.1 % (1630) |
 
 The normal flow limit and the critical-depth floor are both needed: either one alone leaves EXTRAN far off. Finding 3 above (the upstream junction 81009) is now the worst node. The case still fails the 1 % gate. The next SWMM rules in the plan (spec 8) are its momentum terms, then its end conditions.
+
+## SWMM 5 compatibility mode: EPA SWMM's conduit momentum (`--swmm5`)
+
+`--swmm5` now also replaces Inundate's conduit momentum with EPA SWMM 5's (`dwflow.c`, `dwflow_findConduitFlow`; spec 8): velocity at the mid-section area, the inertial terms `dq3` and `dq4`, and the upstream-weighted area and hydraulic radius. The critical-depth floor of Section 4.3 is not used in this mode. The default engine is unchanged (gate check below). Same file, scorer and step as above:
+
+| Run | Worst node peak depth | Worst link volume |
+| :--- | :--- | :--- |
+| `--swmm5` before (normal flow limit only) | +17.0 % (81009) | +2.9 % (1602) |
+| **`--swmm5`** (normal flow limit and EPA SWMM's momentum) | **−2.5 % (81009)** | **−8.2 % (8060)** |
+
+Peak depth (node) and peak flow (link) against EPA SWMM 5.2.4, from the run's report steps:
+
+| Node | Peak depth | Link | Peak flow |
+| :--- | :--- | :--- | :--- |
+| 10208 | −0.05 % | 1030 | −0.15 % |
+| 10309 | −0.05 % | 1570 | −0.34 % |
+| 15009 | −0.22 % | 1600 | −0.01 % |
+| 16009 | −0.06 % | 1602 | −0.01 % |
+| 16109 | −0.02 % | 1630 | −0.16 % |
+| 80408 | +0.01 % | 8040 | −0.02 % |
+| 80608 | +0.01 % | 8060 | +3.78 % |
+| 81009 | −2.51 % | 8100 | −0.67 % |
+| 81309 | −1.55 % | 8130 | −0.83 % |
+| 82309 | −0.02 % | | |
+
+Eight of ten nodes are now within 0.25 % of EPA SWMM's peak depth, and seven of nine links within 0.9 % of its peak flow. The volumes conveyed, summed over report steps, are within 0.9 % in every link but 8060 (−7.5 % by that sum; −8.2 % by the scorer).
+
+What is left is at two places, both named in the plan's next rule (EPA SWMM's end conditions):
+- **Conduit 8060** enters junction 82309 2.2 ft above its invert, the only offset in the file. EPA SWMM takes such an end at critical depth when the junction is below it (`DN_CRITICAL`); Inundate does not yet. 8060 carries less water than EPA SWMM, and 80608 upstream of it sits at its rim (16.7 ft) in both engines, so the difference most likely leaves by flooding there. Not yet confirmed by a run with the rule.
+- **Junctions 81009 and 81309**, at the head of the 8100–8130 branch, start dry. EPA SWMM treats a conduit with a dry end by its dry-end classes, which are also in that rule.
+
+The case still fails the 1 % gate.

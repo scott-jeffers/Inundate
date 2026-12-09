@@ -790,6 +790,7 @@ impl Model {
                 .collect(),
             q: vec![0.0; self.net.links()],
             face_area: Vec::new(),
+            conduit_area: Vec::new(),
         }
     }
 

@@ -49,6 +49,7 @@ fn main() {
         eta,
         q: vec![0.0; net.links()],
         face_area: Vec::new(),
+        conduit_area: Vec::new(),
     };
     let src = vec![0.0; grid.cells()];
     let mut t = 0.0;

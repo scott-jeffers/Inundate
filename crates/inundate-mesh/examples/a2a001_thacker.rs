@@ -50,6 +50,7 @@ fn main() {
             eta: eta_c,
             q: vec![0.0; net.links()],
             face_area: Vec::new(),
+            conduit_area: Vec::new(),
         };
         // `--damped-advection` as the second argument selects the damped face advection.
         let damped = std::env::args().nth(2).as_deref() == Some("--damped-advection");

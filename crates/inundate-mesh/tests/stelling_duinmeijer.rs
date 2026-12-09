@@ -31,6 +31,7 @@ fn lake_at_rest_over_an_island() {
         eta: vec![0.5; grid.cells()],
         q: vec![0.0; net.links()],
         face_area: Vec::new(),
+        conduit_area: Vec::new(),
     };
     let src = vec![0.0; grid.cells()];
     for _ in 0..50 {
@@ -64,6 +65,7 @@ fn dam_break_stays_positive_and_conserves_mass() {
         eta,
         q: vec![0.0; net.links()],
         face_area: Vec::new(),
+        conduit_area: Vec::new(),
     };
     let src = vec![0.0; grid.cells()];
     let vol = |s: &State| -> f64 {
@@ -116,6 +118,7 @@ fn radial_dam_break_keeps_the_grids_symmetries() {
         eta,
         q: vec![0.0; net.links()],
         face_area: Vec::new(),
+        conduit_area: Vec::new(),
     };
     let src = vec![0.0; grid.cells()];
     for _ in 0..40 {
@@ -178,6 +181,7 @@ fn shear(v: f64) {
         eta: vec![h; grid.cells()],
         q,
         face_area: Vec::new(),
+        conduit_area: Vec::new(),
     };
     let u0 = |s: &State, i: usize, j: usize| {
         let k = j * (n - 1) + i;

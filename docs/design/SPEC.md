@@ -45,6 +45,15 @@ Unknowns sit on a staggered arrangement:
 
 Each link `j` joins two volumes `l(j)` and `r(j)`. This is SWMM's link–node layout for the network, and the Arakawa C-grid for 2D, written as one graph.
 
+**Conduit storage with one segment per conduit.** With no interior volume, a conduit's water is held by its two end junctions. Each end's volume function includes the conduit's own volume function over half its length, measured from the conduit's invert at that end. This matches EPA SWMM, which gives each node half the surface area of every connected conduit. It also keeps every junction's volume function a sum of functions that already have the convex split of Section 5.2.1.
+
+**Link flow area (Stage 1a, measured).** A link is dry when its upwind end is dry. Otherwise its flow area and hydraulic radius at time `n` are taken at the mean of its two end depths, each end's level above that end's invert. Uniform and fully surcharged flow come out exact either way (Benchmark1D2D A1D-001 to 1e-6 m, A1D-002 to 1e-7 m). The choice was settled on A1D-005, the gradually varied backwater case: its worst manhole depth error against the reference was
+
+| Flow area from | Without advection | With advection (Section 4.3) |
+| :--- | :--- | :--- |
+| upwind end depth | 24.35 mm | 7.87 mm |
+| **mean of end depths** | 17.44 mm | **0.30 mm** |
+
 ### 3.2 Subgrid geometry
 
 Each volume has a **volume function** `V_i(η)`. Each link has a **wet cross-section** `A_j(η)` and a hydraulic radius.
@@ -81,7 +90,7 @@ With `θ ∈ [1/2, 1]`, the momentum equation of link `j` is advanced as
 - Friction is implicit through the factor `1 + Δt γ`, so it never makes the step unstable.
 - Wetted areas are taken at time level `n`; a dry face has `c_j = 0`.
 - A face that is dry at time `n` carries no flow in the step, explicit part included. Its old flow is treated as zero, the same at both ends, so mass is still conserved. A volume isolated by dry faces then receives no explicit flux.
-- **Choice of `θ` (Stage 1a finding).** With `θ < 1`, the explicit `(1 − θ) Q^n` part can demand water that a drying volume no longer holds. The implicit part then pulls that volume's level far below its bed and drives large spurious flows the other way. Mass stays conserved, so a mass check does not reveal it. The `theta_sweep` test (seed 4242, 200 random networks, 300 steps each) gave:
+- **Choice of `θ` (Stage 1a finding).** Before the explicit-outflow limiter of Section 4.2 existed, `θ < 1` failed under wetting and drying. The explicit `(1 − θ) Q^n` part could demand water that a drying volume no longer held. The implicit part then pulled that volume's level far below its bed and drove large spurious flows, while mass stayed conserved, so a mass check did not reveal it. The `theta_sweep` test (seed 4242, 200 random networks of 300 steps each, local inertial) measured, without the limiter:
 
   | `θ` | max step 60 s: failures, levels > 100 m below bed, max \|Q\| | max step 600 s |
   | :--- | :--- | :--- |
@@ -89,9 +98,11 @@ With `θ ∈ [1/2, 1]`, the momentum equation of link `j` is advanced as
   | 0.55 | 0, 31, 10 564 m³/s | 0, 3, 5 219 m³/s |
   | 0.6 | 0, 3, 544 m³/s | 0, 0, 0.83 m³/s |
   | 0.75 | 1, 1, 642 m³/s | 0, 0, 0.83 m³/s |
-  | **1** | **0, 0, 0.83 m³/s** | **0, 0, 0.83 m³/s** |
+  | 1 | 0, 0, 0.83 m³/s | 0, 0, 0.83 m³/s |
 
-  The largest physical flow in these networks is about 0.83 m³/s. **Stage 1a accepts only `θ = 1`.** Lower values are allowed only behind an explicit research flag. With `θ = 1`, steps up to 30 minutes were tested: there were no failures and no spurious flows, and every step was conservative. Making `θ < 1` safe under wetting and drying is an open issue for Stage 1b. Candidates are limiting the explicit outflow to the volume available, or using `θ = 1` on faces that wet or dry within the step.
+  With the limiter, the same sweep has **no failures and no levels below the bed** for every `θ` from 0.5 to 1, for both momentum models (full momentum under its Courant limit). Run it with `cargo test --release -p inundate-hydraulics --test step -- --ignored --nocapture`. The largest flows are now 0.83 to 1.8 m³/s, except one full-momentum run at `θ = 1` with 7.95 m³/s. That is plausibly a real transient: the networks start with up to 4.5 m of head difference across 1.5 m pipes.
+
+  **`θ = 1` remains the only value accepted without the research flag.** Admitting `θ < 1` is a review decision for Stage 1b, now backed by this evidence rather than blocked by a known failure.
 
 ### 4.2 The system for the water levels
 
@@ -108,11 +119,20 @@ Substituting the momentum update gives one **mildly nonlinear system**:
   - Properties: symmetric, positive semi-definite, with non-positive off-diagonals (a Stieltjes matrix). Each fixed-head boundary makes it positive definite on its connected component.
 - **Mass conservation:** because `V` is evaluated exactly, the solution conserves mass to the tolerance of the nonlinear solve (Section 5). That tolerance is reported every step.
 
+#### Explicit-outflow limiter
+
+Every explicit part of a link's flux, `θ Δt G_j + (1 − θ) Δt Q_j^n`, is checked against the volume it leaves. If a volume's explicit outflows add up to more than it holds at time `n` (plus its own inflow over the step), each of those outflows is scaled by `available / outflow`. The scaled flux is used at both ends of the link and in the new discharge, so mass is conserved exactly. This removes the failure behind the `θ < 1` and advection blow-ups described in Sections 4.1 and 4.3: an explicit term can no longer ask a volume for water it does not have. Each step reports how many links were limited.
+
 ### 4.3 Advection and the model hierarchy
 
 `G_j^n` is explicit. There are three options, all in the same framework:
 
-1. **Full momentum, conservative upwind.** Uses the momentum-conservative scheme of Stelling & Duinmeijer (2003), which gives correct jump conditions in rapidly varied flow (hydraulic jumps, bores). Its Courant limit is on flow velocity only, `|u| Δt / Δx ≤ 1`, not on wave celerity.
+1. **Full momentum.**
+   - **Target:** the momentum-conservative scheme of Stelling & Duinmeijer (2003), which gives correct jump conditions in rapidly varied flow (hydraulic jumps, bores). Its Courant limit is on flow velocity only, `|u| Δt / Δx ≤ 1`, not on wave celerity.
+   - **Stage 1a implements a simpler conservative form for conduits:** `Δt σ (Q²/A_to − Q²/A_from) / L`, with the end areas at time `n`. The factor `σ` is EPA SWMM's partial inertial damping (Rossman 2017): 1 for `Fr ≤ 1/2`, `2 (1 − Fr)` up to `Fr = 1`, and 0 above.
+   - **Test results:** with the explicit-outflow limiter, this form passes the random-network tests and gives 0.30 mm on A1D-005.
+   - **What it does not do:** it does not resolve hydraulic jumps; damping simply removes advection in supercritical flow. Replacing it with Stelling & Duinmeijer is Stage 1b work, gated on the Bélanger and SWASHES cases.
+   - **Without the limiter,** this advection blew up on one random network, with flows reaching 10⁸ m³/s. Damping alone did not prevent it.
 2. **Local inertial.** No advection term, so there is no advective limit.
 3. **Diffusion wave.** No inertia: `Q` follows from the gradient and friction alone. This is HEC-RAS's default 2D model.
 
@@ -120,7 +140,10 @@ The default is a review decision (Section 12).
 
 ### 4.4 Time-step control
 
-The user sets the maximum step. The engine reduces it only when an explicit constraint binds: the advective Courant number under option 1, or a control-rule or structure event. Every reduction is logged with its cause.
+The user sets the maximum step. The engine reduces it only when an explicit constraint binds: the advective Courant number under option 1, or a control-rule or structure event. Every reduction is logged with its cause. Stage 1a implements the Courant part:
+- `stable_dt` gives the largest step that keeps every wet link at or under a chosen Courant number.
+- `advance` steps over an interval with it and counts the reduced steps.
+- A single step that would exceed Courant number 1 under full momentum is refused, not taken.
 
 ## 5. Solvers
 

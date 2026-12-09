@@ -3,7 +3,9 @@
 //! normal depths reached by time-stepping to steady state.
 
 use inundate_geom::{Circular, Prismatic, VolumeFn, circle_area, circle_perimeter};
-use inundate_hydraulics::step::{Conduit, End, Network, State, StepOptions, step};
+use inundate_hydraulics::step::{
+    Conduit, End, Momentum, Network, State, StepOptions, advance, stable_dt, step,
+};
 use inundate_testkit::Rng;
 
 /// A junction: a shaft of plan area `shaft` plus half of each attached conduit's storage.
@@ -83,10 +85,9 @@ fn total(net: &Network, eta: &[f64]) -> f64 {
 
 #[test]
 fn closed_networks_conserve_mass_every_step() {
-    // θ = 1, the default. θ < 1 with wetting and drying is an open issue (spec 4.1): see
-    // `theta_half_failure_is_reported`.
+    // Both momentum models, θ = 1. Full momentum steps are shortened to the Courant limit.
     let mut rng = Rng::new(32);
-    for theta in [1.0] {
+    for momentum in [Momentum::Full, Momentum::LocalInertial] {
         for case in 0..150 {
             let n = 2 + rng.index(25);
             let net = random_network(&mut rng, n);
@@ -101,15 +102,15 @@ fn closed_networks_conserve_mass_every_step() {
             };
             let src: Vec<f64> = (0..n).map(|_| rng.range(0.0, 0.05)).collect();
             let opts = StepOptions {
-                theta,
+                momentum,
                 ..StepOptions::default()
             };
             let v0 = total(&net, &s.eta);
             let (mut t, mut worst) = (0.0, 0.0_f64);
             for _ in 0..200 {
-                let dt = rng.range(1.0, 60.0);
+                let dt = rng.range(1.0, 60.0).min(stable_dt(&net, &s, &opts, 0.9));
                 let r = step(&net, &mut s, &src, dt, &opts)
-                    .unwrap_or_else(|e| panic!("theta {theta} case {case}: {e}"));
+                    .unwrap_or_else(|e| panic!("{momentum:?} case {case}: {e}"));
                 assert!(
                     r.newton.outer_monotone && r.newton.inner_monotone,
                     "{:?}",
@@ -126,11 +127,11 @@ fn closed_networks_conserve_mass_every_step() {
             let bound = 1e-9 * n as f64 + 1e-10 * (v0 + v1);
             assert!(
                 worst <= bound,
-                "theta {theta} case {case}: step mass error {worst}"
+                "{momentum:?} case {case}: step mass error {worst}"
             );
             assert!(
                 (v1 - v0 - added).abs() <= 200.0 * bound,
-                "theta {theta} case {case}"
+                "{momentum:?} case {case}"
             );
             assert!(
                 net.volumes
@@ -161,8 +162,8 @@ fn theta_below_one_is_rejected() {
 
 #[test]
 fn large_steps_stay_conservative_and_bounded() {
-    // θ = 1 with steps up to 30 minutes: no failures, every step conservative, and no
-    // spurious flows (every flow below the largest physically possible here).
+    // θ = 1, local inertial, steps up to 30 minutes: no failures, every step conservative,
+    // and no spurious flows (every flow below the largest physically possible here).
     let mut rng = Rng::new(36);
     for case in 0..80 {
         let n = 2 + rng.index(30);
@@ -184,15 +185,14 @@ fn large_steps_stay_conservative_and_bounded() {
                 }
             })
             .collect();
+        // The solver at large steps: the local-inertial model, which has no advective limit.
+        let opts = StepOptions {
+            momentum: Momentum::LocalInertial,
+            ..StepOptions::default()
+        };
         for _ in 0..150 {
-            let r = step(
-                &net,
-                &mut s,
-                &src,
-                rng.range(1.0, 1800.0),
-                &StepOptions::default(),
-            )
-            .unwrap_or_else(|e| panic!("case {case}: {e}"));
+            let r = step(&net, &mut s, &src, rng.range(1.0, 1800.0), &opts)
+                .unwrap_or_else(|e| panic!("case {case}: {e}"));
             assert!(
                 r.mass_error.abs() <= 1e-8 * (1.0 + total(&net, &s.eta)),
                 "case {case}"
@@ -208,54 +208,58 @@ fn large_steps_stay_conservative_and_bounded() {
 #[test]
 #[ignore = "research sweep for spec 4.1; slow"]
 fn theta_sweep() {
-    for theta in [0.5, 0.55, 0.6, 0.75, 1.0] {
-        for dtmax in [60.0, 600.0] {
-            let mut rng = Rng::new(4242);
-            let (mut fail, mut deep, mut maxq) = (0, 0, 0.0_f64);
-            for _ in 0..200 {
-                let n = 2 + rng.index(30);
-                let net = random_network(&mut rng, n);
-                let mut s = State {
-                    eta: net
+    for momentum in [Momentum::LocalInertial, Momentum::Full] {
+        for theta in [0.5, 0.55, 0.6, 0.75, 1.0] {
+            for dtmax in [60.0, 600.0] {
+                let mut rng = Rng::new(4242);
+                let (mut fail, mut deep, mut maxq) = (0, 0, 0.0_f64);
+                for _ in 0..200 {
+                    let n = 2 + rng.index(30);
+                    let net = random_network(&mut rng, n);
+                    let mut s = State {
+                        eta: net
+                            .volumes
+                            .iter()
+                            .map(|f| f.bottom() + rng.range(-0.5, 4.0))
+                            .collect(),
+                        q: vec![0.0; net.conduits.len()],
+                    };
+                    let src: Vec<f64> = (0..n)
+                        .map(|_| {
+                            if rng.unit() < 0.3 {
+                                rng.range(0.0, 0.5)
+                            } else {
+                                0.0
+                            }
+                        })
+                        .collect();
+                    let opts = StepOptions {
+                        theta,
+                        experimental_theta: true,
+                        momentum,
+                        ..StepOptions::default()
+                    };
+                    for _ in 0..300 {
+                        let dt = rng.range(1.0, dtmax).min(stable_dt(&net, &s, &opts, 0.9));
+                        if step(&net, &mut s, &src, dt, &opts).is_err() {
+                            fail += 1;
+                            break;
+                        }
+                    }
+                    if net
                         .volumes
                         .iter()
-                        .map(|f| f.bottom() + rng.range(-0.5, 4.0))
-                        .collect(),
-                    q: vec![0.0; net.conduits.len()],
-                };
-                let src: Vec<f64> = (0..n)
-                    .map(|_| {
-                        if rng.unit() < 0.3 {
-                            rng.range(0.0, 0.5)
-                        } else {
-                            0.0
-                        }
-                    })
-                    .collect();
-                let opts = StepOptions {
-                    theta,
-                    experimental_theta: true,
-                    ..StepOptions::default()
-                };
-                for _ in 0..300 {
-                    if step(&net, &mut s, &src, rng.range(1.0, dtmax), &opts).is_err() {
-                        fail += 1;
-                        break;
+                        .zip(&s.eta)
+                        .any(|(f, x)| *x < f.bottom() - 100.0)
+                    {
+                        deep += 1;
                     }
+                    maxq = maxq.max(s.q.iter().fold(0.0_f64, |m, q| m.max(q.abs())));
                 }
-                if net
-                    .volumes
-                    .iter()
-                    .zip(&s.eta)
-                    .any(|(f, x)| *x < f.bottom() - 100.0)
-                {
-                    deep += 1;
-                }
-                maxq = maxq.max(s.q.iter().fold(0.0_f64, |m, q| m.max(q.abs())));
+                println!(
+                    "{momentum:?} theta {theta} dtmax {dtmax}: failures {fail}/200, deep-dry {deep}, max|q| {maxq:.2}"
+                );
             }
-            println!(
-                "theta {theta} dtmax {dtmax}: failures {fail}/200, deep-dry {deep}, max|q| {maxq:.2}"
-            );
         }
     }
 }
@@ -289,12 +293,18 @@ fn draining_to_a_boundary_balances() {
             .zip(&s.eta)
             .map(|(f, x)| f.volume(*x))
             .sum();
-        let mut out = 0.0;
-        for _ in 0..200 {
-            let r =
-                step(&net, &mut s, &vec![0.0; n], 20.0, &StepOptions::default()).expect("steps");
-            out -= r.boundary_inflow;
-        }
+        // Full momentum through the Courant-limited driver: 4000 s in steps of at most 20 s.
+        let rep = advance(
+            &net,
+            &mut s,
+            &vec![0.0; n],
+            4000.0,
+            20.0,
+            0.9,
+            &StepOptions::default(),
+        )
+        .expect("advances");
+        let out = -rep.boundary_inflow;
         let v1: f64 = net
             .volumes
             .iter()
@@ -392,5 +402,164 @@ fn a1d001_normal_depth_by_time_stepping() {
         for q in &s.q {
             assert!((q - qin).abs() < 1e-9, "Q {qin}: link flow {q}");
         }
+    }
+}
+
+#[test]
+fn a1d002_surcharged_grade_line_by_time_stepping() {
+    // Benchmark1D2D A1D-002: five 0.6 m pipes, 100 m, n = 0.013, slope 0.001, 0.3 m³/s, to an
+    // outfall held at 101.5 m (invert 100.0 m). All pipes run full. Reference manhole depths
+    // (drainage.surcharged_pipe): S0..S4.
+    let reference = [
+        2.193_601_74,
+        2.054_881_39,
+        1.916_161_04,
+        1.777_440_69,
+        1.638_720_35,
+    ];
+    let (d, n, len, qin) = (0.6, 0.013, 100.0, 0.3);
+    let inverts: Vec<f64> = (0..5).map(|i| 100.5 - 0.1 * f64::from(i)).collect();
+    let conduits: Vec<Conduit> = (0..5)
+        .map(|i| Conduit {
+            from: End::Volume(i),
+            to: if i == 4 {
+                End::Head(101.5)
+            } else {
+                End::Volume(i + 1)
+            },
+            d,
+            length: len,
+            n,
+            z_from: inverts[i],
+            z_to: inverts[i] - 0.1,
+        })
+        .collect();
+    let volumes: Vec<VolumeFn> = (0..5)
+        .map(|i| {
+            let mut att = vec![(inverts[i], d, len)];
+            if i > 0 {
+                att.push((inverts[i], d, len));
+            }
+            junction(inverts[i], 1.167, &att)
+        })
+        .collect();
+    let net = Network { volumes, conduits };
+    let mut src = vec![0.0; 5];
+    src[0] = qin;
+    let mut s = State {
+        eta: vec![101.5; 5],
+        q: vec![0.0; 5],
+    };
+    for _ in 0..20_000 {
+        let before = s.eta.clone();
+        step(&net, &mut s, &src, 5.0, &StepOptions::default()).expect("steps");
+        let change = s
+            .eta
+            .iter()
+            .zip(&before)
+            .fold(0.0_f64, |m, (a, b)| m.max((a - b).abs()));
+        if change < 1e-13 {
+            break;
+        }
+    }
+    for i in 0..5 {
+        let depth = s.eta[i] - inverts[i];
+        assert!(
+            (depth - reference[i]).abs() < 1e-7,
+            "S{i}: {depth} vs {}",
+            reference[i]
+        );
+    }
+    for q in &s.q {
+        assert!((q - qin).abs() < 1e-9, "flow {q}");
+    }
+}
+
+#[test]
+fn a1d005_backwater_through_manholes() {
+    // Benchmark1D2D A1D-005: twenty 1.2 m pipes, 50 m, n = 0.013, slope 0.001, 0.6 m³/s, to an
+    // outfall held at 21.0 m (invert 20.0 m): an M1 profile. Reference manhole depths M0..M19
+    // (drainage.backwater, DOP853 to 1e-11). Full momentum; spec 4.3 records the measured
+    // errors of the alternatives (up to 24 mm).
+    let reference = [
+        0.593_287_66,
+        0.594_561_87,
+        0.596_408_15,
+        0.599_060_56,
+        0.602_826_41,
+        0.608_089_33,
+        0.615_295_88,
+        0.624_918_51,
+        0.637_395_11,
+        0.653_058_42,
+        0.672_079_92,
+        0.694_449_47,
+        0.719_995_53,
+        0.748_432_24,
+        0.779_413_06,
+        0.812_575_49,
+        0.847_570_92,
+        0.884_080_15,
+        0.921_818_47,
+        0.960_533_68,
+    ];
+    let (d, n, len, qin) = (1.2, 0.013, 50.0, 0.6);
+    let inverts: Vec<f64> = (0..20).map(|i| 21.0 - 0.05 * f64::from(i)).collect();
+    let conduits: Vec<Conduit> = (0..20)
+        .map(|i| Conduit {
+            from: End::Volume(i),
+            to: if i == 19 {
+                End::Head(21.0)
+            } else {
+                End::Volume(i + 1)
+            },
+            d,
+            length: len,
+            n,
+            z_from: inverts[i],
+            z_to: inverts[i] - 0.05,
+        })
+        .collect();
+    let volumes: Vec<VolumeFn> = (0..20)
+        .map(|i| {
+            let mut att = vec![(inverts[i], d, len)];
+            if i > 0 {
+                att.push((inverts[i], d, len));
+            }
+            junction(inverts[i], 1.167, &att)
+        })
+        .collect();
+    let net = Network { volumes, conduits };
+    let mut src = vec![0.0; 20];
+    src[0] = qin;
+    let mut s = State {
+        eta: inverts.iter().map(|z| z + 0.7).collect(),
+        q: vec![0.0; 20],
+    };
+    for _ in 0..4000 {
+        let before = s.eta.clone();
+        advance(&net, &mut s, &src, 50.0, 5.0, 0.9, &StepOptions::default()).expect("advances");
+        let change = s
+            .eta
+            .iter()
+            .zip(&before)
+            .fold(0.0_f64, |m, (a, b)| m.max((a - b).abs()));
+        if change < 1e-12 {
+            break;
+        }
+    }
+    let worst = (0..20).fold(0.0_f64, |m, i| {
+        m.max((s.eta[i] - inverts[i] - reference[i]).abs())
+    });
+    // Measured 0.30 mm; the case README expects a link-node model within a few millimetres.
+    assert!(
+        worst < 0.5e-3,
+        "worst manhole depth error {:.3} mm",
+        1000.0 * worst
+    );
+    // Steady state is declared when levels change by under 1e-12 m per 50 s; flows are then
+    // settled to about 1e-9 m³/s.
+    for q in &s.q {
+        assert!((q - qin).abs() < 1e-8, "flow {q}");
     }
 }

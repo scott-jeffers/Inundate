@@ -195,3 +195,73 @@ fn storage_units_hold_water_as_epa_swmm_does() {
         }
     }
 }
+
+/// Orifices of every kind EPA SWMM 5.2.4 reads (`orifices.inp`): a side orifice (closed
+/// rectangle) and a bottom orifice (circle) from tanks into junctions draining to free
+/// outfalls; a side orifice between two tanks whose flow reverses when the second tank is
+/// filled; a bottom orifice from that tank into a held outfall above its crest (submerged); and
+/// a side orifice into a held outfall above mid-opening.
+///
+/// Depths agree within 0.03 ft and orifice flows within 3 % of their peaks, except at `T4`.
+/// There the steady outflow of 15 cfs lies in the jump of EPA SWMM's submerged side-orifice
+/// law at the crown (13.2 cfs on the weir side, 15.6 on the orifice side). EPA SWMM reports
+/// the tank stuck at 2.5046 ft with 14.46 cfs leaving; Inundate's continuous law (spec 6.1)
+/// settles at 2.646 ft with the full 15 cfs (`docs/results/inp-orifices.md`).
+#[test]
+fn orifices_discharge_as_epa_swmm_does() {
+    use inundate_io::inp::simulate_inp;
+    use std::collections::BTreeMap;
+    let mut im = parse_inp(include_str!("swmm/orifices.inp"), None).expect("parses");
+    let mut state = im.model.initial_state();
+    let (csv, sum) = simulate_inp(&mut im, &mut state, 5.0, 0.9).expect("runs");
+    assert!(sum.mass_error < 1e-5, "{sum:?}");
+    let series = |text: &str| -> BTreeMap<(String, String), f64> {
+        let mut m = BTreeMap::new();
+        for l in text.lines().skip(1) {
+            let f: Vec<&str> = l.split(',').collect();
+            let col = if f[2] == "node" { 3 } else { 4 };
+            m.insert(
+                (f[1].to_string(), f[0].to_string()),
+                f[col].parse().expect("value"),
+            );
+        }
+        m
+    };
+    let ours = series(&csv);
+    let swmm = series(include_str!("swmm/orifices.report.csv"));
+    let mut worst: BTreeMap<&str, (f64, f64)> = BTreeMap::new();
+    for ((id, t), v) in &swmm {
+        let Some(o) = ours.get(&(id.clone(), t.clone())) else {
+            continue;
+        };
+        let w = worst.entry(id).or_insert((0.0, 0.0));
+        *w = (w.0.max((o - v).abs()), w.1.max(v.abs()));
+    }
+    for (id, (diff, peak)) in &worst {
+        match *id {
+            "T4" | "OR4" | "O1" | "O2" | "O3" | "O4" => {}
+            id if id.starts_with("OR") => {
+                assert!(*diff <= 0.03 * peak, "{id}: {diff} cfs of {peak}");
+            }
+            id if id.starts_with('C') => {}
+            id => assert!(*diff <= 0.03, "{id}: {diff} ft"),
+        }
+    }
+    assert_eq!(worst.keys().filter(|k| k.starts_with("OR")).count(), 5);
+    // T4 on the plateau (2 to 3 h): Inundate settles where its continuous law passes 15 cfs;
+    // EPA SWMM sticks at the crown (2.5 ft) with less leaving than entering.
+    let at =
+        |m: &BTreeMap<(String, String), f64>, id: &str, t: u32| m[&(id.to_string(), t.to_string())];
+    assert!(
+        (at(&ours, "OR4", 10_800) - 15.0).abs() < 1e-3,
+        "{}",
+        at(&ours, "OR4", 10_800)
+    );
+    assert!(
+        (at(&ours, "T4", 10_800) - 2.646).abs() < 1e-3,
+        "{}",
+        at(&ours, "T4", 10_800)
+    );
+    assert!((at(&swmm, "T4", 10_800) - 2.5046).abs() < 1e-3);
+    assert!((at(&swmm, "OR4", 10_800) - 14.46).abs() < 1e-2);
+}

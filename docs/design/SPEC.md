@@ -269,6 +269,33 @@ On the chord, `Q^{n+1} = k_s (η_l − η_r)` (or `k_s max(0, η_l − level)` w
 - The outlet carries no reverse flow.
 - Exponents above 1 (a Manning rating has `b = 5/3`, a V-notch weir `5/2`) are second order too: the tank test measures the same ratio, 4.0 per halving, for `b` = 0.5, 0.7, 1, 5/3 and 5/2. The tangent of a convex rating lies below it, so the clipped update cannot overshoot.
 
+**Orifice** (EPA SWMM 5.2.4 `link.c`, `orifice_getInflow` and `orifice_getFlow`): a circular or closed rectangular opening of height `D` and area `A`, in the side or the bottom of its upstream node, with its crest at that node's invert plus the orifice's offset. `C_o = C_d A √(2g)`. With `up` and `down` the higher and lower of the two levels, measured from the crest as `u` and `w`:
+- **Side orifice:**
+  - Below the crown (`u < D`) it is a weir: `Q = C_o √(D/2) (u/D)^{3/2}`.
+  - At and above the crown it is an orifice on the head over the higher of mid-opening and `down`: `Q = C_o √(up − max(crest + D/2, down))`.
+  - The two agree at the crown when `down` is below the crest.
+- **Bottom orifice:**
+  - On the head `h = up − max(crest, down)`, it is a weir below the critical head `h_c = (C_d / 0.414) A/P`, with `P` the opening's perimeter: `Q = C_o √h_c (h/h_c)^{3/2}`.
+  - At and above `h_c` it is an orifice: `Q = C_o √h`.
+  - The two agree at `h_c`.
+- **Submerged weir flow** (`down` above the crest, weir branch): Villemonte's factor `(1 − (w/u)^{3/2})^{0.385}`, as EPA SWMM applies it.
+- **Above the switch** (the crown, or `h_c`) the flow is the lesser of the weir, continued, and the orifice. When the lower side is below the crest that is the orifice, as in EPA SWMM. When it is above, EPA SWMM jumps at the switch from the Villemonte-reduced weir to the orifice. Inundate continues the weir until the two meet, so the law is continuous, as the exchange's is (Section 7).
+
+Flow runs both ways: from the higher level to the lower. The orifice is free while the lower side is below its crest; there the law depends on the higher level only, and it is solved as Section 7's exchanges are. When submerged it is a symmetric link. The law then depends on both levels, not on their difference alone, so its slope `k` is the mean of `∂Q/∂up` and `−∂Q/∂down`. This is exact where the law is a function of the difference, and the symmetric matrix needs a single `k`.
+
+Two regularizations bound the slope, and each changes the flow only within 1 mm:
+- the orifice branch is linear through zero below 1 mm of head, as for exchanges;
+- when the two levels are within 1 mm of each other and `down` is above the crest, the flow is the law at 1 mm of difference scaled linearly to zero. Villemonte's factor has an unbounded slope as `w → u`.
+
+**What Inundate does differently from EPA SWMM:**
+- **The switch.** Inundate's continuous switch replaces EPA SWMM's jump. Both laws are monotone, but EPA SWMM's is discontinuous. A unit whose steady outflow falls inside the jump cannot settle. In the test deck (`docs/results/inp-orifices.md`) it chattered between the two branches, by ±7 mm and from 13.3 to 15.7 cfs, before this change.
+- EPA SWMM gives each end node half of an "equivalent length" of free surface (`orifice_validate`, at least 200 ft times the opening's width) to steady its node updates. Inundate's implicit levels do not need it, and structures hold no water.
+- `g` is Inundate's 9.80665 m/s². EPA SWMM uses 32.2 ft/s² in US units, which changes `C_o` by 0.04 %.
+
+Not yet read:
+- flap gates on orifices (EPA SWMM's ARMCO head loss);
+- control settings, which need `[CONTROLS]`. Without them an orifice stays fully open, and its opening rate has no effect.
+
 **Flap gates.** A conduit may carry a flap gate (flow only from `from` to `to`). A gated conduit whose new flow comes out negative is closed and the step solved again, as for one-way structures. A gated outfall puts the gate on the conduit that reaches it.
 
 **Pump with a head–flow curve** (SWMM type 3):
@@ -343,7 +370,7 @@ A12-011's 3.1 mm is the weir's tail, not an error. With `dh/dt = −a h^{3/2}`, 
 
 ## 8. SWMM compatibility
 
-**Implemented (Stage 1b, first part).** `inundate run model.inp` reads `[OPTIONS]`, `[JUNCTIONS]`, `[OUTFALLS]` (FREE, NORMAL, FIXED, gated), `[STORAGE]` and `[CURVES]` (see below), `[CONDUITS]`, `[XSECTIONS]` (every EPA SWMM shape but `CUSTOM`, `IRREGULAR`, `STREET` and `FORCE_MAIN`; Section 3.3), `[INFLOWS]` (flow, time series, scale factor, baseline; as in EPA SWMM's `inflow.c`, `Q = sfactor · ts(t) + baseline`, with the series zero outside its time range and the baseline constant throughout), `[TIMESERIES]` (relative and dated entries; see below) and `[EVAPORATION]` (zero only), in CFS or CMS. Map, tag, label and report sections are skipped. SWMM's own solver controls (`HEAD_TOLERANCE`, `MAX_TRIALS`, `VARIABLE_STEP` and the like) are listed as notes. Any other section, option or element type is refused by name.
+**Implemented (Stage 1b, first part).** `inundate run model.inp` reads `[OPTIONS]`, `[JUNCTIONS]`, `[OUTFALLS]` (FREE, NORMAL, FIXED, gated), `[STORAGE]` and `[CURVES]` (see below), `[CONDUITS]`, `[ORIFICES]` (see below), `[XSECTIONS]` (every EPA SWMM shape but `CUSTOM`, `IRREGULAR`, `STREET` and `FORCE_MAIN`; Section 3.3), `[INFLOWS]` (flow, time series, scale factor, baseline; as in EPA SWMM's `inflow.c`, `Q = sfactor · ts(t) + baseline`, with the series zero outside its time range and the baseline constant throughout), `[TIMESERIES]` (relative and dated entries; see below) and `[EVAPORATION]` (zero only), in CFS or CMS. Map, tag, label and report sections are skipped. SWMM's own solver controls (`HEAD_TOLERANCE`, `MAX_TRIALS`, `VARIABLE_STEP` and the like) are listed as notes. Any other section, option or element type is refused by name.
 
 As in EPA SWMM, a line with fewer fields than SWMM requires (junctions 2, outfalls 3, cross-sections 6, conduits 7, inflows 3, time series 3) is an error. A FREE or NORMAL outfall reached by a conduit that enters above its invert sits at its invert (`node.c`, `outfall_setOutletDepth`); otherwise it takes the conduit's critical-or-normal (or normal) depth.
 - **Time series** are read as EPA SWMM 5.2.4 reads them (`table.c`, `table_readTimeseries`; `datetime.c`). A line holds the series name and any number of `[date] time value` entries. A date (month, day, year separated by `/` or `-`; the month a number or its first three letters) sets the series' current day. A time (decimal hours or `H:MM[:SS]`) counts from that day's midnight, or from the simulation start while the series has seen no date. So a dateless entry after a dated one is timed from that date's midnight, not from the start. Entries may lie before the start. Times must increase strictly (`table_validate`). A series in an external file is refused. Checked against EPA SWMM 5.2.4: every node's external inflow, at 540 instants over 45 hours of a deck with all of these forms, agrees to 1.4 × 10⁻⁶ cfs (`crates/inundate-io/tests/inp_swmm.rs`; EPA SWMM looks series up 1 ms after each step's start).
@@ -358,7 +385,8 @@ As in EPA SWMM, a line with fewer fields than SWMM requires (junctions 2, outfal
   - peak depths agree within 0.02 ft and peak flows within 0.3 % (`docs/results/inp-storage.md`).
 - **Units:** converted to SI on input and back on output. Manning's `n` is the same number in both systems.
 - **Open channels** are closed at their full depth, as EPA SWMM treats a full conduit: area and volume stop growing, and the convex split is that of Section 5.2.1 with `p` the running maximum of the top width.
-- **Flooding** (`ALLOW_PONDING NO`): water above a junction's rim (full depth plus surcharge depth; a zero full depth means the highest connecting crown, as in SWMM) leaves the system through a clipped outflow of conductance 10³ m²/s, solved exactly. A flooding junction sits within millimetres of its rim.
+- **Orifices** follow EPA SWMM 5.2.4's `orifice_readParams` and `orifice_validate`: `SIDE` or `BOTTOM`, with a `CIRCULAR` or `RECT_CLOSED` opening (EPA SWMM's own limit). A negative offset counts as zero. A crest below the downstream node's invert is raised to it (`link_validate`). An open/close time is listed as a note, since without control rules an orifice stays fully open. A flap gate and a zero discharge coefficient are refused by name. The law is Section 6.1's. Checked against EPA SWMM 5.2.4 on five orifices covering free, submerged, reversing and outfall cases (`crates/inundate-io/tests/swmm/orifices.inp`). Depths agree within 0.03 ft and flows within 3 % of their peaks, except where EPA SWMM's discontinuous law cannot settle (`docs/results/inp-orifices.md`).
+- **Flooding** (`ALLOW_PONDING NO`): water above a junction's rim leaves the system. The rim is the junction's full depth plus its surcharge depth. As in EPA SWMM (`link_validate`), the full depth is at least the highest crown of the junction's conduits and of the side orifices leaving it. The water leaves through a clipped outflow of conductance 10³ m²/s, solved exactly. A flooding junction sits within millimetres of its rim.
 - **`INERTIAL_DAMPING`:** `PARTIAL` (default) and `NONE` are honoured for conduits.
 - **Conduit splitting** (`--max-segment M`, default 150 m): conduits longer than `M` become equal segments with interior volumes that have no shaft (Section 3.1). The run lists the split as a note. `--max-segment none` keeps one link per conduit.
 

@@ -1,0 +1,10 @@
+/target/
+**/*.rs.bk
+*.pdb
+__pycache__/
+*.pyc
+.venv/
+/build/
+*.out
+*.rpt
+.DS_Store

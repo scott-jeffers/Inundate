@@ -20,12 +20,12 @@ Experiments, not for merge: `experiment/normal-flow-limit`, `experiment/stelling
 
 | Result | Cases |
 | :--- | :--- |
-| Pass | A1D-001…005, A2A-001, A12-010, A12-011, A12-012, A1F-001, A1F-043, A2C-EA4 |
-| Accurate, not verified (convergence) | A2A-010 (inconclusive; the case's rounded outlet depth, benchmark1d2d#21), A1F-040 (fails; face damping) |
+| Pass | A1D-001…005, A2A-001, A2A-010, A12-010, A12-011, A12-012, A1F-001, A1F-043, A2C-EA4 |
+| Accurate, not verified (convergence) | A1F-040 (fails; face damping) |
 | Fail | B-EXTRAN-001 (parity with SWMM 5.2.4), A1F-010 (dry-bed dam break) |
 | Not run | A12-001 (needs the rig model), EA tests 1, 2 and 5 (terrain to fetch), field cases |
 
-benchmark1d2d#20 fixes a scorer bug that hid exchange flows (A12-010 needs it).
+benchmark1d2d#20 (merged) fixed a scorer bug that hid exchange flows (A12-010 needs it). benchmark1d2d#22 states A2A-010's outlet depth exactly (0.748324 m, issue #21); with it A2A-010 converges at order 1.01 and is in the gate.
 
 The gate is `scripts/check_scorecards.py`, run at the end of `scripts/score_benchmark1d2d.sh`: every expected case must be marked **verified** on its scorecard (accurate, and convergent where the case tests convergence). Note that the scorer prints one convergence order on the command line and records a regression estimate with a confidence interval on the scorecard; the scorecard's verdict is the one the gate uses.
 
@@ -40,4 +40,3 @@ The gate is `scripts/check_scorecards.py`, run at the end of `scripts/score_benc
 - Install `ci/github-workflow-ci.yml` (the app cannot write workflow files).
 - Review and merge #1 → #6.
 - Decide the three questions above.
-- Review benchmark1d2d#20 and #21.

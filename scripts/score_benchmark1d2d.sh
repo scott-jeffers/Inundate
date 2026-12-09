@@ -61,10 +61,8 @@ done
   score B-EXTRAN-001 --results "$OUT/B-EXTRAN-001.csv" --solver-name Inundate \
   --solver-version "$VERSION") || true
 
-# A2A-010 (MacDonald 2D): four grids from the case's own bed, scored with convergence. The
-# case holds the outlet at 0.748 m where its exact solution has 0.74832 m, which caps the
-# observable order on fine grids (docs/results/stage2a-boundaries.md); a failure here does
-# not stop the script.
+# A2A-010 (MacDonald 2D): four grids from the case's own bed, outlet at the exact depth,
+# scored with convergence (docs/results/stage2a-boundaries.md). The gate checks it.
 mkdir -p "$OUT/a2a010"
 PYTHONPATH="$BENCH" python3 scripts/a2a010_inputs.py "$OUT/a2a010"
 for dx in 50.0 25.0 12.5 6.25; do

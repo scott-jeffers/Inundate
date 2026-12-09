@@ -8,6 +8,10 @@ BENCH=${1:?path to a benchmark1d2d checkout}
 OUT=${2:-target/benchmark1d2d}
 mkdir -p "$OUT"
 OUT=$(cd "$OUT" && pwd)
+python3 scripts/test_check_scorecards.py
+# A previous run's results and scorecards must not stand in for this run's: a scorer that
+# fails here would otherwise leave an old passing card for the gate to read.
+find "$OUT" \( -name '*.scorecard.json' -o -name '*.csv' \) -delete
 cargo build --release -q -p inundate-cli
 INUNDATE=$(pwd)/target/release/inundate
 VERSION=$(git rev-parse --short HEAD)
@@ -106,4 +110,4 @@ if [ -z "${SKIP_SLOW:-}" ]; then
 fi
 
 # The gate: every expected pass passed (known failures are listed in the script).
-python3 scripts/check_scorecards.py "$OUT"
+python3 scripts/check_scorecards.py "$OUT" "$VERSION"

@@ -3,7 +3,10 @@ pass must have a scorecard that the scorer marks verified (accurate, and converg
 case has a convergence test). Known failures are listed with the results file that
 explains them; a known failure that starts passing is reported so the list is updated.
 
-    python3 scripts/check_scorecards.py OUT_DIR
+    python3 scripts/check_scorecards.py OUT_DIR [VERSION]
+
+With VERSION (the solver version the run passed to the scorer), a scorecard for another
+version is an error: it is left over from an earlier run.
 """
 
 import json
@@ -24,15 +27,20 @@ KNOWN_FAILING = {
     "A1F-010": "docs/results/stage2a-1d-cases.md",
 }
 
+version = sys.argv[2] if len(sys.argv) > 2 else None
 cards = {}
+stale = []
 for path in Path(sys.argv[1]).rglob("*.scorecard.json"):
     card = json.loads(path.read_text())
+    if version is not None and (card.get("solver") or {}).get("version") != version:
+        stale.append(f"{path.name}: scored for {(card.get('solver') or {}).get('version')}, not {version}")
+        continue
     cid = card["test_id"].split("_")[0]
     # The finest-grid card is the one scored with --refinement; any card for the id that
     # passed counts, and any that failed is kept to report.
     cards.setdefault(cid, []).append(bool((card.get("judgement") or {}).get("verified")))
 
-bad = []
+bad = [f"stale scorecard {s}" for s in stale]
 for cid in EXPECTED_PASS:
     if cid not in cards:
         bad.append(f"{cid}: no scorecard")

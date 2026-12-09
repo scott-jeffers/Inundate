@@ -407,6 +407,7 @@ The owner delegated these decisions. The recommended option was adopted in each 
 
 All DOIs were checked against Crossref on 2026-12-09.
 
+- Bates, P. D., Horritt, M. S., and Fewtrell, T. J. (2010). A simple inertial formulation of the shallow water equations for efficient two-dimensional flood inundation modelling. *J. Hydrol.* 387, 33–45. doi:10.1016/j.jhydrol.2010.03.027
 - Brugnano, L., and Casulli, V. (2008). Iterative solution of piecewise linear systems. *SIAM J. Sci. Comput.* 30, 463–472. doi:10.1137/070681867
 - Casulli, V. (2009). A high-resolution wetting and drying algorithm for free-surface hydrodynamics. *Int. J. Numer. Meth. Fluids* 60, 391–408 (online 2008). doi:10.1002/fld.1896
 - Casulli, V., and Stelling, G. S. (2011). Semi-implicit subgrid modelling of three-dimensional free-surface flows. *Int. J. Numer. Meth. Fluids* 67, 441–449. doi:10.1002/fld.2361
@@ -416,3 +417,4 @@ All DOIs were checked against Crossref on 2026-12-09.
 - Stelling, G. S., and Duinmeijer, S. P. A. (2003). A staggered conservative scheme for every Froude number in rapidly varied shallow water flows. *Int. J. Numer. Meth. Fluids* 43, 1329–1354. doi:10.1002/fld.537
 - Volp, N. D., van Prooijen, B. C., and Stelling, G. S. (2013). A finite volume approach for shallow water flow accounting for high-resolution bathymetry and roughness data. *Water Resour. Res.* 49, 4126–4135. doi:10.1002/wrcr.20324
 - Rossman, L. A. (2017). *Storm Water Management Model Reference Manual Volume II – Hydraulics.* EPA/600/R-17/111.
+- Rossman, L. A., and Simon, M. A. (2022). *Storm Water Management Model User's Manual Version 5.2.* EPA/600/R-22/030.

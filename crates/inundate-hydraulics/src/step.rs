@@ -356,6 +356,46 @@ pub struct StepOptions {
     pub g: f64,
     /// Nonlinear solver settings.
     pub newton: NewtonOptions,
+    /// The advection scheme of 2D faces (spec 4.3).
+    pub face_advection: FaceAdvection,
+}
+
+/// The advection scheme of 2D faces (spec 4.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FaceAdvection {
+    /// Momentum-conservative upwind flux difference on the discharge, with SWMM's partial
+    /// damping between Froude 1/2 and 1 and no advection at or above 1 (Stage 2a).
+    #[default]
+    Damped,
+    /// Stelling & Duinmeijer (2003), in full: the face velocity is the momentum unknown, the
+    /// momentum flux is divided by the mean cross-section of the two cells, and advection is
+    /// active at every Froude number on faces deeper than [`SD_FILM_DEPTH`].
+    StellingDuinmeijer,
+}
+
+/// Hydraulic depth (area over wet width) below which a face carries no advection under
+/// [`FaceAdvection::StellingDuinmeijer`], m.
+///
+/// A fixed film depth is a grid-independent error at a moving shoreline: at 1e-3 m, Thacker's
+/// bowl (0.1 m deep) converged at order 0.63; at 1e-6 m 0.84, at 1e-8 m 0.85, against 0.86 for
+/// the damped scheme (`docs/results/stage2a-stelling-duinmeijer.md`). 1e-8 m is Zijlema's
+/// (2019) threshold.
+pub const SD_FILM_DEPTH: f64 = 1e-8;
+
+/// A 2D face's velocity at time `n` (spec 4.3): its discharge over the area of the step that
+/// produced it, or over `area` (the current one) before the first step.
+fn face_velocity(state: &State, nf0: usize, k: usize, area: f64) -> f64 {
+    let a = state.face_area.get(k).copied().unwrap_or(area);
+    if a > 0.0 { state.q[nf0 + k] / a } else { 0.0 }
+}
+
+/// Whether a wet face with this area, wet width and velocity carries advection.
+fn face_advects(scheme: FaceAdvection, u: f64, area: f64, width: f64, g: f64) -> bool {
+    area > 0.0
+        && match scheme {
+            FaceAdvection::Damped => inertial_damping(u, area, width, g) > 0.0,
+            FaceAdvection::StellingDuinmeijer => area / width >= SD_FILM_DEPTH,
+        }
 }
 
 impl Default for StepOptions {
@@ -367,6 +407,7 @@ impl Default for StepOptions {
             conduit_damping: true,
             structure_theta: 0.5,
             g: STANDARD_GRAVITY,
+            face_advection: FaceAdvection::Damped,
             newton: NewtonOptions::default(),
         }
     }
@@ -401,6 +442,10 @@ pub struct State {
     pub eta: Vec<f64>,
     /// Flow in each link (conduits, then structures), m³/s, positive from `from` to `to`.
     pub q: Vec<f64>,
+    /// The flow area each 2D face had in the step that produced `q` (zero for a face that was
+    /// dry), so that a face's velocity is `q / face_area` (spec 4.3). Empty before the first
+    /// step: the velocity is then taken at the current area.
+    pub face_area: Vec<f64>,
 }
 
 /// What one step did.
@@ -448,7 +493,11 @@ pub fn step(
     let nv = net.volumes.len();
     let nc = net.conduits.len();
     let nl = net.links();
-    if state.eta.len() != nv || state.q.len() != nl || sources.len() != nv {
+    if state.eta.len() != nv
+        || state.q.len() != nl
+        || sources.len() != nv
+        || !(state.face_area.is_empty() || state.face_area.len() == net.faces.len())
+    {
         return Err(SolveError::BadInput(
             "state, sources and network sizes disagree".into(),
         ));
@@ -537,23 +586,38 @@ pub fn step(
         .iter()
         .map(|f| f.section.volume(face_level(f)))
         .collect();
-    // A face's velocity for advection: zero where advection is switched off (dry, or
-    // Fr ≥ 1, which includes the thin films at a moving shoreline; spec 4.3).
-    let face_u = |k: usize| {
-        let (a, w) = (
-            face_area[k],
-            net.faces[k].section.slope(face_level(&net.faces[k])),
-        );
-        if a <= 0.0 {
-            return 0.0;
+    let sd = opts.face_advection == FaceAdvection::StellingDuinmeijer;
+    // A face's velocity at time n (spec 4.3). Under the damped scheme it is the discharge over
+    // the current area, as in Stage 2a; under Stelling-Duinmeijer the velocity is the state.
+    let velocity = |k: usize| {
+        if sd {
+            face_velocity(state, nf0, k, face_area[k])
+        } else if face_area[k] > 0.0 {
+            state.q[nf0 + k] / face_area[k]
+        } else {
+            0.0
         }
-        let u = state.q[nf0 + k] / a;
-        if inertial_damping(u, a, w, g) > 0.0 {
+    };
+    // A face's velocity for advection: zero where advection is switched off (dry; under the
+    // damped scheme also Fr ≥ 1, which includes the thin films at a moving shoreline).
+    let face_u = |k: usize| {
+        let f = &net.faces[k];
+        let (a, w) = (face_area[k], f.section.slope(face_level(f)));
+        let u = velocity(k);
+        if face_advects(opts.face_advection, u, a, w, g) {
             u
         } else {
             0.0
         }
     };
+    // The cross-section of the cell at a face's end, along the face's axis: its volume over
+    // the face's length (the distance between cell centres). A fixed head has none of its
+    // own; the face's area stands in.
+    let cross_section = |e: End, length: f64, area: f64| match e {
+        End::Volume(i) => net.volumes[i].volume(state.eta[i]) / length,
+        End::Head(_) => area,
+    };
+    let mut new_face_area = vec![0.0; net.faces.len()];
     for (f_idx, f) in net.faces.iter().enumerate() {
         let j = nf0 + f_idx;
         let (eta_f, eta_t) = (level(f.from), level(f.to));
@@ -564,15 +628,25 @@ pub fn step(
             continue; // dry face
         }
         let area = face_area[f_idx];
+        new_face_area[f_idx] = area;
         let width = f.section.slope(face_level(f));
         q_old[j] = q;
         let r = area / width;
-        let u = q / area;
+        let u = velocity(f_idx);
         let gamma = g * f.n * f.n * u.abs() / r.powf(4.0 / 3.0);
         let denom = 1.0 + dt * gamma;
         c[j] = g * area / (f.length * denom);
-        let mut adv = 0.0;
-        let sigma = inertial_damping(u, area, width, g);
+        // The explicit discharge before advection: Q^n, or A^n u^n with the velocity as state.
+        let mut explicit = if sd { area * u } else { q };
+        let sigma = if sd {
+            if face_advects(opts.face_advection, u, area, width, g) {
+                1.0
+            } else {
+                0.0
+            }
+        } else {
+            inertial_damping(u, area, width, g)
+        };
         if opts.momentum == Momentum::Full && sigma > 0.0 {
             max_courant = max_courant.max(u.abs() * dt / f.length);
             if let End::Volume(i) = if q > 0.0 { f.from } else { f.to } {
@@ -599,9 +673,40 @@ pub fn step(
             let qbar_to = 0.5 * (q + q_next);
             let flux_from = qbar_from * if qbar_from >= 0.0 { u_prev } else { u };
             let flux_to = qbar_to * if qbar_to >= 0.0 { u } else { u_next };
-            adv = sigma * dt * (flux_to - flux_from) / f.length;
+            if sd {
+                // Stelling & Duinmeijer (2003) for the face velocity. Where the speed rises
+                // towards this face from upstream (a contraction), the energy-head form
+                // u Δu / L; elsewhere the momentum-conservative form, whose flux difference
+                // is divided by h̄, the mean cross-section of the two cells: the mass of the
+                // momentum control volume (Zijlema 2019, eqs. 23-25).
+                let (u_up, accelerating) = if q >= 0.0 {
+                    (u_prev, u > u_prev)
+                } else {
+                    (u_next, u < u_next)
+                };
+                let adv_u = if accelerating {
+                    // u ∂u/∂x, upwind: ∂u/∂x from the upstream face to this one.
+                    if q >= 0.0 {
+                        u * (u - u_up) / f.length
+                    } else {
+                        u * (u_up - u) / f.length
+                    }
+                } else {
+                    let hbar = 0.5
+                        * (cross_section(f.from, f.length, area)
+                            + cross_section(f.to, f.length, area));
+                    if hbar > 0.0 {
+                        ((flux_to - flux_from) - u * (qbar_to - qbar_from)) / (f.length * hbar)
+                    } else {
+                        0.0
+                    }
+                };
+                explicit -= dt * area * adv_u;
+            } else {
+                explicit -= sigma * dt * (flux_to - flux_from) / f.length;
+            }
         }
-        big_g[j] = (q - adv - g * dt * (1.0 - theta) * area / f.length * (eta_t - eta_f)) / denom;
+        big_g[j] = (explicit - g * dt * (1.0 - theta) * area / f.length * (eta_t - eta_f)) / denom;
     }
 
     // Explicit advection is stable only for |u| Δt / L ≤ 1 (spec 4.3, option 1).
@@ -671,6 +776,7 @@ pub fn step(
     let mass_error = v_new - v_old - dt * sources.iter().sum::<f64>() - sol.boundary_inflow;
     state.eta = sol.eta;
     state.q = sol.q;
+    state.face_area = new_face_area;
     Ok(StepReport {
         newton: sol.newton,
         boundary_inflow: sol.boundary_inflow,
@@ -1262,7 +1368,7 @@ pub fn stable_dt(net: &Network, state: &State, opts: &StepOptions, courant: f64)
             dt = dt.min(courant * k.length * area / state.q[j].abs());
         }
     }
-    // Faces where advection is active (wet, Fr < 1), as in `step`. Explicit upwind advection
+    // Faces where advection is active, as in `step`. Explicit upwind advection
     // in 2D is bounded by the sum over each cell's outflowing faces, Δt Σ_out |u_f| / L_f
     // (spec 4.4); a single face's own number is the special case of a cell with one outflow.
     let nf0 = net.conduits.len() + net.structures.len();
@@ -1271,11 +1377,16 @@ pub fn stable_dt(net: &Network, state: &State, opts: &StepOptions, courant: f64)
         let lev = level(f.from).max(level(f.to));
         let (area, width) = (f.section.volume(lev), f.section.slope(lev));
         let q = state.q[nf0 + k];
-        if area > 0.0 && q != 0.0 && inertial_damping(q / area, area, width, opts.g) > 0.0 {
+        let u = match opts.face_advection {
+            FaceAdvection::Damped if area > 0.0 => q / area,
+            FaceAdvection::Damped => 0.0,
+            FaceAdvection::StellingDuinmeijer => face_velocity(state, nf0, k, area),
+        };
+        if u != 0.0 && face_advects(opts.face_advection, u, area, width, opts.g) {
             if let End::Volume(i) = if q > 0.0 { f.from } else { f.to } {
-                rate[i] += q.abs() / (area * f.length);
+                rate[i] += u.abs() / f.length;
             }
-            dt = dt.min(courant * f.length * area / q.abs());
+            dt = dt.min(courant * f.length / u.abs());
         }
     }
     for r in rate {

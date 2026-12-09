@@ -659,6 +659,7 @@ impl Model {
                 .map(|(z, h)| z + h)
                 .collect(),
             q: vec![0.0; self.net.links()],
+            face_area: Vec::new(),
         }
     }
 

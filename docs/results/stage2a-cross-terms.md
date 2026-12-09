@@ -1,6 +1,6 @@
 # Cross terms for Stelling–Duinmeijer faces (spec 4.3)
 
-**Under `--stelling-duinmeijer`, faces now carry the transverse advection of their velocity, `∂(q_y u)/∂y` on an x-face. A radial dam break becomes 4 to 6 times more isotropic, and its anisotropy now falls with the grid. Thacker's order rises from 0.85 to 0.93, and the gate passes under S–D.** The default (damped) scheme is unchanged, bitwise: the cross terms belong to S–D only.
+**Under `--stelling-duinmeijer`, faces now carry the transverse advection of their velocity, `∂(q_y u)/∂y` on an x-face. A radial dam break becomes 4 to 6 times more isotropic, and its anisotropy now falls with the grid. Thacker's order rises from 0.85 to 0.93, and the gate passes under S–D, including EA4.** The default (damped) scheme is unchanged, bitwise: the cross terms belong to S–D only.
 
 - **Inundate:** the `sd-cross-terms` branch, at the commit that last changed this file, stacked on `sd-wetting-front`. Release build, Courant 0.9, `θ = 1`.
 - **Benchmark1D2D:** `f6151cf`, its own scorer, through `INUNDATE_FLAGS=--stelling-duinmeijer scripts/score_benchmark1d2d.sh`.
@@ -30,10 +30,10 @@ Without cross terms, momentum moving diagonally is carried only along the axes, 
 | A12-011: yard level (10 mm), volume (2 %) | +3.17 mm, −1.32 % ✅ | +3.24 mm, −1.35 % ✅ |
 | A12-012: volume (2 %), surface empty (1.8 m³) | −1.15e-3 %, 4.46e-4 m³ ✅ | −1.16e-3 %, 4.48e-4 m³ ✅ |
 | A2A-010, A1F-001, A1F-040, A1F-043, A1F-010, A1D-001…005 | ✅ | ✅ identical (no transverse flow) |
-| A2C-EA4 stored volume (0.1 %) | 7.4e-11 % ✅ (7,927 steps) | EA4_PENDING |
+| A2C-EA4 stored volume (0.1 %) | 7.4e-11 % ✅ (7,927 steps) | 1.0e-10 % ✅ (8,254 steps) |
 
 The A1F strips are one cell wide, so they have no transverse faces. A2A-010's flow is one-dimensional. Their results are bitwise identical. The 2D cases move by well under their limits.
 
 ## What follows
 
-With the cross terms in, S–D's open items in spec 4.3 are closed. Making it the default changes every 2D result, so it gets its own pull request, with the full scorecard under both schemes.
+With the cross terms in, S–D's open items in spec 4.3 are closed. A1F-010 stays accurate with an inconclusive convergence verdict (`stage2a-wetting-front.md`); the cross terms do not touch it. Making it the default changes every 2D result, so it gets its own pull request, with the full scorecard under both schemes.

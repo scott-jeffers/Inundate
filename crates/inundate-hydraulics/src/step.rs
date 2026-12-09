@@ -616,14 +616,9 @@ pub fn step(
                         u * (u_up - u) / f.length
                     }
                 } else {
-                    let mean_area = match (f.from, f.to) {
-                        (End::Volume(a), End::Volume(b)) => {
-                            0.5 * (net.volumes[a].volume(state.eta[a])
-                                + net.volumes[b].volume(state.eta[b]))
-                                / f.length
-                        }
-                        _ => area,
-                    };
+                    // The face's own area, so that this branch is exactly the conservative
+                    // flux difference Δ(q̄ u*) / Δx in Q (experiment).
+                    let mean_area = area;
                     if mean_area > 0.0 {
                         ((flux_to - flux_from) - u * (qbar_to - qbar_from))
                             / (f.length * mean_area)
@@ -631,7 +626,9 @@ pub fn step(
                         0.0
                     }
                 };
-                adv = dt * area * adv_u;
+                // In Q: ∂Q/∂t = A ∂u/∂t + u ∂A/∂t, and ∂A/∂t = −∂q/∂x, so the Q update adds
+                // u Δq̄ / Δx to A times the velocity form.
+                adv = dt * (area * adv_u + u * (qbar_to - qbar_from) / f.length);
             } else {
                 adv = sigma * dt * (flux_to - flux_from) / f.length;
             }

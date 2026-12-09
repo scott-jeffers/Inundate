@@ -15,3 +15,18 @@ Measured with Benchmark1D2D's scorer (e52d59c), same inputs as the main results:
 | **A2A-001 Thacker bowl** | ✅ L1 5.9e-6 m, order 0.86 | **❌ L1 1.05e-4 m, order −0.03** |
 
 So it fixes the bump without the A12-010 oscillation that plain undamped advection caused, but it breaks Thacker's moving shoreline, and it does not explain the dam-break front. The dam break forms a bore about 0.45 m deep at the front instead of a rarefaction thinning to zero, with either scheme and with small steps: the front cell's centred discharge `q̄ = (q_in + 0)/2` halves the momentum leaving towards the dry bed. The wetting-front treatment, and the shoreline behaviour of this form in Thacker, are the open questions before it can be the default.
+
+## Follow-up on Thacker
+
+The first version updated `Q` by `A` times the velocity form, which drops `u ∂A/∂t = −u ∂q/∂x`; Thacker's bowl, where `∂(h u²)/∂x = u² ∂h/∂x` matters, exposed it. Adding `u Δq̄ / Δx` (committed here) makes the update consistent in `Q`: the momentum branch is then the conservative flux difference `Δ(q̄ u*)/Δx` again. Thacker, L1 on the finest grid and the order over four grids:
+
+| Variant | L1 | Order |
+| :--- | :--- | :--- |
+| damped (default) | 5.9e-6 m | 0.86 |
+| full advection below Froude 1, none above (no energy branch) | 5.5e-6 m | 0.90 |
+| Stelling–Duinmeijer, first version (Q update inconsistent) | 1.05e-4 m | −0.03 |
+| Stelling–Duinmeijer, Q-consistent (this commit) | 9.2e-6 m | 0.60 |
+| the same without the energy branch | 8.2e-6 m | 0.65 |
+| the same with advection off at Froude ≥ 1 | 9.2e-6 m | 0.60 |
+
+What is left between 0.60 and 0.90 is advection on the shoreline films (above 1 mm, at Froude ≥ 1) together with the energy branch; neither alone explains it. Next: S–D's own flooding and drying treatment of the films, then re-run all eight 2D cases.

@@ -67,3 +67,14 @@ The command line now splits conduits longer than 150 m by default (spec 12.2), a
 | `--max-segment none` (previous default) | +155.6 % | −59.1 % |
 
 Both match the table above. The case still fails the 1 % gate, for the reasons recorded there.
+
+## After the critical-depth floor on conduit ends
+
+`stage1b-conduit-dry-end.md` bounds conduit advection at an end shallower than critical depth. On the same file and scorer:
+
+| Run | Worst node peak depth | Worst link volume |
+| :--- | :--- | :--- |
+| default (150 m segments) | +24.6 % (10208) | −5.4 % (1030) |
+| `--max-segment none` | +27.3 % (81309) | −5.9 % (8040) |
+
+Finding 4 (unbounded advection at the free outfall) is resolved. The case still fails the 1 % gate.

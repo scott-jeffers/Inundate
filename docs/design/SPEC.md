@@ -1,0 +1,247 @@
+# Inundate design spec (Stage 0 draft)
+
+Status: **draft for review**. Nothing here is implemented. Section 12 lists the decisions the owner must make before Stage 1 starts.
+
+## 1. Principles
+
+1. **One method for everything that holds water.** Pipes, manholes, storage units, open channels and 2D surface cells are all *volumes*. Conduit segments, 2D cell faces, weirs, orifices, pumps and manhole–surface connections are all *links*. A single mass-conservative system covers all of them at every time step, and its matrix is symmetric.
+2. **Large time steps from the method, not from luck.** Gravity waves, friction and node storage are implicit; only advection is explicit. No gravity-wave (celerity) Courant limit applies.
+3. **Mass conservation and non-negative depths by construction**, not by clipping or a mass-balance fix-up afterwards.
+4. **Known, published methods.** This is the semi-implicit subgrid family of Casulli, Stelling and co-workers (Section 13), the approach used by 3Di and related codes. Inundate's contribution is an open, SWMM-compatible implementation that is verified case by case. It is **not** a new numerical method, and no document may claim one.
+5. **Verification gate on every change** (Section 10).
+
+## 2. Governing equations
+
+### 2.1 1D: conduits and open channels
+
+Saint-Venant equations for discharge `Q(x, t)` and water level `η(x, t)` in a channel of flow area `A(η, x)`:
+
+    ∂A/∂t + ∂Q/∂x = q_lat
+    ∂Q/∂t + ∂(Q²/A)/∂x + g A ∂η/∂x + g A S_f = 0,    S_f = n² Q |Q| / (A² R^{4/3})
+
+A closed conduit's area saturates at its full area `A_full` above the crown. Pressurized flow is the limit in which `A` stops changing and `η` becomes the piezometric head. No Preissmann slot is needed (Casulli & Stelling 2013); see Section 3.3.
+
+### 2.2 Nodes
+
+Manholes, storage units and outfalls carry a storage volume `V_i(η_i)`, from the SWMM surface-area or storage curve. Continuity is `dV_i/dt = Σ (link flows in) + inflows`.
+
+### 2.3 2D surface
+
+Depth-integrated shallow-water equations for water level `η` and unit discharge `q = (q_x, q_y)` over bed `z_b(x, y)`:
+
+    ∂η/∂t + ∇·q = r − f
+    ∂q/∂t + ∇·(q ⊗ q / h) + g h ∇η + g n² q |q| / h^{7/3} = 0
+
+`h = η − z_b`, `r` is rainfall and `f` infiltration. Dropping the advection term gives the local-inertial model; dropping inertia altogether gives the diffusion-wave model. Both are options of the same discretization (Section 4.3), not separate solvers.
+
+## 3. Discretization in space
+
+### 3.1 Volumes and links (staggered)
+
+Unknowns sit on a staggered arrangement:
+
+- **Water levels `η_i` on volumes:** a node, an interior point of a conduit (if a conduit is split), or a 2D cell.
+- **Discharges `Q_j` on links:** a conduit segment, a 2D face, a structure, or a 1D–2D connection.
+
+Each link `j` joins two volumes `l(j)` and `r(j)`. This is SWMM's link–node layout for the network, and the Arakawa C-grid for 2D, written as one graph.
+
+### 3.2 Subgrid geometry
+
+Each volume has a **volume function** `V_i(η)`. Each link has a **wet cross-section** `A_j(η)` and a hydraulic radius.
+
+- **For 2D cells,** both are computed from a fine terrain grid (pixels) inside a coarser computational cell: `V_i(η) = Σ_pixels max(0, η − z_p) · a_p`. Face areas are computed from the pixels along the face, with the conveyance treatment of Volp et al. (2013). See Casulli (2009), Casulli & Stelling (2011) and Casulli (2019).
+- **Speed and fidelity.** Coarse cells keep the solve small, while the pixels keep the terrain detail in storage and conveyance.
+- **Shape of the 2D volume function.** For a 2D cell, `V_i` is piecewise linear, non-decreasing and convex.
+
+### 3.3 Conduit geometry and pressurization
+
+Conduit cross-section functions (area, top width, hydraulic radius against depth) are exact formulas where they exist, for example the circular section. Otherwise they are SWMM's shape tables, reproduced to match EPA SWMM 5.
+
+- **Volume function of a closed conduit:** `V(η) = L · A(η)` is non-decreasing. It is constant above the crown and is **not** convex: for a circle it is convex in the lower half and concave in the upper half.
+- **How pressurization is handled:** by the nested Newton method (Section 5.2), which handles exactly this case. It needs neither a slot nor regime switching.
+
+### 3.4 Well-posedness condition
+
+Every connected region of pressurized volumes must touch at least one of:
+- a volume with positive storage (a manhole surface area or a free surface);
+- a fixed-head boundary.
+
+Otherwise the head in that region is not determined. EPA SWMM enforces a minimum nodal surface area for a related reason. The input checker will enforce this condition, and it is a Lean target (Section 10.2).
+
+## 4. Discretization in time
+
+### 4.1 Semi-implicit θ-method
+
+With `θ ∈ [1/2, 1]`, the momentum equation of link `j` is advanced as
+
+    Q_j^{n+1} = G_j^n − θ Δt c_j (η_{r(j)}^{n+1} − η_{l(j)}^{n+1}),
+    c_j = g A_j^n / (L_j (1 + Δt γ_j^n)),    γ_j^n = g n² |u_j^n| / (R_j^n)^{4/3}
+
+- `G_j^n` collects the explicit terms (advection, and the `(1 − θ)` part of the gradient), divided by `1 + Δt γ_j^n`.
+- Friction is implicit through the factor `1 + Δt γ`, so it never makes the step unstable.
+- Wetted areas are taken at time level `n`; a dry face has `c_j = 0`.
+
+### 4.2 The system for the water levels
+
+Continuity of volume `i`, with `s_ij = ±1` for links into or out of `i`, is
+
+    V_i(η_i^{n+1}) = V_i(η_i^n) + Δt [ Σ_j s_ij (θ Q_j^{n+1} + (1 − θ) Q_j^n) + P_i ]
+
+Substituting the momentum update gives one **mildly nonlinear system**:
+
+    V(η) + T η = b
+
+- **The matrix `T`:**
+  - Entries: `T_ii = θ² Δt² Σ_j c_j` and `T_ik = −θ² Δt² c_j` for each link joining `i` and `k`.
+  - Properties: symmetric, positive semi-definite, with non-positive off-diagonals (a Stieltjes matrix). Each fixed-head boundary makes it positive definite on its connected component.
+- **Mass conservation:** because `V` is evaluated exactly, the solution conserves mass to the tolerance of the nonlinear solve (Section 5). That tolerance is reported every step.
+
+### 4.3 Advection and the model hierarchy
+
+`G_j^n` is explicit. There are three options, all in the same framework:
+
+1. **Full momentum, conservative upwind.** Uses the momentum-conservative scheme of Stelling & Duinmeijer (2003), which gives correct jump conditions in rapidly varied flow (hydraulic jumps, bores). Its Courant limit is on flow velocity only, `|u| Δt / Δx ≤ 1`, not on wave celerity.
+2. **Local inertial.** No advection term, so there is no advective limit.
+3. **Diffusion wave.** No inertia: `Q` follows from the gradient and friction alone. This is HEC-RAS's default 2D model.
+
+The default is a review decision (Section 12).
+
+### 4.4 Time-step control
+
+The user sets the maximum step. The engine reduces it only when an explicit constraint binds: the advective Courant number under option 1, or a control-rule or structure event. Every reduction is logged with its cause.
+
+## 5. Solvers
+
+### 5.1 Linear systems
+
+`T` plus the diagonal `V'` terms is symmetric positive definite. There are two solvers:
+
+- **Small systems** (most 1D networks): sparse direct Cholesky. Planned with `faer`; pure Rust and deterministic.
+- **Large systems** (2D, and coupled 1D–2D): preconditioned conjugate gradients with aggregation algebraic multigrid (Notay-type).
+  - CPU first.
+  - A GPU backend after the CPU path is verified. The aim is to share this layer with Bill Katzenmeyer's Rust/CUDA solver work if it becomes open source.
+  - Lessons from that work apply directly. Two examples: a race in a GPU coarse-grid factorization, and the dry-cell behaviour of polynomial smoothers. Both become tests.
+
+### 5.2 Nonlinear systems: nested Newton
+
+`V(η) + T η = b` is solved by the nested Newton method of Casulli & Zanolli (2012), which extends Brugnano & Casulli (2008). Each volume function is split into the difference of two non-decreasing convex functions.
+
+- **What it guarantees, under the paper's stated hypotheses:**
+  - the solution exists and is unique;
+  - the outer and inner iterations converge monotonically;
+  - water levels never go below the bed, so depths stay non-negative.
+- **Where the textbook guarantees can fail:** Inundate's code must meet those hypotheses exactly, so any departure is a spec change. A known trap, found in related work, is a volume function that returns a non-zero slope below the bed. That breaks finite termination while monotone convergence still holds.
+- **Tolerance and reporting:** the stopping test is on the volume residual, in m³. The per-step mass error is reported in the run summary.
+
+### 5.3 Determinism
+
+Results are bit-for-bit reproducible for a given build, input and thread count. They are reproducible within a stated tolerance across thread counts, because parallel reductions use a fixed order. This is required for verification.
+
+## 6. Structures and controls
+
+Weirs, orifices, outlets, pumps and gates are links. Each is linearized at the start of the step into the conductance form `Q = a_j + c_j (η_l − η_r)` with `c_j ≥ 0`. This keeps `T` symmetric with non-positive off-diagonals, so the solver properties of Section 5 hold.
+
+- **Flap gates and other one-way links:** an outer check re-solves if a link reverses within the step. The number of re-solves is bounded and logged.
+- **Pumps:** linearized on their curve. Curve types follow SWMM's types 1 to 5.
+- **Control rules:** evaluated between steps, as in SWMM. Their effect starts on the next step.
+
+The exact linearization of every structure type is a Stage 1 sub-spec, checked against EPA SWMM's formulas.
+
+## 7. 1D–2D coupling
+
+- **Manholes to surface cells:** a manhole connects to the 2D cell above it through an exchange link with a weir or orifice law, linearized as in Section 6. Surcharge from the pipes rises onto the street, and flood water drains back into the pipes, within the same system and the same step. There is no separate exchange iteration and no lagged coupling.
+- **Inlets:** street inlets (HEC-22 capture) are exchange links with a capture law.
+- **1D channels and floodplains:** a 1D river or channel joins its 2D floodplain through lateral weir links along the banks.
+- **Rain on grid:** rainfall and infiltration enter as `P_i` sources on 2D volumes.
+
+## 8. SWMM compatibility
+
+- **Input:** reads EPA SWMM 5.2 `.inp` files. Unsupported sections are reported, never ignored silently. A modern input format (with the 2D mesh and terrain) comes later.
+- **Hydrology (Stage 3):** runoff, infiltration, snowmelt, groundwater, RDII and LID are ported from EPA SWMM 5 with routine-level parity tests. The aim is EPA's numbers to round-off, where EPA's routines are deterministic.
+- **Hydraulics:** Inundate's hydraulic method differs from SWMM's dynamic wave **by design**, so bit-for-bit agreement is neither expected nor wanted. Parity has three parts:
+  1. agreement within stated tolerances with EPA SWMM on reference networks where EPA SWMM's own continuity error is small;
+  2. exact agreement on the analytic Benchmark1D2D cases;
+  3. documented, intended differences where EPA SWMM is known to be wrong (for example the surcharge continuity defects found in 2026). Each is backed by a test.
+- **Output:** EPA SWMM binary output and report files, so existing post-processors work. Modern formats come later.
+
+## 9. Architecture
+
+A Rust workspace of focused crates:
+
+| Crate | Role |
+| :--- | :--- |
+| `inundate-geom` | Cross-section and subgrid geometry: exact formulas, SWMM shape tables, pixel volume functions |
+| `inundate-mesh` | The volume–link graph, the 2D mesh and the terrain pyramid |
+| `inundate-linalg` | Sparse SPD storage, Cholesky, PCG, AMG; CPU first, GPU behind a feature flag |
+| `inundate-hydraulics` | Sections 4 to 7: the time step, nested Newton and structures |
+| `inundate-hydrology` | Section 8 ports from EPA SWMM 5 |
+| `inundate-io` | `.inp` reader, SWMM output writer, later formats |
+| `inundate-cli` | Command-line runner |
+| `inundate-py` | Python bindings (PyO3), later |
+
+Engineering rules:
+- **Data layout:** structure-of-arrays for the solver state.
+- **Precision:** `f64` throughout unless a measured case justifies otherwise.
+- **Safety:** no `unsafe` outside the GPU backend.
+- **Overflow:** overflow checks stay on in release builds.
+
+## 10. Verification gate
+
+Every pull request must pass, in CI:
+
+1. **Unit and property tests.** Property tests (`proptest`) include:
+   - mass conservation of a single step on random networks;
+   - a symmetric `T` with non-positive off-diagonals;
+   - non-negative depths;
+   - monotone volume functions.
+2. **Benchmark1D2D Track A** cases in scope, scored by Benchmark1D2D's own scorer. They start in Stage 1 with A1D-001 to A1D-005, Bélanger, MacDonald and Ritter.
+3. **Parity tests** against a pinned EPA SWMM 5.2.4 build, with tolerances stated in the test.
+4. **Lean 4 proofs** (Section 10.2), checked by the FloodLean gate where the theorem is general enough to share.
+5. **Parser fuzzing** for the `.inp` reader, run on a schedule.
+
+A change that moves any benchmark number must say so in the pull request, with before and after values.
+
+### 10.1 Recorded results
+
+Speed and accuracy figures in any document come only from recorded runs: commit, machine, input hash and command.
+
+### 10.2 Lean targets (Stage 1 and 2)
+
+1. The `T` of Section 4.2 is symmetric, with non-positive off-diagonals and zero row sums on interior volumes. It is positive definite under the condition of Section 3.4.
+2. A single step conserves mass exactly when the nonlinear system is solved exactly.
+3. Pixel volume functions are non-decreasing, convex and piecewise linear. The circular-conduit volume function has the stated convex/concave split. This builds on the A1D-001 proofs in FloodLean and cites Bob Dickinson's SwmmXsect.
+4. The nested Newton hypotheses hold for every volume function the code can build.
+
+## 11. Stage plan
+
+| Stage | Contents | Exit criterion |
+| :--- | :--- | :--- |
+| 0 | This spec, reviewed | Owner sign-off on Section 12 |
+| 1a | `geom`, `mesh`, `linalg` (CPU), nested Newton on synthetic networks | Property tests and Lean targets 1–2 |
+| 1b | Conduits, nodes, outfalls, structures; `.inp` hydraulics sections | A1D-001 to A1D-005 pass; EXTRAN parity on reference networks |
+| 2a | 2D subgrid surface, rain on grid | SWASHES, Thacker, MacDonald and EA cases in Benchmark1D2D |
+| 2b | 1D–2D exchange links in the same system | A12-* coupled cases |
+| 3 | Hydrology ports | Routine-level parity with EPA SWMM 5 |
+| 4 | Quality, controls in full, Python bindings, GPU backend | Benchmark1D2D A1P-030 and parity |
+
+## 12. Decisions for the owner before Stage 1
+
+1. **Default momentum model:** full momentum with conservative advection, or local inertial. Recommendation: full momentum, with local inertial as an option. Full momentum is what hydraulic jumps and bores need; local inertial is the robust fallback.
+2. **Conduit segmentation:** one segment per conduit (SWMM's layout, best for parity), or split long conduits (better accuracy). Recommendation: one by default, splitting as an option.
+3. **Units:** SI internally, reading and writing SWMM's US units at the boundary. Recommendation: yes.
+4. **GPU backend:** CUDA first (via `cudarc`, matching Bill's stack), or portable `wgpu`. Recommendation: decide at Stage 2. It is not needed for Stage 1.
+5. **Minimum supported Rust version and platforms:** recommendation: the latest stable Rust, on Linux, Windows and macOS CI.
+
+## 13. References
+
+All DOIs were checked against Crossref on 2026-12-09.
+
+- Brugnano, L., and Casulli, V. (2008). Iterative solution of piecewise linear systems. *SIAM J. Sci. Comput.* 30, 463–472. doi:10.1137/070681867
+- Casulli, V. (2009). A high-resolution wetting and drying algorithm for free-surface hydrodynamics. *Int. J. Numer. Meth. Fluids* 60, 391–408 (online 2008). doi:10.1002/fld.1896
+- Casulli, V., and Stelling, G. S. (2011). Semi-implicit subgrid modelling of three-dimensional free-surface flows. *Int. J. Numer. Meth. Fluids* 67, 441–449. doi:10.1002/fld.2361
+- Casulli, V., and Zanolli, P. (2012). Iterative solutions of mildly nonlinear systems. *J. Comput. Appl. Math.* 236, 3937–3947. doi:10.1016/j.cam.2012.02.042
+- Casulli, V., and Stelling, G. S. (2013). A semi-implicit numerical model for urban drainage systems. *Int. J. Numer. Meth. Fluids* 73, 600–614. doi:10.1002/fld.3817
+- Casulli, V. (2019). Computational grid, subgrid, and pixels. *Int. J. Numer. Meth. Fluids* 90, 140–155. doi:10.1002/fld.4715
+- Stelling, G. S., and Duinmeijer, S. P. A. (2003). A staggered conservative scheme for every Froude number in rapidly varied shallow water flows. *Int. J. Numer. Meth. Fluids* 43, 1329–1354. doi:10.1002/fld.537
+- Volp, N. D., van Prooijen, B. C., and Stelling, G. S. (2013). A finite volume approach for shallow water flow accounting for high-resolution bathymetry and roughness data. *Water Resour. Res.* 49, 4126–4135. doi:10.1002/wrcr.20324
+- Rossman, L. A. (2017). *Storm Water Management Model Reference Manual Volume II – Hydraulics.* EPA/600/R-17/111.

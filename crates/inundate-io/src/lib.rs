@@ -8,6 +8,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod controls;
 pub mod coupled;
 pub mod inp;
 
@@ -57,6 +58,9 @@ struct RawNetwork {
     /// EPA SWMM outlets, from the `.inp` reader (spec 6.1).
     #[serde(skip)]
     ratings: Vec<RawRating>,
+    /// EPA SWMM pumps, from the `.inp` reader (spec 6.1).
+    #[serde(skip)]
+    swmm_pumps: Vec<RawSwmmPump>,
     #[serde(default)]
     pumps: Vec<RawPump>,
     duration_s: Option<f64>,
@@ -139,12 +143,16 @@ struct RawOrifice {
     to: String,
     /// Crest height above the `from` node's invert, m (≥ 0).
     offset: f64,
-    /// Opening height, m.
-    height: f64,
-    /// `C_d A √(2g)`, m^(5/2)/s.
-    c_orif: f64,
-    /// A bottom orifice's critical head, m.
-    h_crit: Option<f64>,
+    /// The opening: a circle or a closed rectangle.
+    section: Section,
+    /// `C_d √(2g)`, m^(1/2)/s.
+    cd_root_2g: f64,
+    /// `C_d`.
+    cd: f64,
+    /// A bottom orifice (otherwise a side orifice).
+    bottom: bool,
+    /// Time to open or close fully under a control rule, s (0 at once).
+    rate: f64,
 }
 
 /// An EPA SWMM weir (spec 6.1), in SI.
@@ -155,8 +163,202 @@ struct RawWeir {
     to: String,
     /// Crest height above the `from` node's invert, m (≥ 0).
     offset: f64,
-    /// The law; its crest is set when the model is built.
+    /// The law fully open; its crest is set when the model is built.
     weir: Weir,
+    /// How its law changes when partly open.
+    opening: WeirOpening,
+}
+
+/// How a weir's law changes when a control rule opens it partly (spec 6.2; EPA SWMM 5.2.4
+/// `link.c`, `weir_getInflow` and `weir_getFlow`): its crest rises by `(1 − s) D` at setting
+/// `s` and full height `D`, its crown stays, and its crest length is the cross-section's width
+/// at the new crest.
+#[derive(Debug, Clone, PartialEq)]
+pub enum WeirOpening {
+    /// Transverse and side-flow weirs: a rectangle, so the length is unchanged.
+    Rectangle,
+    /// A trapezoidal weir: bottom width, m, and mean side slope (run over rise).
+    Trapezoid {
+        /// Bottom width, m.
+        bottom: f64,
+        /// Mean side slope.
+        slope: f64,
+    },
+    /// A V-notch weir, which EPA SWMM computes as a trapezoidal weir when partly open: its
+    /// mean side slope, and the central and end coefficients it then uses, in SI.
+    VNotch {
+        /// Mean side slope.
+        slope: f64,
+        /// Central coefficient `C_d` converted, as a transverse weir's.
+        c1: f64,
+        /// End coefficient `C_d2 · slope` converted.
+        c2: f64,
+    },
+}
+
+/// An EPA SWMM orifice or weir whose opening a control rule sets (spec 6.2): its law at any
+/// setting from 0 (closed) to 1 (fully open).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Gate {
+    /// An orifice (EPA SWMM 5.2.4 `link.c`, `orifice_setSetting` and
+    /// `orifice_getWeirCoeff`): at setting `s` its opening is `s D` high, with the area of the
+    /// cross-section at that depth.
+    Orifice {
+        /// Crest level, m.
+        crest: f64,
+        /// The opening.
+        section: Section,
+        /// `C_d √(2g)`, m^(1/2)/s.
+        cd_root_2g: f64,
+        /// `C_d`.
+        cd: f64,
+        /// A bottom orifice.
+        bottom: bool,
+        /// Time to move the setting by 1, s (EPA SWMM's `orate`); 0 moves it at once.
+        rate: f64,
+    },
+    /// A weir.
+    Weir {
+        /// The law fully open.
+        full: Weir,
+        /// How it changes when partly open.
+        opening: WeirOpening,
+    },
+}
+
+impl Gate {
+    /// The structure's law at setting `s` in `[0, 1]`; [`StructureKind::Closed`] at 0.
+    #[must_use]
+    pub fn kind(&self, s: f64) -> StructureKind {
+        if s <= 0.0 {
+            return StructureKind::Closed;
+        }
+        match self {
+            Self::Orifice {
+                crest,
+                section,
+                cd_root_2g,
+                cd,
+                bottom,
+                ..
+            } => {
+                let h = s * section.depth();
+                // Area over perimeter of the opening (orifice_getWeirCoeff): EPA SWMM takes
+                // h/4 for a circle at any opening.
+                let a_over_p = match *section {
+                    Section::Trapezoid { bottom: w, .. } => w * h / (2.0 * (w + h)),
+                    _ => h / 4.0,
+                };
+                StructureKind::Orifice {
+                    crest: *crest,
+                    height: h,
+                    c_orif: cd_root_2g * section.area(h),
+                    h_crit: bottom.then(|| cd / 0.414 * a_over_p),
+                }
+            }
+            Self::Weir { full, opening } => {
+                if s >= 1.0 {
+                    return StructureKind::Weir(*full);
+                }
+                let rise = (1.0 - s) * full.height;
+                let w = Weir {
+                    crest: full.crest + rise,
+                    height: s * full.height,
+                    ..*full
+                };
+                StructureKind::Weir(match *opening {
+                    WeirOpening::Rectangle => w,
+                    WeirOpening::Trapezoid { bottom, slope } => Weir {
+                        length: bottom + 2.0 * slope * rise,
+                        ..w
+                    },
+                    WeirOpening::VNotch { slope, c1, c2 } => Weir {
+                        c1,
+                        length: 2.0 * slope * rise,
+                        c2,
+                        ..w
+                    },
+                })
+            }
+        }
+    }
+
+    /// Time to move the setting by 1, s; 0 at once (only an orifice's can be longer).
+    #[must_use]
+    pub fn rate(&self) -> f64 {
+        match self {
+            Self::Orifice { rate, .. } => *rate,
+            Self::Weir { .. } => 0.0,
+        }
+    }
+}
+
+/// An EPA SWMM pump curve (spec 6.1), in SI: `(x, Q)` points with `x` as named.
+#[derive(Debug)]
+enum SwmmPumpCurve {
+    /// Types 3 and 5: head rise, linear between points; whether it is variable-speed (5).
+    Head(Vec<(f64, f64)>, bool),
+    /// Type 4: inlet depth, linear between points.
+    Depth(Vec<(f64, f64)>),
+    /// Type 2: inlet depth, in steps (EPA SWMM's `table_intervalLookup`).
+    DepthSteps(Vec<(f64, f64)>),
+    /// Type 1: inlet volume, in steps.
+    VolumeSteps(Vec<(f64, f64)>),
+}
+
+/// An EPA SWMM pump (spec 6.1), in SI.
+#[derive(Debug)]
+struct RawSwmmPump {
+    id: String,
+    from: String,
+    to: String,
+    curve: SwmmPumpCurve,
+    /// Initial status.
+    on: bool,
+    /// Startup and shutoff depths of the inlet, m; 0 for none.
+    on_depth: f64,
+    off_depth: f64,
+}
+
+/// A pump's startup and shutoff depths (EPA SWMM 5.2.4 `link.c`, `link_setTargetSetting`),
+/// applied between steps by [`controls::Controls`] (spec 6.2): an idle pump starts when its
+/// inlet is deeper than `on_depth`, a running one stops when it is shallower than
+/// `off_depth`; 0 disables either.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PumpSwitch {
+    /// The pump's index in the network's structures.
+    pub structure: usize,
+    /// The inlet volume.
+    pub inlet: usize,
+    /// The inlet's invert, m.
+    pub invert: f64,
+    /// Startup depth, m.
+    pub on_depth: f64,
+    /// Shutoff depth, m.
+    pub off_depth: f64,
+}
+
+/// Width of the ramp that replaces each step of an EPA SWMM step curve (types 1 and 2), m
+/// (spec 6.1): the flow rises linearly to the next step over the last millimetre below it.
+const PUMP_STEP_RAMP: f64 = 1e-3;
+
+/// A step curve as a continuous table: EPA SWMM's `table_intervalLookup` gives `Q_i` for
+/// `x_{i−1} ≤ x < x_i` and holds the last; each step is a ramp over the `PUMP_STEP_RAMP`
+/// below it.
+fn steps_to_ramps(pts: &[(f64, f64)]) -> Result<Vec<(f64, f64)>, String> {
+    if pts.len() == 1 {
+        return Ok(vec![pts[0]]);
+    }
+    if let Some(w) = pts.windows(2).find(|w| w[1].0 - w[0].0 <= PUMP_STEP_RAMP) {
+        return Err(format!(
+            "steps at {} and {} are closer than {PUMP_STEP_RAMP} m",
+            w[0].0, w[1].0
+        ));
+    }
+    Ok(pts
+        .windows(2)
+        .flat_map(|w| [(w[0].0 - PUMP_STEP_RAMP, w[0].1), (w[0].0, w[1].1)])
+        .collect())
 }
 
 /// An EPA SWMM outlet (spec 6.1), in SI.
@@ -275,6 +477,11 @@ pub struct Model {
     pub hydrographs: Vec<NodeHydrograph>,
     /// Simulation length from the file, s.
     pub duration_s: Option<f64>,
+    /// EPA SWMM pumps' startup and shutoff depths, applied between steps.
+    pub pump_switches: Vec<PumpSwitch>,
+    /// EPA SWMM orifices and weirs, by structure index, with their laws at any setting
+    /// (spec 6.2).
+    pub gates: Vec<(usize, Gate)>,
 }
 
 /// Errors reading or running a model.
@@ -508,6 +715,7 @@ fn build_model(mut raw: RawNetwork) -> Result<Model, ModelError> {
             z_from,
             z_to,
             flap_gate: false,
+            closed: false,
         });
         link_ids.push(c.id.clone());
         link_ends.push((c.from.clone(), c.to.clone()));
@@ -532,24 +740,29 @@ fn build_model(mut raw: RawNetwork) -> Result<Model, ModelError> {
         link_ids.push(o.id.clone());
         link_ends.push((o.from.clone(), o.to.clone()));
     }
+    let mut gates = Vec::new();
     for o in &raw.orifices {
         let (Some(z_from), Some(z_to)) = (invert_of(&o.from), invert_of(&o.to)) else {
             return bad(format!("orifice {} names an unknown node", o.id));
         };
         // EPA SWMM (link.c, link_validate) raises a crest below the downstream invert to it.
         let crest = (z_from + o.offset).max(z_to);
+        let gate = Gate::Orifice {
+            crest,
+            section: o.section,
+            cd_root_2g: o.cd_root_2g,
+            cd: o.cd,
+            bottom: o.bottom,
+            rate: o.rate,
+        };
         let st = Structure {
             from: end(&o.from, &o.id)?,
             to: end(&o.to, &o.id)?,
-            kind: StructureKind::Orifice {
-                crest,
-                height: o.height,
-                c_orif: o.c_orif,
-                h_crit: o.h_crit,
-            },
+            kind: gate.kind(1.0),
         };
         st.validate()
             .map_err(|e| ModelError::Unsupported(format!("orifice {}: {e}", o.id)))?;
+        gates.push((structures.len(), gate));
         structures.push(st);
         link_ids.push(o.id.clone());
         link_ends.push((o.from.clone(), o.to.clone()));
@@ -560,13 +773,21 @@ fn build_model(mut raw: RawNetwork) -> Result<Model, ModelError> {
         };
         // EPA SWMM (link.c, link_validate) raises a crest below the downstream invert to it.
         let crest = (z_from + w.offset).max(z_to);
+        let full = Weir { crest, ..w.weir };
         let st = Structure {
             from: end(&w.from, &w.id)?,
             to: end(&w.to, &w.id)?,
-            kind: StructureKind::Weir(Weir { crest, ..w.weir }),
+            kind: StructureKind::Weir(full),
         };
         st.validate()
             .map_err(|e| ModelError::Unsupported(format!("weir {}: {e}", w.id)))?;
+        gates.push((
+            structures.len(),
+            Gate::Weir {
+                full,
+                opening: w.opening.clone(),
+            },
+        ));
         structures.push(st);
         link_ids.push(w.id.clone());
         link_ends.push((w.from.clone(), w.to.clone()));
@@ -591,13 +812,103 @@ fn build_model(mut raw: RawNetwork) -> Result<Model, ModelError> {
         link_ids.push(o.id.clone());
         link_ends.push((o.from.clone(), o.to.clone()));
     }
+    let mut pump_switches = Vec::new();
+    for p in &raw.swmm_pumps {
+        let unsupported = |m: String| ModelError::Unsupported(format!("pump {}: {m}", p.id));
+        let Ok(End::Volume(i)) = end(&p.from, &p.id) else {
+            return Err(unsupported(format!(
+                "its inlet {} is not a junction or storage unit",
+                p.from
+            )));
+        };
+        let inlet = node_inverts[i];
+        let kind = match &p.curve {
+            SwmmPumpCurve::Head(c, variable_speed) => StructureKind::Pump {
+                curve: c.clone(),
+                inlet,
+                setting: if p.on { 1.0 } else { 0.0 },
+                variable_speed: *variable_speed,
+            },
+            SwmmPumpCurve::Depth(c) => StructureKind::DepthPump {
+                inlet,
+                curve: c.clone(),
+                setting: if p.on { 1.0 } else { 0.0 },
+            },
+            SwmmPumpCurve::DepthSteps(c) => StructureKind::DepthPump {
+                inlet,
+                curve: steps_to_ramps(c).map_err(unsupported)?,
+                setting: if p.on { 1.0 } else { 0.0 },
+            },
+            SwmmPumpCurve::VolumeSteps(c) => {
+                // EPA SWMM looks up the storage unit's own volume; its depth for each step.
+                let Some(own) = node_own[i].as_ref().filter(|_| i >= raw.junctions.len()) else {
+                    return Err(unsupported(
+                        "a volume curve (type 1) is read only from a storage unit".into(),
+                    ));
+                };
+                let depth_of = |v: f64| -> f64 {
+                    let (mut lo, mut hi) = (0.0, 1.0);
+                    while own.volume(inlet + hi) < v {
+                        hi *= 2.0;
+                        if hi > 1e6 {
+                            return f64::INFINITY;
+                        }
+                    }
+                    for _ in 0..200 {
+                        let mid = 0.5 * (lo + hi);
+                        if own.volume(inlet + mid) < v {
+                            lo = mid;
+                        } else {
+                            hi = mid;
+                        }
+                    }
+                    0.5 * (lo + hi)
+                };
+                let pts: Vec<(f64, f64)> = c.iter().map(|&(v, q)| (depth_of(v), q)).collect();
+                StructureKind::DepthPump {
+                    inlet,
+                    curve: steps_to_ramps(&pts).map_err(unsupported)?,
+                    setting: if p.on { 1.0 } else { 0.0 },
+                }
+            }
+        };
+        let st = Structure {
+            from: End::Volume(i),
+            to: end(&p.to, &p.id)?,
+            kind,
+        };
+        st.validate().map_err(unsupported)?;
+        if p.on_depth > 0.0 || p.off_depth > 0.0 {
+            pump_switches.push(PumpSwitch {
+                structure: structures.len(),
+                inlet: i,
+                invert: inlet,
+                on_depth: p.on_depth,
+                off_depth: p.off_depth,
+            });
+        }
+        structures.push(st);
+        link_ids.push(p.id.clone());
+        link_ends.push((p.from.clone(), p.to.clone()));
+    }
     for p in &raw.pumps {
         let mut curve: Vec<(f64, f64)> = p.curve.iter().map(|&[h, q]| (h, q)).collect();
         curve.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let from = end(&p.from, &p.id)?;
+        // A pump draws from its inlet node down to the node's invert (spec 6.1).
+        let inlet = match from {
+            End::Volume(_) => invert_of(&p.from).expect("checked by end()"),
+            End::Head(_) => f64::NEG_INFINITY,
+        };
         let st = Structure {
-            from: end(&p.from, &p.id)?,
+            from,
             to: end(&p.to, &p.id)?,
-            kind: StructureKind::Pump { curve },
+            kind: StructureKind::Pump {
+                curve,
+                inlet,
+                setting: 1.0,
+                variable_speed: false,
+            },
         };
         st.validate()
             .map_err(|e| ModelError::Unsupported(format!("pump {}: {e}", p.id)))?;
@@ -725,6 +1036,8 @@ fn build_model(mut raw: RawNetwork) -> Result<Model, ModelError> {
         sources,
         hydrographs,
         duration_s: raw.duration_s,
+        pump_switches,
+        gates,
     })
 }
 
@@ -997,6 +1310,92 @@ pub fn results_csv(model: &Model, state: &State, t: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An orifice's and a weir's law at a setting (spec 6.2): fully open as read, partly open
+    /// as EPA SWMM's `orifice_setSetting` and `weir_getFlow` give it, closed at 0.
+    #[test]
+    fn gates_follow_their_setting() {
+        let orifice = Gate::Orifice {
+            crest: 1.0,
+            section: Section::Circular { d: 2.0 },
+            cd_root_2g: 0.6 * (2.0 * 9.81_f64).sqrt(),
+            cd: 0.6,
+            bottom: true,
+            rate: 0.0,
+        };
+        let StructureKind::Orifice {
+            height,
+            c_orif,
+            h_crit,
+            ..
+        } = orifice.kind(1.0)
+        else {
+            panic!("an orifice")
+        };
+        assert_eq!(height, 2.0);
+        let full = 0.6 * std::f64::consts::PI * (2.0 * 9.81_f64).sqrt();
+        assert!((c_orif - full).abs() < 1e-12);
+        assert!((h_crit.expect("bottom") - 0.6 / 0.414 * 0.5).abs() < 1e-12);
+        // Half open: half the circle's area, and EPA SWMM's h/4 for A/P.
+        let StructureKind::Orifice {
+            height,
+            c_orif,
+            h_crit,
+            ..
+        } = orifice.kind(0.5)
+        else {
+            panic!("an orifice")
+        };
+        assert_eq!(height, 1.0);
+        assert!((c_orif - 0.5 * full).abs() < 1e-12);
+        assert!((h_crit.expect("bottom") - 0.6 / 0.414 * 0.25).abs() < 1e-12);
+        assert_eq!(orifice.kind(0.0), StructureKind::Closed);
+
+        let v = Weir {
+            crest: 10.0,
+            height: 3.0,
+            c1: 0.0,
+            length: 0.0,
+            end_con: 0.0,
+            side_flow: false,
+            villemonte: 2.5,
+            c2: 1.2,
+            surcharge: true,
+        };
+        let vnotch = Gate::Weir {
+            full: v,
+            opening: WeirOpening::VNotch {
+                slope: 0.5,
+                c1: 1.8,
+                c2: 0.9,
+            },
+        };
+        assert_eq!(vnotch.kind(1.0), StructureKind::Weir(v));
+        // A third open: the crest rises by 2 m, where the notch is 2 m wide.
+        let StructureKind::Weir(w) = vnotch.kind(1.0 / 3.0) else {
+            panic!("a weir")
+        };
+        assert!((w.crest - 12.0).abs() < 1e-12 && (w.height - 1.0).abs() < 1e-12);
+        assert!((w.length - 2.0).abs() < 1e-12);
+        assert_eq!((w.c1, w.c2, w.villemonte), (1.8, 0.9, 2.5));
+        let trapezoid = Gate::Weir {
+            full: Weir {
+                c1: 1.8,
+                length: 2.0,
+                villemonte: 1.5,
+                ..v
+            },
+            opening: WeirOpening::Trapezoid {
+                bottom: 2.0,
+                slope: 0.5,
+            },
+        };
+        let StructureKind::Weir(w) = trapezoid.kind(1.0 / 3.0) else {
+            panic!("a weir")
+        };
+        assert!((w.length - 4.0).abs() < 1e-12);
+        assert_eq!(trapezoid.kind(0.0), StructureKind::Closed);
+    }
 
     const TINY: &str = r#"{
       "units": "SI (m, m3/s)",

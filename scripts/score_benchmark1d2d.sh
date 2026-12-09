@@ -3,7 +3,7 @@
 # Benchmark1D2D's own scorer, and ends with the gate (scripts/check_scorecards.py), whose exit
 # status is the script's.
 #   scripts/score_benchmark1d2d.sh /path/to/benchmark1d2d [out_dir]
-# INUNDATE_FLAGS adds options to every 1D-2D run, e.g. INUNDATE_FLAGS=--damped-advection.
+# INUNDATE_FLAGS adds options to every run, e.g. INUNDATE_FLAGS=--damped-advection or "--theta 0.55".
 set -euo pipefail
 BENCH=${1:?path to a benchmark1d2d checkout}
 OUT=${2:-target/benchmark1d2d}
@@ -26,7 +26,7 @@ cases=(
 echo "inundate $(git rev-parse --short HEAD), benchmark1d2d $(git -C "$BENCH" rev-parse --short HEAD)"
 for c in "${cases[@]}"; do
   set -- $c
-  "$INUNDATE" run "$BENCH/test_catalog/$2/inputs/network.json" --out "$OUT/$1.csv"
+  "$INUNDATE" run "$BENCH/test_catalog/$2/inputs/network.json" ${INUNDATE_FLAGS:-} --out "$OUT/$1.csv"
   (cd "$BENCH" && PYTHONPATH=runner/python:. python3 -c \
     "import sys; from benchmark1d2d.cli.main import main; sys.exit(main())" \
     score "$1" --results "$OUT/$1.csv" --solver-name Inundate \
@@ -59,7 +59,7 @@ done
 
 # Track B: EXTRAN Example 1 against EPA SWMM 5.2.4. Not yet within the parity gate
 # (docs/results/stage1b-extran.md), so a failure here does not stop the script.
-"$INUNDATE" run "$BENCH/test_catalog/track_b/tier_pr/B-EXTRAN-001_extran_parity/inputs/network.inp" \
+"$INUNDATE" run "$BENCH/test_catalog/track_b/tier_pr/B-EXTRAN-001_extran_parity/inputs/network.inp" ${INUNDATE_FLAGS:-} \
   --out "$OUT/B-EXTRAN-001.csv"
 (cd "$BENCH" && PYTHONPATH=runner/python:. python3 -c \
   "import sys; from benchmark1d2d.cli.main import main; sys.exit(main())" \

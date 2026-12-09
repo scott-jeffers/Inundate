@@ -18,11 +18,19 @@ fn outlet(z: f64, c: f64, b: f64, from: End, to: End) -> Structure {
 }
 
 fn pump(curve: &[(f64, f64)], from: End, to: End) -> Structure {
+    pump_from(curve, f64::NEG_INFINITY, from, to)
+}
+
+/// A head–flow pump drawing from an inlet whose bottom is `inlet`.
+fn pump_from(curve: &[(f64, f64)], inlet: f64, from: End, to: End) -> Structure {
     Structure {
         from,
         to,
         kind: StructureKind::Pump {
             curve: curve.to_vec(),
+            inlet,
+            setting: 1.0,
+            variable_speed: false,
         },
     }
 }
@@ -250,7 +258,12 @@ fn random_networks_with_structures_conserve_mass() {
                     to,
                 ));
             } else {
-                structures.push(pump(&[(0.0, 0.2), (2.0, 0.1), (4.0, 0.0)], from, to));
+                structures.push(pump_from(
+                    &[(0.0, 0.2), (2.0, 0.1), (4.0, 0.0)],
+                    volumes[i].bottom(),
+                    from,
+                    to,
+                ));
             }
         }
         structures.push(outlet(-1.0, 0.3, 0.5, End::Volume(0), End::Head(-1.0)));
@@ -417,6 +430,7 @@ fn flap_gate_blocks_reverse_flow() {
                 z_from: 0.0,
                 z_to: 0.0,
                 flap_gate: gate,
+                closed: false,
             }],
             structures: Vec::new(),
             faces: Vec::new(),
@@ -1083,6 +1097,12 @@ fn random_rating(rng: &mut Rng, crest: f64) -> Rating {
         curve,
         head: rng.unit() < 0.5,
         gated: rng.unit() < 0.3,
+        // Partly open at times, as a control rule sets it (spec 6.2).
+        setting: if rng.unit() < 0.2 {
+            rng.range(0.0, 1.0)
+        } else {
+            1.0
+        },
     }
 }
 
@@ -1108,6 +1128,7 @@ fn rating_law_follows_epa_swmm_and_is_monotone() {
         curve: RatingCurve::Power { c: 2.0, b: 0.5 },
         head: false,
         gated: false,
+        setting: 1.0,
     };
     // A depth rating: c (up − crest)^b, whatever the lower level, reversing with the levels.
     assert!(close(q(&depth, 1.5, 0.0), 2.0 * 0.5f64.sqrt()));
@@ -1241,5 +1262,320 @@ fn rating_equalizes_two_tanks_both_ways() {
                 s.eta
             );
         }
+    }
+}
+
+/// A pump of either kind (head–flow, or a rating of its inlet depth), off, at full speed or
+/// at another setting (spec 6.2).
+fn random_pump(rng: &mut Rng, inlet: f64) -> StructureKind {
+    let setting = match rng.index(10) {
+        0 => 0.0,
+        1..=3 => rng.range(0.2, 1.5),
+        _ => 1.0,
+    };
+    if rng.unit() < 0.5 {
+        let mut h = rng.range(0.0, 2.0);
+        let mut q = rng.range(0.05, 3.0);
+        let mut curve = vec![(h, q)];
+        for _ in 0..rng.index(4) {
+            h += rng.range(0.2, 3.0);
+            q = (q - rng.range(0.0, 1.0)).max(0.0);
+            curve.push((h, q));
+        }
+        StructureKind::Pump {
+            curve,
+            inlet,
+            setting,
+            variable_speed: rng.unit() < 0.5,
+        }
+    } else {
+        // A rising table, with steps a millimetre wide as EPA SWMM's types 1 and 2 become.
+        let mut d = rng.range(0.0, 0.5);
+        let mut q = rng.range(0.0, 1.0);
+        let mut curve = vec![(d, q)];
+        for _ in 0..rng.index(5) + 1 {
+            d += if rng.unit() < 0.3 {
+                1e-3
+            } else {
+                rng.range(0.05, 1.5)
+            };
+            q += rng.range(0.0, 2.0);
+            curve.push((d, q));
+        }
+        StructureKind::DepthPump {
+            inlet,
+            curve,
+            setting,
+        }
+    }
+}
+
+/// The depth pump's law: its rating of the inlet depth whatever the outlet level, zero when
+/// off, and scaled to zero within 1 mm of an empty inlet; the head–flow pump scaled the same
+/// way near an empty inlet.
+#[test]
+fn pumps_follow_their_curves_and_stop_at_an_empty_inlet() {
+    let q = |kind: &StructureKind, a: f64, b: f64| {
+        let st = Structure {
+            from: End::Head(a),
+            to: End::Head(b),
+            kind: kind.clone(),
+        };
+        let (c0, k) = st.linearize(a, b);
+        c0 + k * (a - b)
+    };
+    let close = |x: f64, y: f64| (x - y).abs() <= 1e-12 * (1.0 + y.abs());
+    let depth = StructureKind::DepthPump {
+        inlet: 1.0,
+        curve: vec![(0.0, 0.5), (1.0, 1.0), (2.0, 3.0)],
+        setting: 1.0,
+    };
+    // A rating of the inlet depth, whatever the outlet level, even far above.
+    assert!(close(q(&depth, 2.5, 0.0), 2.0));
+    assert!(close(q(&depth, 2.5, 30.0), 2.0));
+    assert!(close(q(&depth, 9.0, 30.0), 3.0));
+    // Near an empty inlet: the line through zero and (1 mm, R(1 mm)).
+    assert!(close(q(&depth, 1.0005, 30.0), 0.5 * (0.5 + 0.0005)));
+    assert_eq!(q(&depth, 0.9, 30.0), 0.0);
+    let off = StructureKind::DepthPump {
+        inlet: 1.0,
+        curve: vec![(0.0, 0.5), (1.0, 1.0)],
+        setting: 0.0,
+    };
+    assert_eq!(q(&off, 2.5, 0.0), 0.0);
+    let head = StructureKind::Pump {
+        curve: vec![(6.0, 0.15), (10.0, 0.08), (12.0, 0.0)],
+        inlet: 1.0,
+        setting: 1.0,
+        variable_speed: false,
+    };
+    assert!(close(q(&head, 2.0, 10.0), 0.15 - 0.07 * 2.0 / 4.0));
+    assert!(close(
+        q(&head, 1.0005, 10.0),
+        0.5 * (0.15 - 0.07 * (8.9995 - 6.0) / 4.0)
+    ));
+    assert_eq!(q(&head, 1.0, 10.0), 0.0);
+    // Non-decreasing in the inlet level, non-increasing in the outlet level.
+    let mut rng = Rng::new(81);
+    for _ in 0..20_000 {
+        let kind = random_pump(&mut rng, 1.0);
+        let (a, b) = (rng.range(0.5, 5.0), rng.range(0.0, 8.0));
+        let d = 1e-7;
+        let q0 = q(&kind, a, b);
+        let tol = 1e-12 * (1.0 + q0.abs());
+        assert!(q0 >= 0.0, "{kind:?}");
+        assert!(
+            q(&kind, a + d, b) >= q0 - tol,
+            "rises with the inlet: {kind:?}"
+        );
+        assert!(
+            q(&kind, a, b + d) <= q0 + tol,
+            "falls with the outlet: {kind:?}"
+        );
+    }
+}
+
+/// A wet well drained by a pump of either kind, with an inflow below the pump's capacity,
+/// never goes below its bottom, never pumps backwards, and conserves mass to round-off. At the
+/// end it has settled within 1 mm of its bottom passing its inflow, or is still draining,
+/// pumping more than its inflow (a convex rating near an empty inlet drains slowly). Random
+/// steps, areas and curves.
+#[test]
+fn pumped_wet_well_empties_without_going_dry() {
+    let mut rng = Rng::new(82);
+    for case in 0..300 {
+        let area = 10f64.powf(rng.range(0.0, 2.5));
+        let kind = loop {
+            let k = random_pump(&mut rng, 0.0);
+            let on = match &k {
+                StructureKind::Pump { setting, .. } | StructureKind::DepthPump { setting, .. } => {
+                    *setting > 0.0
+                }
+                _ => unreachable!(),
+            };
+            if on {
+                break k;
+            }
+        };
+        // Capacity at 1 mm of depth, against an outlet 5 m up: the inflow is a fraction of it.
+        let probe = Structure {
+            from: End::Head(1e-3),
+            to: End::Head(5.0),
+            kind: kind.clone(),
+        };
+        let (a, k) = probe.linearize(1e-3, 5.0);
+        let cap = a + k * (1e-3 - 5.0);
+        if cap <= 1e-6 {
+            continue;
+        }
+        let inflow = cap * rng.range(0.1, 0.9);
+        let net = Network {
+            volumes: vec![VolumeFn::Prismatic(Prismatic::new(0.0, area))],
+            conduits: Vec::new(),
+            structures: vec![Structure {
+                from: End::Volume(0),
+                to: End::Head(5.0),
+                kind,
+            }],
+            faces: Vec::new(),
+        };
+        let mut s = State {
+            eta: vec![rng.range(0.0, 1.0)],
+            q: vec![0.0],
+            face_area: Vec::new(),
+            conduit_area: Vec::new(),
+        };
+        let dt = 10f64.powf(rng.range(-0.5, 2.0));
+        for n in 0..3000 {
+            let r = step(&net, &mut s, &[inflow], dt, &StepOptions::default())
+                .unwrap_or_else(|e| panic!("case {case} step {n}: {e}: {:?}", net.structures[0]));
+            assert!(
+                r.mass_error.abs() < 1e-9 * (1.0 + area),
+                "case {case}: mass"
+            );
+            assert!(s.eta[0] >= -1e-12, "case {case}: level {}", s.eta[0]);
+            assert!(s.q[0] >= -1e-12, "case {case}: flow {}", s.q[0]);
+        }
+        let settled = s.eta[0] < 1e-3 + 1e-9 && (s.q[0] - inflow).abs() < 1e-6 * (1.0 + inflow);
+        let draining = s.q[0] > inflow;
+        assert!(
+            settled || draining,
+            "case {case}: level {} flow {} inflow {inflow}: {:?}",
+            s.eta[0],
+            s.q[0],
+            net.structures[0]
+        );
+    }
+}
+
+/// A step curve (EPA SWMM types 1 and 2, each step a 1 mm ramp) with an inflow between two
+/// steps: the wet well rises to the step and settles on it, the pump passing the inflow, with
+/// no alternation between the steps on either side; to a fixed head or to another volume.
+#[test]
+fn a_step_pump_settles_on_its_step() {
+    let mut rng = Rng::new(84);
+    for case in 0..200 {
+        let mut d = 0.0;
+        let mut q = rng.range(0.0, 1.0);
+        let mut steps = vec![(0.0, q)];
+        for _ in 0..2 + rng.index(3) {
+            d += rng.range(0.2, 1.0);
+            let next = q + rng.range(0.5, 2.0);
+            steps.push((d - 1e-3, q));
+            steps.push((d, next));
+            q = next;
+        }
+        // The inflow between the flows below and above step k.
+        let k = 1 + rng.index(steps.len() / 2);
+        let (below, above) = (steps[2 * k - 1].1, steps[2 * k].1);
+        let inflow = below + rng.range(0.2, 0.8) * (above - below);
+        let area = rng.range(1.0, 30.0);
+        let to_volume = rng.unit() < 0.5;
+        let net = Network {
+            volumes: vec![
+                VolumeFn::Prismatic(Prismatic::new(0.0, area)),
+                VolumeFn::Prismatic(Prismatic::new(-10.0, 1e6)),
+            ],
+            conduits: Vec::new(),
+            structures: vec![Structure {
+                from: End::Volume(0),
+                to: if to_volume {
+                    End::Volume(1)
+                } else {
+                    End::Head(5.0)
+                },
+                kind: StructureKind::DepthPump {
+                    inlet: 0.0,
+                    curve: steps.clone(),
+                    setting: 1.0,
+                },
+            }],
+            faces: Vec::new(),
+        };
+        let mut s = State {
+            eta: vec![0.0, 4.0],
+            q: vec![0.0],
+            face_area: Vec::new(),
+            conduit_area: Vec::new(),
+        };
+        let dt = rng.range(1.0, 30.0);
+        let mut last = Vec::new();
+        let mut t = 0.0;
+        while t < 4000.0 {
+            let r = step(&net, &mut s, &[inflow, 0.0], dt, &StepOptions::default())
+                .unwrap_or_else(|e| panic!("case {case}: {e}"));
+            assert!(r.mass_error.abs() < 1e-6, "case {case}: mass");
+            t += dt;
+            last.push((s.eta[0], s.q[0]));
+            if last.len() > 10 {
+                last.remove(0);
+            }
+        }
+        let step_level = steps[2 * k].0;
+        for &(eta, q) in &last {
+            assert!(
+                (q - inflow).abs() <= 1e-9 * (1.0 + inflow)
+                    && (step_level - 1e-3..=step_level).contains(&eta),
+                "case {case}: level {eta}, flow {q}, inflow {inflow}, step at {step_level}"
+            );
+        }
+    }
+}
+
+/// A pump of either kind between two volumes, at random levels, areas and steps, never draws
+/// its inlet below its bottom, never pumps backwards, and conserves mass to round-off.
+#[test]
+fn pumps_between_volumes_never_draw_below_the_inlet() {
+    let mut rng = Rng::new(83);
+    for case in 0..20_000 {
+        let (area_0, area_1) = (
+            10f64.powf(rng.range(-0.5, 3.0)),
+            10f64.powf(rng.range(-0.5, 3.0)),
+        );
+        let (bed_0, bed_1) = (rng.range(-3.0, 1.0), rng.range(-3.0, 3.0));
+        let kind = random_pump(&mut rng, bed_0);
+        let net = Network {
+            volumes: vec![
+                VolumeFn::Prismatic(Prismatic::new(bed_0, area_0)),
+                VolumeFn::Prismatic(Prismatic::new(bed_1, area_1)),
+            ],
+            conduits: Vec::new(),
+            structures: vec![Structure {
+                from: End::Volume(0),
+                to: End::Volume(1),
+                kind,
+            }],
+            faces: Vec::new(),
+        };
+        let eta0 = vec![
+            bed_0 + 10f64.powf(rng.range(-5.0, 0.5)),
+            bed_1 + rng.range(0.0, 3.0),
+        ];
+        let dt = 10f64.powf(rng.range(-1.0, 2.5));
+        let mut s = State {
+            eta: eta0.clone(),
+            q: vec![0.0],
+            face_area: Vec::new(),
+            conduit_area: Vec::new(),
+        };
+        let r = step(&net, &mut s, &[0.0, 0.0], dt, &StepOptions::default()).unwrap_or_else(|e| {
+            panic!(
+                "case {case}: {e} at {eta0:?}, dt {dt}: {:?}",
+                net.structures[0]
+            )
+        });
+        let tol = 1e-9 * (1.0 + net.volumes[0].volume(eta0[0]) + net.volumes[1].volume(eta0[1]));
+        assert!(
+            r.mass_error.abs() <= tol,
+            "case {case}: mass {}",
+            r.mass_error
+        );
+        assert!(
+            s.eta[0] >= bed_0 - 1e-9 && s.eta[0] <= eta0[0] + 1e-12 && s.q[0] >= -1e-12,
+            "case {case}: {eta0:?} → {:?}, flow {} (dt {dt}): {:?}",
+            s.eta,
+            s.q[0],
+            net.structures[0]
+        );
     }
 }

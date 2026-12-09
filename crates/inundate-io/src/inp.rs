@@ -17,11 +17,11 @@
 
 use super::{
     Model, ModelError, Outside, RawConduit, RawInflow, RawJunction, RawNetwork, RawOrifice,
-    RawOutfall, RawStorage, SEGMENT_MARK, build_model,
+    RawOutfall, RawStorage, RawWeir, SEGMENT_MARK, build_model,
 };
 use inundate_geom::{AreaCurve, Section, Shape, ShapeKind};
 use inundate_hydraulics::step::{
-    End, State, StepOptions, Structure, StructureKind, stable_dt, step,
+    End, State, StepOptions, Structure, StructureKind, Weir, stable_dt, step,
 };
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -262,6 +262,7 @@ pub fn parse_inp(text: &str, max_segment: Option<f64>) -> Result<InpModel, Model
                 "CURVES",
                 "CONDUITS",
                 "ORIFICES",
+                "WEIRS",
                 "XSECTIONS",
                 "INFLOWS",
                 "TIMESERIES",
@@ -467,6 +468,8 @@ pub fn parse_inp(text: &str, max_segment: Option<f64>) -> Result<InpModel, Model
 
     // Cross-sections.
     let mut xsec: HashMap<String, Section> = HashMap::new();
+    // The shape keyword of each link's section, for the weirs' shape checks.
+    let mut xsec_shape: HashMap<String, String> = HashMap::new();
     for r in rows("XSECTIONS", 6)? {
         let shape = r[1].to_ascii_uppercase();
         if matches!(
@@ -574,6 +577,7 @@ pub fn parse_inp(text: &str, max_segment: Option<f64>) -> Result<InpModel, Model
             return Err(bad(format!("link {}: invalid {shape} section", r[0])));
         }
         xsec.insert(r[0].clone(), sec);
+        xsec_shape.insert(r[0].clone(), shape);
     }
     let mut conduits = Vec::new();
     for r in rows("CONDUITS", 7)? {
@@ -793,9 +797,161 @@ own limit)"
         });
     }
 
+    // Weirs (spec 6.1; EPA SWMM 5.2.4 link.c, weir_readParams, weir_validate and
+    // weir_getFlow): Name From To Type CrestHt Cd [Gated] [EndCon] [Cd2] [Surcharge]
+    // [RoadWidth RoadSurf] [CdCurve]. EPA SWMM evaluates the weir formulas in the file's
+    // units, so a coefficient converts to SI as Cd · (flow unit) / (length unit)^(5/2).
+    let mut weirs = Vec::new();
+    let c_si = flow / len.powf(2.5);
+    for r in rows("WEIRS", 6)? {
+        let id = r[0].clone();
+        let kind = r[3].to_ascii_uppercase();
+        let shape_needed = match kind.as_str() {
+            "TRANSVERSE" | "SIDEFLOW" => "RECT_OPEN",
+            "V-NOTCH" => "TRIANGULAR",
+            "TRAPEZOIDAL" => "TRAPEZOIDAL",
+            "ROADWAY" => {
+                return Err(bad(format!(
+                    "weir {id}: a roadway weir is not supported yet"
+                )));
+            }
+            t => {
+                return Err(parse(format!(
+                    "weir {id}: type {t} is not TRANSVERSE, SIDEFLOW, V-NOTCH, TRAPEZOIDAL or \
+ROADWAY"
+                )));
+            }
+        };
+        let offset = if r[4] == "*" && !offsets_are_depths {
+            0.0
+        } else {
+            let v = num(&r, 4, "weir crest height")? * len;
+            if offsets_are_depths {
+                v
+            } else {
+                v - invert_of
+                    .get(&r[1])
+                    .ok_or_else(|| bad(format!("weir {id} names unknown node {}", r[1])))?
+            }
+        };
+        let field = |i: usize| r.get(i).filter(|t| t.as_str() != "*");
+        let non_neg = |i: usize, what: &str| -> Result<f64, ModelError> {
+            match field(i) {
+                None => Ok(0.0),
+                Some(t) => t
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|x| x.is_finite() && *x >= 0.0)
+                    .ok_or_else(|| parse(format!("weir {id}: bad {what} {t}"))),
+            }
+        };
+        let yes_no = |i: usize, what: &str| -> Result<Option<bool>, ModelError> {
+            match field(i) {
+                None => Ok(None),
+                Some(t) if t.eq_ignore_ascii_case("YES") => Ok(Some(true)),
+                Some(t) if t.eq_ignore_ascii_case("NO") => Ok(Some(false)),
+                Some(t) => Err(parse(format!("weir {id}: {what} {t} is not YES or NO"))),
+            }
+        };
+        let cd = num(&r, 5, "weir discharge coefficient")?;
+        if cd < 0.0 {
+            return Err(parse(format!("weir {id}: negative discharge coefficient")));
+        }
+        if yes_no(6, "flap gate")? == Some(true) {
+            return Err(bad(format!("weir {id}: a flap gate is not supported yet")));
+        }
+        let end_con = non_neg(7, "number of end contractions")?;
+        let cd2 = non_neg(8, "end discharge coefficient")?;
+        let surcharge = yes_no(9, "surcharge")?.unwrap_or(true);
+        // Fields 10 and 11 (road width and surface) apply to roadway weirs only, which EPA
+        // SWMM alone reads.
+        if field(12).is_some() {
+            return Err(bad(format!(
+                "weir {id}: a discharge coefficient curve is not supported yet"
+            )));
+        }
+        if r.len() > 13 {
+            return Err(parse(format!(
+                "weir {id}: too many fields: {}",
+                r.join(" ")
+            )));
+        }
+        let section = *xsec
+            .get(&id)
+            .ok_or_else(|| bad(format!("weir {id} has no cross-section")))?;
+        if xsec_shape.get(&id).map(String::as_str) != Some(shape_needed) {
+            return Err(parse(format!(
+                "weir {id}: a {kind} weir needs a {shape_needed} cross-section (EPA SWMM's \
+rule)"
+            )));
+        }
+        let Section::Trapezoid {
+            bottom,
+            left,
+            right,
+            depth,
+            ..
+        } = section
+        else {
+            unreachable!("RECT_OPEN, TRIANGULAR and TRAPEZOIDAL read as trapezoids");
+        };
+        if cd == 0.0 {
+            return Err(bad(format!(
+                "weir {id}: a zero discharge coefficient is not supported"
+            )));
+        }
+        // Mean side slope, EPA SWMM's sBot (xsect.c, xsect_setParams).
+        let slope = 0.5 * (left + right);
+        let weir = match kind.as_str() {
+            "TRANSVERSE" | "SIDEFLOW" => Weir {
+                crest: 0.0,
+                height: depth,
+                c1: cd * c_si,
+                length: bottom,
+                end_con,
+                side_flow: kind == "SIDEFLOW",
+                villemonte: if kind == "SIDEFLOW" { 5.0 / 3.0 } else { 1.5 },
+                c2: 0.0,
+                surcharge,
+            },
+            // Q = Cd · sBot · h^(5/2), with Villemonte's exponent 5/2.
+            "V-NOTCH" => Weir {
+                crest: 0.0,
+                height: depth,
+                c1: 0.0,
+                length: 0.0,
+                end_con: 0.0,
+                side_flow: false,
+                villemonte: 2.5,
+                c2: cd * slope * c_si,
+                surcharge,
+            },
+            // Q = Cd · b · h^(3/2) + Cd2 · sBot · h^(5/2); EPA SWMM ignores end contractions.
+            _ => Weir {
+                crest: 0.0,
+                height: depth,
+                c1: cd * c_si,
+                length: bottom,
+                end_con: 0.0,
+                side_flow: false,
+                villemonte: 1.5,
+                c2: cd2 * slope * c_si,
+                surcharge,
+            },
+        };
+        weirs.push(RawWeir {
+            id,
+            from: r[1].clone(),
+            to: r[2].clone(),
+            // EPA SWMM (weir_validate) sets a negative offset to zero.
+            offset: offset.max(0.0),
+            weir,
+        });
+    }
+
     // A junction's full depth is at least the highest crown of its links (EPA SWMM 5.2.4,
-    // link.c, link_validate): conduits at either end, side orifices at their upstream end, at
-    // the crest EPA SWMM raises to the downstream invert.
+    // link.c, link_validate): conduits at either end, side orifices and weirs at their
+    // upstream end, at the crest EPA SWMM raises to the downstream invert.
     let crown = |id: &str| -> f64 {
         let conduit_crowns = conduits.iter().filter_map(|c| {
             if c.from == id {
@@ -816,7 +972,17 @@ own limit)"
                 };
                 o.offset.max(lift) + o.height
             });
-        conduit_crowns.chain(orifice_crowns).fold(0.0, f64::max)
+        let weir_crowns = weirs.iter().filter(|w| w.from == id).map(|w| {
+            let lift = match (invert_of.get(&w.from), invert_of.get(&w.to)) {
+                (Some(a), Some(b)) => b - a,
+                _ => 0.0,
+            };
+            w.offset.max(lift) + w.weir.height
+        });
+        conduit_crowns
+            .chain(orifice_crowns)
+            .chain(weir_crowns)
+            .fold(0.0, f64::max)
     };
     // A storage unit floods above its maximum depth: EPA SWMM (link.c, link_validate) does
     // not raise it to the link crowns unless the unit has a surcharge depth, which is not
@@ -851,6 +1017,7 @@ own limit)"
         storages,
         outlets: Vec::new(),
         orifices,
+        weirs,
         pumps: Vec::new(),
         duration_s: Some(duration_s),
         report_step_s: Some(report_step_s),
@@ -1600,6 +1767,159 @@ J1 0 0
             assert!(
                 matches!(parse_inp(&deck(line, xs), None), Err(ModelError::Parse(_))),
                 "{line} should be a parse error"
+            );
+        }
+    }
+
+    /// Weirs (EPA SWMM 5.2.4 link.c, weir_readParams, weir_validate and weir_getFlow) in
+    /// place of the second conduit: the law's parameters in SI, the crest and full-depth
+    /// rules, and refusals.
+    #[test]
+    fn reads_weirs() {
+        use inundate_hydraulics::step::{StructureKind, Weir};
+        let deck = |line: &str, xs: &str| {
+            TWO_PIPES
+                .replace("C2 J2 O1 500 0.015 0 0 0 0\n", "")
+                .replace("C2 TRAPEZOIDAL 3 4 1 1 1", xs)
+                .replace("[XSECTIONS]", &format!("[WEIRS]\n{line}\n[XSECTIONS]"))
+        };
+        // Cd in ft^(1/2)/s to SI.
+        let c = FT.sqrt();
+        let weir = |crest_ft: f64, height_ft: f64| Weir {
+            crest: crest_ft * FT,
+            height: height_ft * FT,
+            c1: 0.0,
+            length: 0.0,
+            end_con: 0.0,
+            side_flow: false,
+            villemonte: 1.5,
+            c2: 0.0,
+            surcharge: true,
+        };
+        for (line, xs, want) in [
+            (
+                "W J2 O1 TRANSVERSE 0.5 3.33",
+                "W RECT_OPEN 2 4 0 0",
+                Weir {
+                    c1: 3.33 * c,
+                    length: 4.0 * FT,
+                    ..weir(99.5, 2.0)
+                },
+            ),
+            (
+                "W J2 O1 SIDEFLOW 0.5 3.0 NO 2 * NO",
+                "W RECT_OPEN 2 4 0 0",
+                Weir {
+                    c1: 3.0 * c,
+                    length: 4.0 * FT,
+                    end_con: 2.0,
+                    side_flow: true,
+                    villemonte: 5.0 / 3.0,
+                    surcharge: false,
+                    ..weir(99.5, 2.0)
+                },
+            ),
+            // A negative offset is zero; a crest below the outfall's invert is raised to it.
+            (
+                "W J2 O1 V-NOTCH -3 2.5 * 2",
+                "W TRIANGULAR 2 4 0 0",
+                Weir {
+                    villemonte: 2.5,
+                    c2: 2.5 * 1.0 * c,
+                    ..weir(99.0, 2.0)
+                },
+            ),
+            (
+                "W J2 O1 TRAPEZOIDAL 0.5 3.33 NO 2 2.5 YES 0 0 *",
+                "W TRAPEZOIDAL 2 4 1 3",
+                Weir {
+                    c1: 3.33 * c,
+                    length: 4.0 * FT,
+                    c2: 2.5 * 2.0 * c,
+                    ..weir(99.5, 2.0)
+                },
+            ),
+        ] {
+            let text = deck(line, xs);
+            let mut im = parse_inp(&text, None).unwrap_or_else(|e| panic!("{line}: {e:?}"));
+            let got = im
+                .model
+                .net
+                .structures
+                .iter()
+                .find_map(|s| match s.kind {
+                    StructureKind::Weir(w) => Some(w),
+                    _ => None,
+                })
+                .expect("weir");
+            let close = |a: f64, b: f64| (a - b).abs() <= 1e-12 * (1.0 + b.abs());
+            assert!(
+                close(got.crest, want.crest)
+                    && close(got.height, want.height)
+                    && close(got.c1, want.c1)
+                    && close(got.length, want.length)
+                    && close(got.c2, want.c2)
+                    && got.end_con == want.end_con
+                    && got.side_flow == want.side_flow
+                    && got.villemonte == want.villemonte
+                    && got.surcharge == want.surcharge,
+                "{line}: {got:?} vs {want:?}"
+            );
+            assert!(im.model.link_ids.iter().any(|l| l == "W"));
+            let mut s = im.model.initial_state();
+            let (_, sum) = simulate_inp(&mut im, &mut s, 20.0, 0.9).expect("runs");
+            assert!(sum.mass_error < 1e-6, "{line}: {sum:?}");
+        }
+        // J2's rim: its 10 ft maximum depth raised to the weir's crown, 1 + 12 ft.
+        let im = parse_inp(
+            &deck("W J2 O1 TRANSVERSE 1 3.33", "W RECT_OPEN 12 4 0 0"),
+            None,
+        )
+        .expect("parses");
+        let i = im
+            .model
+            .node_ids
+            .iter()
+            .position(|n| n == "J2")
+            .expect("J2");
+        let rim = im
+            .model
+            .net
+            .structures
+            .iter()
+            .find_map(|s| match (s.from, &s.kind) {
+                (End::Volume(v), StructureKind::Outlet { z_outlet, .. }) if v == i => {
+                    Some(*z_outlet)
+                }
+                _ => None,
+            });
+        assert_eq!(rim.map(|z| (z / FT * 1e9).round() / 1e9), Some(99.0 + 13.0));
+        for (line, xs) in [
+            ("W J2 O1 ROADWAY 0.5 3.33", "W RECT_OPEN 2 4 0 0"),
+            ("W J2 O1 TRANSVERSE 0.5 3.33 YES", "W RECT_OPEN 2 4 0 0"),
+            ("W J2 O1 TRANSVERSE 0.5 0", "W RECT_OPEN 2 4 0 0"),
+            (
+                "W J2 O1 TRANSVERSE 0.5 3.33 NO 0 0 YES 0 0 CD",
+                "W RECT_OPEN 2 4 0 0",
+            ),
+        ] {
+            assert!(
+                matches!(parse_inp(&deck(line, xs), None), Err(ModelError::Unsupported(m)) if m.contains('W')),
+                "{line} {xs} should be refused"
+            );
+        }
+        for (line, xs) in [
+            ("W J2 O1 BROAD 0.5 3.33", "W RECT_OPEN 2 4 0 0"),
+            ("W J2 O1 TRANSVERSE 0.5 -1", "W RECT_OPEN 2 4 0 0"),
+            ("W J2 O1 TRANSVERSE 0.5 3.33 MAYBE", "W RECT_OPEN 2 4 0 0"),
+            ("W J2 O1 TRANSVERSE 0.5 3.33 NO -1", "W RECT_OPEN 2 4 0 0"),
+            ("W J2 O1 TRANSVERSE 0.5", "W RECT_OPEN 2 4 0 0"),
+            ("W J2 O1 TRANSVERSE 0.5 3.33", "W RECT_CLOSED 2 4 0 0"),
+            ("W J2 O1 V-NOTCH 0.5 2.5", "W TRAPEZOIDAL 2 0 1 1"),
+        ] {
+            assert!(
+                matches!(parse_inp(&deck(line, xs), None), Err(ModelError::Parse(_))),
+                "{line} {xs} should be a parse error"
             );
         }
     }

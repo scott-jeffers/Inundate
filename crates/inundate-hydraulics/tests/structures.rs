@@ -4,7 +4,7 @@
 
 use inundate_geom::{Prismatic, Section, VolumeFn};
 use inundate_hydraulics::step::{
-    Conduit, End, Network, State, StepOptions, Structure, StructureKind, step,
+    Conduit, End, Network, State, StepOptions, Structure, StructureKind, Weir, step,
 };
 use inundate_testkit::Rng;
 
@@ -566,8 +566,10 @@ fn structures_keep_to_their_law_and_never_push_water_uphill() {
                 c: rng.range(0.05, 5.0),
                 b: rng.range(0.0, 2.5),
             }
-        } else if pick < 0.65 {
+        } else if pick < 0.55 {
             random_orifice(&mut rng, bed_0.max(control))
+        } else if pick < 0.75 {
+            StructureKind::Weir(random_weir(&mut rng, bed_0.max(control)))
         } else {
             let crest = bed_1.max(control);
             StructureKind::Exchange {
@@ -808,5 +810,216 @@ fn orifice_equalizes_two_tanks_both_ways() {
                 s.eta
             );
         }
+    }
+}
+
+/// A random EPA SWMM weir of every kind, with its crest at `crest`: transverse (with 0 to 2 end
+/// contractions), side-flow, V-notch or trapezoidal, surcharging or not.
+fn random_weir(rng: &mut Rng, crest: f64) -> Weir {
+    let kind = rng.index(4);
+    let length = rng.range(0.2, 5.0);
+    let cd = rng.range(1.2, 2.0);
+    Weir {
+        crest,
+        height: rng.range(0.2, 2.0),
+        c1: if kind == 2 { 0.0 } else { cd },
+        length,
+        end_con: if kind == 0 { rng.index(3) as f64 } else { 0.0 },
+        side_flow: kind == 1,
+        villemonte: if kind == 1 { 5.0 / 3.0 } else { 1.5 },
+        c2: if kind >= 2 {
+            cd * rng.range(0.2, 3.0)
+        } else {
+            0.0
+        },
+        surcharge: rng.unit() < 0.5,
+    }
+}
+
+/// The weir law (spec 6.1) against hand values from EPA SWMM 5.2.4's formulas, and its shape:
+/// zero with both levels at or below the crest, non-decreasing in the higher level and
+/// non-increasing in the lower, continuous, antisymmetric except for a side-flow weir (a
+/// transverse weir backwards, as in EPA SWMM), with a tangent that matches finite
+/// differences away from kinks.
+#[test]
+fn weir_law_follows_epa_swmm_and_is_monotone() {
+    let transverse = Weir {
+        crest: 1.0,
+        height: 1.0,
+        c1: 1.84,
+        length: 3.0,
+        end_con: 2.0,
+        side_flow: false,
+        villemonte: 1.5,
+        c2: 0.0,
+        surcharge: true,
+    };
+    let q = |w: &Weir, a: f64, b: f64| {
+        let st = Structure {
+            from: End::Head(a),
+            to: End::Head(b),
+            kind: StructureKind::Weir(*w),
+        };
+        let (c0, k) = st.linearize(a, b);
+        c0 + k * (a - b)
+    };
+    let close = |x: f64, y: f64| (x - y).abs() <= 1e-12 * (1.0 + y.abs());
+    // Transverse with two end contractions: c1 (L − 0.2 h) h^1.5.
+    assert!(close(
+        q(&transverse, 1.5, 0.0),
+        1.84 * (3.0 - 0.1) * 0.5f64.powf(1.5)
+    ));
+    // Submerged: Villemonte on (w/u)^1.5.
+    let v = (1.0 - (0.2f64 / 0.5).powf(1.5)).powf(0.385);
+    assert!(close(
+        q(&transverse, 1.5, 1.2),
+        1.84 * (3.0 - 0.1) * 0.5f64.powf(1.5) * v
+    ));
+    // Surcharged and free: the equivalent orifice on the head over mid-opening, equal to the
+    // weir at the crown.
+    let at_crown = 1.84 * (3.0 - 0.2);
+    let c_s = at_crown / 0.5f64.sqrt();
+    assert!(close(q(&transverse, 2.0, 0.0), at_crown));
+    assert!(close(q(&transverse, 3.0, 0.0), c_s * 1.5f64.sqrt()));
+    // Not surcharging: the head is capped at the height.
+    let capped = Weir {
+        surcharge: false,
+        ..transverse
+    };
+    assert!(close(q(&capped, 3.0, 0.0), at_crown));
+    // Side flow: c1 L^0.83 h^1.67 forwards, transverse backwards.
+    let side = Weir {
+        end_con: 0.0,
+        side_flow: true,
+        villemonte: 5.0 / 3.0,
+        ..transverse
+    };
+    assert!(close(
+        q(&side, 1.5, 0.0),
+        1.84 * 3f64.powf(0.83) * 0.5f64.powf(1.67)
+    ));
+    assert!(close(q(&side, 0.0, 1.5), -1.84 * 3.0 * 0.5f64.powf(1.5)));
+    // V-notch and trapezoid: c2 h^2.5 for the sloping sides.
+    let notch = Weir {
+        c1: 0.0,
+        end_con: 0.0,
+        c2: 1.4 * 0.5,
+        villemonte: 1.5,
+        ..transverse
+    };
+    assert!(close(q(&notch, 1.5, 0.0), 0.7 * 0.5f64.powf(2.5)));
+    let trap = Weir {
+        end_con: 0.0,
+        c2: 0.7,
+        ..transverse
+    };
+    assert!(close(
+        q(&trap, 1.5, 0.0),
+        1.84 * 3.0 * 0.5f64.powf(1.5) + 0.7 * 0.5f64.powf(2.5)
+    ));
+
+    let mut rng = Rng::new(62);
+    for _ in 0..40_000 {
+        let w = random_weir(&mut rng, 1.0);
+        let a = rng.range(0.5, 4.0);
+        let b = rng.range(0.5, 4.0);
+        if !w.side_flow {
+            assert!(
+                close(q(&w, a, b), -q(&w, b, a)),
+                "antisymmetric at {a} {b}: {w:?}"
+            );
+        }
+        if a <= 1.0 && b <= 1.0 {
+            assert_eq!(q(&w, a, b), 0.0);
+        }
+        // Monotone and continuous, in both directions.
+        for (hi, lo, s) in [(a.max(b), a.min(b), 1.0), (a.min(b), a.max(b), -1.0)] {
+            let f = |x: f64, y: f64| s * q(&w, x, y);
+            let (up, down) = (hi.max(lo), hi.min(lo));
+            let g = |x: f64, y: f64| if s > 0.0 { f(x, y) } else { f(y, x) };
+            let d = 1e-7;
+            let q0 = g(up, down);
+            let tol = 1e-12 * (1.0 + q0.abs());
+            assert!(
+                g(up + d, down) >= q0 - tol,
+                "rises in up at {up} {down}: {w:?}"
+            );
+            if down + d < up {
+                assert!(
+                    g(up, down + d) <= q0 + tol,
+                    "falls in down at {up} {down}: {w:?}"
+                );
+            }
+            assert!(
+                (g(up + d, down) - q0).abs() < 1e-3,
+                "continuous at {up} {down}: {w:?}"
+            );
+        }
+        let (up, down) = (a.max(b), a.min(b));
+        let st = Structure {
+            from: End::Head(up),
+            to: End::Head(down),
+            kind: StructureKind::Weir(w),
+        };
+        let (_, k) = st.linearize(up, down);
+        let e = 1e-8;
+        let one_sided = |f: &dyn Fn(f64) -> f64| ((f(e) - f(0.0)) / e, (f(0.0) - f(-e)) / e);
+        let (up_r, up_l) = one_sided(&|x| q(&w, up + x, down));
+        let (dn_r, dn_l) = one_sided(&|x| q(&w, up, down + x));
+        let smooth = |r: f64, l: f64| (r - l).abs() <= 1e-4 * (1.0 + r.abs().max(l.abs()));
+        if smooth(up_r, up_l) && smooth(dn_r, dn_l) && down + 2e-3 < up {
+            let (du, dd) = (0.5 * (up_r + up_l), 0.5 * (dn_r + dn_l));
+            let fd = if down <= 1.0 { du } else { 0.5 * (du - dd) };
+            assert!(
+                (fd - k).abs() <= 1e-4 * k.max(1.0),
+                "{w:?}: tangent {k} vs {fd} at {up} {down}"
+            );
+        }
+    }
+}
+
+/// Two tanks joined by a weir of each kind settle at a common level in either direction
+/// without crossing it, with mass conserved to round-off.
+#[test]
+fn weir_equalizes_two_tanks_both_ways() {
+    let mut rng = Rng::new(63);
+    for case in 0..40 {
+        let w = random_weir(&mut rng, 1.0);
+        let (h0, h1) = if case % 2 == 0 {
+            (3.0, 1.4)
+        } else {
+            (1.3, 2.8)
+        };
+        let net = Network {
+            volumes: vec![
+                VolumeFn::Prismatic(Prismatic::new(0.0, 40.0)),
+                VolumeFn::Prismatic(Prismatic::new(0.0, 90.0)),
+            ],
+            conduits: Vec::new(),
+            structures: vec![Structure {
+                from: End::Volume(0),
+                to: End::Volume(1),
+                kind: StructureKind::Weir(w),
+            }],
+            faces: Vec::new(),
+        };
+        let mut s = State {
+            eta: vec![h0, h1],
+            q: vec![0.0],
+            face_area: Vec::new(),
+        };
+        let v0 = 40.0 * h0 + 90.0 * h1;
+        for _ in 0..4000 {
+            step(&net, &mut s, &[0.0, 0.0], 5.0, &StepOptions::default()).expect("steps");
+        }
+        let v = 40.0 * s.eta[0] + 90.0 * s.eta[1];
+        assert!((v - v0).abs() < 1e-9 * v0, "mass {v} vs {v0}");
+        let gap = s.eta[0] - s.eta[1];
+        // Settled levels may cross by round-off, never by more.
+        assert!(
+            gap.abs() < 1e-3 && gap * (h0 - h1).signum() >= -1e-12,
+            "{w:?}: levels {:?}",
+            s.eta
+        );
     }
 }

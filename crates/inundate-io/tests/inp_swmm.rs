@@ -265,3 +265,67 @@ fn orifices_discharge_as_epa_swmm_does() {
     assert!((at(&swmm, "T4", 10_800) - 2.5046).abs() < 1e-3);
     assert!((at(&swmm, "OR4", 10_800) - 14.46).abs() < 1e-2);
 }
+
+/// EPA SWMM weirs of every kind Inundate reads, against EPA SWMM 5.2.4
+/// (`docs/results/inp-weirs.md`): every depth within 0.03 ft and every weir flow within 3 % of
+/// its peak, except where EPA SWMM's surcharged law jumps (W5, and the tanks it drains).
+#[test]
+fn weirs_discharge_as_epa_swmm_does() {
+    use inundate_io::inp::simulate_inp;
+    use std::collections::BTreeMap;
+    let mut im = parse_inp(include_str!("swmm/weirs.inp"), None).expect("parses");
+    let mut state = im.model.initial_state();
+    let (csv, sum) = simulate_inp(&mut im, &mut state, 5.0, 0.9).expect("runs");
+    assert!(sum.mass_error < 1e-5, "{sum:?}");
+    let series = |text: &str| -> BTreeMap<(String, String), f64> {
+        let mut m = BTreeMap::new();
+        for l in text.lines().skip(1) {
+            let f: Vec<&str> = l.split(',').collect();
+            let col = if f[2] == "node" { 3 } else { 4 };
+            m.insert(
+                (f[1].to_string(), f[0].to_string()),
+                f[col].parse().expect("value"),
+            );
+        }
+        m
+    };
+    let ours = series(&csv);
+    let swmm = series(include_str!("swmm/weirs.report.csv"));
+    let mut worst: BTreeMap<&str, (f64, f64)> = BTreeMap::new();
+    for ((id, t), v) in &swmm {
+        let Some(o) = ours.get(&(id.clone(), t.clone())) else {
+            continue;
+        };
+        let w = worst.entry(id).or_insert((0.0, 0.0));
+        *w = (w.0.max((o - v).abs()), w.1.max(v.abs()));
+    }
+    for (id, (diff, peak)) in &worst {
+        match *id {
+            "W5" | "B3" | "T3" | "O1" | "O2" | "O3" | "O4" => {}
+            id if id.starts_with('W') => {
+                assert!(*diff <= 0.03 * peak, "{id}: {diff} cfs of {peak}");
+            }
+            id if id.starts_with('C') => {}
+            id => assert!(*diff <= 0.03, "{id}: {diff} ft"),
+        }
+    }
+    assert_eq!(worst.keys().filter(|k| k.starts_with('W')).count(), 5);
+    // B3 on its plateau (5.5 h): Inundate settles where the Villemonte weir, continued above
+    // the crown, passes 30 cfs (2.02938 ft, solved by hand); EPA SWMM chatters at the crown
+    // (2 ft) with less leaving than entering.
+    let at =
+        |m: &BTreeMap<(String, String), f64>, id: &str, t: u32| m[&(id.to_string(), t.to_string())];
+    assert!((at(&ours, "W5", 19_800) - 30.0).abs() < 1e-3);
+    assert!((at(&ours, "B3", 19_800) - 2.029_38).abs() < 1e-4);
+    assert!((at(&swmm, "B3", 19_800) - 2.0).abs() < 3e-3);
+    assert!(at(&swmm, "W5", 19_800) < 29.5);
+    // Away from that plateau T3 and B3 agree within 0.03 ft.
+    for id in ["T3", "B3"] {
+        for ((e, t), v) in &swmm {
+            let t: u32 = t.parse().expect("time");
+            if e == id && !(18_000..=21_600).contains(&t) {
+                assert!((at(&ours, id, t) - v).abs() <= 0.03, "{id} at {t} s");
+            }
+        }
+    }
+}

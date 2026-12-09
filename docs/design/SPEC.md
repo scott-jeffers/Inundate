@@ -299,6 +299,31 @@ Not yet read:
 - flap gates on orifices (EPA SWMM's ARMCO head loss);
 - control settings, which need `[CONTROLS]`. Without them an orifice stays fully open, and its opening rate has no effect.
 
+**Weir** (EPA SWMM 5.2.4 `link.c`, `weir_getInflow`, `weir_getFlow` and `weir_validate`): an opening of height `D` from its crest, at its upstream node's invert plus the weir's offset. With `up` and `down` the higher and lower of the two levels, measured from the crest as `u` and `w`, the free flow on a head `h` is the sum of two sections:
+- the central section, `Q₁ = c₁ max(L − 0.1 n h, 0)^m h^p`, with `L` the crest length and `n` the number of end contractions. `(m, p) = (1, 3/2)`, except for a side-flow weir in its forward direction, `(0.83, 1.67)`; reversed, it is a transverse weir, as in EPA SWMM;
+- the end sections, `Q₂ = c₂ h^{5/2}`: a V-notch's whole flow, or a trapezoid's sloping sides.
+
+EPA SWMM's types map onto it as follows. `s` is the mean side slope (horizontal per vertical) and `C_d`, `C_{d2}` are the file's coefficients:
+
+| Type | Section | `c₁`, `L`, `n` | `c₂` | Villemonte exponent of `Q₁` |
+| :--- | :--- | :--- | :--- | :--- |
+| `TRANSVERSE` | `RECT_OPEN` | `C_d`, width, `EndCon` | 0 | 3/2 |
+| `SIDEFLOW` | `RECT_OPEN` | `C_d`, width, `EndCon` | 0 | 5/3 |
+| `V-NOTCH` | `TRIANGULAR` | 0 | `C_d s` | (5/2) |
+| `TRAPEZOIDAL` | `TRAPEZOIDAL` | `C_d`, bottom width, 0 | `C_{d2} s` | 3/2 |
+
+EPA SWMM evaluates these formulas in the file's units, so its coefficients carry them: in SI, `c = C_d · (flow unit) / (length unit)^{5/2}`, which is `C_d √0.3048` for US units.
+
+- **Submerged** (`down` above the crest): each section is reduced by Villemonte's factor `(1 − (w/u)^e)^{0.385}`, with `e` from the table for `Q₁` and `5/2` for `Q₂`, as EPA SWMM applies it.
+- **Above the crown** (`u ≥ D`):
+  - A weir that cannot surcharge has its head held at `D`; Villemonte's ratio still uses `u`.
+  - A weir that can (EPA SWMM's default) becomes an equivalent orifice, `Q = C_s √(up − max(crest + D/2, down))`, with `C_s` the free flow at `h = D` over `√(D/2)`. As for side orifices, the flow is the lesser of this and the weir, continued, so the law is continuous. When `down` is below the crest that is EPA SWMM's law exactly; when it is above, EPA SWMM jumps at the crown and Inundate does not.
+- **End contractions.** EPA SWMM's `Q₁` falls when `0.1 n h` approaches `L`. Beyond the head where `∂Q₁/∂h = 0`, `h* = p L / (0.1 n (p + m))`, Inundate holds `Q₁` at its peak, because a law that falls as the head rises would push water uphill in the step's solve. EPA SWMM's formula is used below `h*`, which for a transverse weir is `6L/n`: three crest lengths of head with two contractions. Only a narrow, contracted weir reaches it.
+
+Flow runs both ways, and the weir is solved as orifices are: free while the lower side is below its crest, a symmetric link with `k` the mean of `∂Q/∂up` and `−∂Q/∂down` when submerged, and the same regularization within 1 mm of equal levels. EPA SWMM gives weirs no node surface area (`findNonConduitSurfArea`), and neither does Inundate.
+
+Not yet read: roadway weirs, flap gates on weirs, discharge-coefficient curves, and control settings.
+
 **Flap gates.** A conduit may carry a flap gate (flow only from `from` to `to`). A gated conduit whose new flow comes out negative is closed and the step solved again, as for one-way structures. A gated outfall puts the gate on the conduit that reaches it.
 
 **Pump with a head–flow curve** (SWMM type 3):
@@ -389,7 +414,8 @@ As in EPA SWMM, a line with fewer fields than SWMM requires (junctions 2, outfal
 - **Units:** converted to SI on input and back on output. Manning's `n` is the same number in both systems.
 - **Open channels** are closed at their full depth, as EPA SWMM treats a full conduit: area and volume stop growing, and the convex split is that of Section 5.2.1 with `p` the running maximum of the top width.
 - **Orifices** follow EPA SWMM 5.2.4's `orifice_readParams` and `orifice_validate`: `SIDE` or `BOTTOM`, with a `CIRCULAR` or `RECT_CLOSED` opening (EPA SWMM's own limit). A negative offset counts as zero. A crest below the downstream node's invert is raised to it (`link_validate`). An open/close time is listed as a note, since without control rules an orifice stays fully open. A flap gate and a zero discharge coefficient are refused by name. The law is Section 6.1's. Checked against EPA SWMM 5.2.4 on five orifices covering free, submerged, reversing and outfall cases (`crates/inundate-io/tests/swmm/orifices.inp`). Depths agree within 0.03 ft and flows within 3 % of their peaks, except where EPA SWMM's discontinuous law cannot settle (`docs/results/inp-orifices.md`).
-- **Flooding** (`ALLOW_PONDING NO`): water above a junction's rim leaves the system. The rim is the junction's full depth plus its surcharge depth. As in EPA SWMM (`link_validate`), the full depth is at least the highest crown of the junction's conduits and of the side orifices leaving it. The water leaves through a clipped outflow of conductance 10³ m²/s, solved exactly. A flooding junction sits within millimetres of its rim.
+- **Weirs** follow EPA SWMM 5.2.4's `weir_readParams` and `weir_validate`: `TRANSVERSE`, `SIDEFLOW`, `V-NOTCH` and `TRAPEZOIDAL`, each with the cross-section EPA SWMM requires (`RECT_OPEN`, `TRIANGULAR`, `TRAPEZOIDAL`), with end contractions, the end coefficient and the surcharge flag; `*` keeps a field's default. A negative offset counts as zero, and a crest below the downstream node's invert is raised to it. Roadway weirs, flap gates, a coefficient curve and a zero discharge coefficient are refused by name. The law is Section 6.1's. Checked against EPA SWMM 5.2.4 on five weirs, one of each type plus a surcharged one, covering free, submerged, reversing, capped and surcharged flow (`crates/inundate-io/tests/swmm/weirs.inp`). Depths agree within 0.03 ft and flows within 3 % of their peaks, except where EPA SWMM's surcharged law jumps (`docs/results/inp-weirs.md`).
+- **Flooding** (`ALLOW_PONDING NO`): water above a junction's rim leaves the system. The rim is the junction's full depth plus its surcharge depth. As in EPA SWMM (`link_validate`), the full depth is at least the highest crown of the junction's conduits and of the side orifices and weirs leaving it. The water leaves through a clipped outflow of conductance 10³ m²/s, solved exactly. A flooding junction sits within millimetres of its rim.
 - **`INERTIAL_DAMPING`:** `PARTIAL` (default) and `NONE` are honoured for conduits.
 - **Conduit splitting** (`--max-segment M`, default 150 m): conduits longer than `M` become equal segments with interior volumes that have no shaft (Section 3.1). The run lists the split as a note. `--max-segment none` keeps one link per conduit.
 

@@ -51,6 +51,9 @@ struct RawSurface {
     initial_level: Option<f64>,
     /// Initial depth above every cell's bed, m (instead of a level).
     initial_depth: Option<f64>,
+    /// Initial level varying along x: `[x, level]` points, linear between, held beyond (a
+    /// dam break is two points a hair apart).
+    initial_level_x: Option<Vec<[f64; 2]>>,
     /// Initial unit discharge `[q_x, q_y]` on every face, m²/s.
     initial_unit_discharge: Option<[f64; 2]>,
 }
@@ -183,6 +186,8 @@ pub struct CoupledModel {
     pub initial_level: Option<f64>,
     /// Initial depth above each cell's bed, m.
     pub initial_depth: Option<f64>,
+    /// Initial level of each cell, m (from a profile along x).
+    pub initial_cell_level: Option<Vec<f64>>,
     /// Initial flow on each surface face (mesh faces, then boundary faces), m³/s.
     pub initial_face_q: Vec<f64>,
     /// Gravitational acceleration, m/s².
@@ -216,10 +221,10 @@ pub fn parse_coupling(json: &str) -> Result<CoupledModel, ModelError> {
     #[allow(clippy::cast_precision_loss)]
     let fits = (sf.x0 + nx as f64 * dx - sf.x1).abs() < 1e-9 * dx
         && (sf.y0 + ny as f64 * dx - sf.y1).abs() < 1e-9 * dx;
-    if !(dx > 0.0 && nx > 1 && ny > 1 && fits && sf.manning_n > 0.0) {
+    if !(dx > 0.0 && nx > 1 && ny >= 1 && fits && sf.manning_n >= 0.0) {
         return bad(
             "surface: need a positive cell size that divides the extent, ≥ 2 cells \
-                    each way, and positive Manning's n"
+                    along x, and Manning's n ≥ 0"
                 .into(),
         );
     }
@@ -351,6 +356,14 @@ pub fn parse_coupling(json: &str) -> Result<CoupledModel, ModelError> {
     ];
     let (x1, y1) = (sf.x1, sf.y1);
     for (side, spec, slope) in sides {
+        if ny == 1
+            && matches!(side, "bottom" | "top")
+            && !matches!(spec, RawBoundary::Name(n) if n == "wall")
+        {
+            return bad(format!(
+                "{side} boundary: a strip one cell wide needs walls along its sides"
+            ));
+        }
         // Edge cells, with the edge point beside each cell's centre.
         let edge: Vec<(usize, f64, f64)> = match side {
             "left" => (0..ny)
@@ -460,9 +473,36 @@ pub fn parse_coupling(json: &str) -> Result<CoupledModel, ModelError> {
     for (c, q) in edge_inflow {
         sources[nodes + c] += q;
     }
-    if sf.initial_level.is_some() && sf.initial_depth.is_some() {
-        return bad("give at most one of initial_level and initial_depth".into());
+    let given = [
+        sf.initial_level.is_some(),
+        sf.initial_depth.is_some(),
+        sf.initial_level_x.is_some(),
+    ];
+    if given.iter().filter(|&&g| g).count() > 1 {
+        return bad("give at most one of initial_level, initial_depth and initial_level_x".into());
     }
+    // A level profile along x becomes a level per cell.
+    let initial_cell_level: Option<Vec<f64>> = match &sf.initial_level_x {
+        None => None,
+        Some(points) => {
+            let p: Vec<(f64, f64)> = points.iter().map(|&[x, l]| (x, l)).collect();
+            if p.is_empty()
+                || !p.windows(2).all(|w| w[1].0 > w[0].0)
+                || p.iter().any(|q| !q.1.is_finite())
+            {
+                return bad("initial_level_x needs finite points with increasing x".into());
+            }
+            let prof = Bed::ProfileX(p);
+            Some(
+                (0..grid.cells())
+                    .map(|c| {
+                        let (x, y) = grid.centre(c % nx, c / nx);
+                        prof.at(x, y)
+                    })
+                    .collect(),
+            )
+        }
+    };
     if [sf.initial_level, sf.initial_depth]
         .iter()
         .flatten()
@@ -489,6 +529,7 @@ pub fn parse_coupling(json: &str) -> Result<CoupledModel, ModelError> {
     Ok(CoupledModel {
         initial_level,
         initial_depth,
+        initial_cell_level,
         initial_face_q,
         g,
         model,
@@ -523,13 +564,19 @@ impl CoupledModel {
     #[must_use]
     pub fn initial_state(&self) -> State {
         let mut s = self.model.initial_state();
-        s.eta.extend(self.cell_bed.iter().map(|&z| {
-            match (self.initial_level, self.initial_depth) {
-                (Some(l), _) => l.max(z),
-                (None, Some(d)) => z + d,
-                (None, None) => z,
-            }
-        }));
+        s.eta
+            .extend(self.cell_bed.iter().enumerate().map(|(c, &z)| {
+                match (
+                    self.initial_level,
+                    self.initial_depth,
+                    &self.initial_cell_level,
+                ) {
+                    (Some(l), _, _) => l.max(z),
+                    (None, Some(d), _) => z + d,
+                    (None, None, Some(levels)) => levels[c].max(z),
+                    (None, None, None) => z,
+                }
+            }));
         s.q = vec![0.0; self.model.net.links()];
         let nf0 = s.q.len() - self.initial_face_q.len();
         s.q[nf0..].copy_from_slice(&self.initial_face_q);
@@ -543,6 +590,43 @@ impl CoupledModel {
         let network = (0..self.nodes).map(v).sum();
         let surface = (self.nodes..self.model.net.volumes.len()).map(v).sum();
         (network, surface)
+    }
+
+    /// Result rows of a strip one cell wide at time `t`: per cell, depth, velocity, discharge
+    /// per metre of width (the mean of the flows across its two ends, counting an edge
+    /// inflow or a held-level face at the domain's ends) and bed.
+    #[must_use]
+    pub fn strip_rows(&self, state: &State, t: f64) -> String {
+        let net = &self.model.net;
+        let (nx, dx) = (self.grid.nx, self.grid.dx);
+        let nl0 = net.conduits.len() + net.structures.len();
+        // Flow across the west end of each cell (index i) and across the east end (i + 1).
+        let mut ends = vec![0.0_f64; nx + 1];
+        for (k, f) in net.faces.iter().enumerate() {
+            let q = state.q[nl0 + k];
+            match (f.from, f.to) {
+                (End::Volume(a), End::Volume(_)) => ends[a - self.nodes + 1] = q,
+                (End::Head(_), End::Volume(b)) => ends[b - self.nodes] = q,
+                (End::Volume(a), End::Head(_)) => ends[a - self.nodes + 1] = q,
+                (End::Head(_), End::Head(_)) => {}
+            }
+        }
+        // Edge inflows are sources on the end cells: into the first from the west, into the
+        // last from the east.
+        ends[0] += self.sources[self.nodes];
+        if nx > 1 {
+            ends[nx] -= self.sources[self.nodes + nx - 1];
+        }
+        let mut s = String::new();
+        for i in 0..nx {
+            let (x, _) = self.grid.centre(i, 0);
+            let z = self.cell_bed[i];
+            let h = (state.eta[self.nodes + i] - z).max(0.0);
+            let unit = 0.5 * (ends[i] + ends[i + 1]) / dx;
+            let u = if h > 0.0 { unit / h } else { 0.0 };
+            let _ = writeln!(s, "{t},{x},{h:.12},{u:.12},{unit:.12},{z:.12}");
+        }
+        s
     }
 
     /// Result rows at time `t` in Benchmark1D2D's contract: one per cell (`x, y, h, u, v, p,
@@ -615,6 +699,10 @@ impl CoupledModel {
     }
 }
 
+/// Header of a strip model's results (one cell wide: Benchmark1D2D's 1D contract). `Q` is
+/// the discharge per metre of width, m²/s.
+pub const STRIP_HEADER: &str = "t,x,h,u,Q,z\n";
+
 /// Header of a surface-only model's results (Benchmark1D2D's 2D contract).
 pub const SURFACE_HEADER: &str = "t,x,y,h,u,v,p,z\n";
 
@@ -649,7 +737,10 @@ pub fn simulate_coupled(
     };
     let opts = &StepOptions { g: cm.g, ..*opts };
     let surface_only = cm.nodes == 0 && cm.exchanges.is_empty();
-    let mut csv = String::from(if surface_only {
+    let strip = surface_only && cm.grid.ny == 1;
+    let mut csv = String::from(if strip {
+        STRIP_HEADER
+    } else if surface_only {
         SURFACE_HEADER
     } else {
         COUPLED_HEADER
@@ -690,7 +781,9 @@ pub fn simulate_coupled(
         if t >= next_out - 1e-9 {
             t = next_out;
             let rows = cm.rows(state, t, &sum);
-            if surface_only {
+            if strip {
+                csv.push_str(&cm.strip_rows(state, t));
+            } else if surface_only {
                 // Cells only, without the element columns.
                 for line in rows.lines().filter(|l| l.split(',').nth(2) == Some("cell")) {
                     let f: Vec<&str> = line.split(',').collect();
@@ -847,5 +940,49 @@ mod surface_tests {
         assert!(
             parse_coupling(&base.replace("LEFT", r#"{"type": "level", "level": 1.0}"#)).is_ok()
         );
+    }
+}
+
+#[cfg(test)]
+mod strip_tests {
+    use super::*;
+
+    /// A strip one cell wide: a dam break conserves its water exactly, starts from the level
+    /// profile, and writes the 1D contract.
+    #[test]
+    fn dam_break_strip_conserves_and_writes_1d_rows() {
+        let json = r#"{
+          "surface": {"x0": 0.0, "x1": 200.0, "y0": 0.0, "y1": 5.0, "cell_size": 5.0,
+                      "manning_n": 0.0, "bed": {"type": "flat", "z": 0.0},
+                      "boundaries": {"left": "wall", "right": "wall", "top": "wall",
+                                     "bottom": "wall"},
+                      "initial_level_x": [[0.0, 1.0], [100.0, 1.0], [100.000001, -1.0],
+                                          [200.0, -1.0]]},
+          "duration_s": 20, "output_interval_s": 10
+        }"#;
+        let mut cm = parse_coupling(json).expect("parses");
+        let mut st = cm.initial_state();
+        let v0: f64 = cm.stored(&st).1;
+        assert!((v0 - 100.0 * 5.0).abs() < 1e-9, "{v0}");
+        let (csv, sum) =
+            simulate_coupled(&mut cm, &mut st, 1.0, 0.9, &StepOptions::default()).expect("runs");
+        assert!(sum.mass_error < 1e-9, "{sum:?}");
+        assert!((cm.stored(&st).1 - v0).abs() < 1e-9);
+        assert!(csv.starts_with(STRIP_HEADER));
+        assert_eq!(csv.lines().count(), 1 + 2 * 40);
+        // Water has moved past the dam.
+        assert!(st.eta[25] > 0.0, "{}", st.eta[25]);
+    }
+
+    #[test]
+    fn strip_sides_must_be_walls() {
+        let json = r#"{
+          "surface": {"x0": 0.0, "x1": 20.0, "y0": 0.0, "y1": 5.0, "cell_size": 5.0,
+                      "manning_n": 0.0, "bed": {"type": "flat", "z": 0.0},
+                      "boundaries": {"left": "wall", "right": "wall", "top": {"type": "level",
+                                     "level": 1.0}, "bottom": "wall"}},
+          "duration_s": 1, "output_interval_s": 1
+        }"#;
+        assert!(parse_coupling(json).is_err());
     }
 }

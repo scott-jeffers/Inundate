@@ -192,7 +192,50 @@ Weirs, orifices, outlets, pumps and gates are links. Each is linearized at the s
 - **Pumps:** linearized on their curve. Curve types follow SWMM's types 1 to 5.
 - **Control rules:** evaluated between steps, as in SWMM. Their effect starts on the next step.
 
-The exact linearization of every structure type is a Stage 1 sub-spec, checked against EPA SWMM's formulas.
+### 6.1 Structure links (Stage 1b sub-spec, first part)
+
+A structure link from volume `l` to `r` (a volume or a fixed head) has an algebraic law `Q = f(η_l, η_r)`; it holds no momentum of its own. Each step uses the law's **tangent at time `n`**,
+
+    Q ≈ a + k (η_l − η_r),    k = the law's slope ≥ 0,  exact at the time-n levels
+
+in a **linearly implicit trapezoidal** update:
+- the volume moved over the step is `Δt (θ_j Q^{n+1} + (1 − θ_j) Q^n)`;
+- `Q^n` is the law at the time-`n` levels (a structure has no memory);
+- `Q^{n+1} = Q^n + k Δ(η_l − η_r)`.
+
+The weight is non-oscillatory: `θ_j = max(1/2, 1 − 1/z)`, with stiffness `z = k Δt (1/A_l + 1/A_r)` and `A` the storage slope of each volume end. A dry end makes `z` infinite and `θ_j = 1`. The scheme is trapezoidal, second order, while `z ≤ 2`, and tends to fully implicit as `z` grows. The trapezoidal factor `(1 − z/2)/(1 + z/2)` would turn negative, oscillating, for `z > 2`.
+
+**One-way flow.**
+- **To a fixed head:** a structure discharging to a fixed head is **clipped**, with `Q^{n+1} = max(0, Q^n + k Δη_l)`. This is convex and non-decreasing in `η_l`, so it is solved exactly inside the nested Newton. It is added to that volume's function as `θ_j Δt k · max(0, η_l − level)`, which keeps the solver's hypotheses intact. A draining tank therefore empties exactly, and never overshoots into reverse flow.
+- **Between two volumes:** a structure whose new flow comes out negative is closed, and the step is solved again (at most 8 times, reported per step).
+
+**Outlet with a power-law rating** `Q = C h^b`, `0 ≤ b ≤ 1`:
+- The head `h` is measured above the control level `z* = max(z_outlet, η_r^n)`, with `z_outlet` the upstream invert plus the outlet's offset.
+- If the downstream level controls (submerged), the law acts on the head difference.
+- The rating is regularized below `h_r = 1 mm` by the line through zero and `(h_r, C h_r^b)`. This bounds the slope `C b h^{b−1}`, which is unbounded at `h = 0` for `b < 1`, and changes the flow only for heads under a millimetre.
+- The outlet carries no reverse flow.
+
+**Pump with a head–flow curve** (SWMM type 3):
+- The curve is given as points `(H_i, Q_i)`, with `Q` not increasing in `H`, interpolated linearly and clipped at the ends.
+- Its tangent on the segment containing the time-`n` head rise is the segment itself, so the update is exact while the operating point stays on that segment.
+
+**Storage units:** prismatic storage (constant plan area) is read in Stage 1b. Functional and tabular curves come later.
+
+**Outfalls joined by a structure:** a fixed outfall holds its stage. Free and normal outfalls sit at their invert, because there is no conduit section to set a normal or critical depth from.
+
+**Evidence and rejected alternatives**, all measured on a tank draining through `Q = 0.5 h^b` (A = 100 m², h0 = 2 m, 300 s, exact solution known) and on 100 random networks of storages, outlets and pumps:
+
+| Approach | Result |
+| :--- | :--- |
+| Secant conductance `C h^{b−1}` at time `n`, fully implicit | first order, 3.6 cm at 10 s steps (gate 5 mm); unbounded `k` as `h → 0` let a 0.4 m³ residual pass the tolerance |
+| Secant, iterated to the new level (Picard), relaxed | many random networks never settled: cycling between curve segments and open/closed |
+| Exact law, trapezoidal, iterated | exact for `b = 1/2`, but a stiff tank (1 m², large outlet, 60 s steps) stayed full forever |
+| Tangent, trapezoidal, closing reversed outlets | the stiff tank again stayed full: the tangent overshot, the outlet was closed every step |
+| **Tangent, linearly implicit trapezoidal, stiffness weight, clipped outflow solved exactly** | **second order (error ratio 4.0 per halving for b = 0.5, 0.7, 1); A1D-003 within 0.16 mm at 10 s steps; the stiff tank empties in one step; every random network conservative** |
+
+Moving every structure law into the nonlinear solve, not only those that discharge to a fixed head, is the remaining improvement. It would remove the close-and-re-solve rule.
+
+Weirs, orifices, gates and the remaining pump types follow in Stage 1b, each checked against EPA SWMM's formulas.
 
 ## 7. 1D–2D coupling
 

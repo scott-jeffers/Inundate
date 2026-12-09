@@ -1,17 +1,19 @@
 //! Input and output for Inundate.
 //!
-//! Stage 1a reads the Benchmark1D2D drainage `network.json` format (junctions, outfalls,
-//! circular conduits, constant inflows), runs it, and writes results in Benchmark1D2D's
-//! results contract (`schemas/v1/results.schema.json`): CSV with `t, element_id, element_type,
-//! h, Q`, node depth and link depth and flow. Storages, outlets and pumps are Stage 1b and are
-//! refused with a clear error, never ignored.
+//! Reads the Benchmark1D2D drainage `network.json` format: junctions, prismatic storage
+//! units, outfalls, circular conduits, power-law outlets, head–flow pumps and constant
+//! inflows. Runs it, and writes results in Benchmark1D2D's results contract
+//! (`schemas/v1/results.schema.json`): CSV with `t, element_id, element_type, h, Q`. Anything
+//! else in the file is an error, never ignored.
 
 #![forbid(unsafe_code)]
 
 use inundate_geom::{Circular, Prismatic, VolumeFn};
 use inundate_hydraulics::newton::SolveError;
 use inundate_hydraulics::section::{critical_depth, normal_depth};
-use inundate_hydraulics::step::{Conduit, End, Network, State, StepOptions, stable_dt, step};
+use inundate_hydraulics::step::{
+    Conduit, End, Network, State, StepOptions, Structure, StructureKind, stable_dt, step,
+};
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -33,11 +35,11 @@ struct RawNetwork {
     #[serde(default)]
     inflows: Vec<RawInflow>,
     #[serde(default)]
-    storages: Vec<serde_json::Value>,
+    storages: Vec<RawStorage>,
     #[serde(default)]
-    outlets: Vec<serde_json::Value>,
+    outlets: Vec<RawOutlet>,
     #[serde(default)]
-    pumps: Vec<serde_json::Value>,
+    pumps: Vec<RawPump>,
     duration_s: Option<f64>,
     report_step_s: Option<f64>,
 }
@@ -79,6 +81,41 @@ struct RawConduit {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct RawStorage {
+    id: String,
+    invert: f64,
+    #[allow(dead_code)]
+    max_depth: Option<f64>,
+    #[serde(default)]
+    init_depth: f64,
+    area: f64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawOutlet {
+    id: String,
+    from: String,
+    to: String,
+    #[serde(default)]
+    offset: f64,
+    #[serde(rename = "C")]
+    c: f64,
+    exponent: f64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawPump {
+    id: String,
+    from: String,
+    to: String,
+    /// `[head, flow]` points.
+    curve: Vec<[f64; 2]>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawInflow {
     node: String,
     #[serde(rename = "Q")]
@@ -105,9 +142,11 @@ pub struct Outfall {
     pub invert: f64,
     /// Rule for its level.
     pub kind: OutfallKind,
-    /// Index of its conduit.
-    pub conduit: usize,
-    /// Whether the outfall is that conduit's `to` end (otherwise its `from` end).
+    /// Index of its link (conduits first, then structures, as in [`Network`]).
+    pub link: usize,
+    /// Whether that link is a conduit (otherwise a structure).
+    pub via_conduit: bool,
+    /// Whether the outfall is that link's `to` end (otherwise its `from` end).
     pub at_to_end: bool,
 }
 
@@ -116,12 +155,14 @@ pub struct Outfall {
 pub struct Model {
     /// The hydraulic network.
     pub net: Network,
-    /// Junction ids, in volume order.
-    pub junction_ids: Vec<String>,
-    /// Junction inverts, m.
-    pub junction_inverts: Vec<f64>,
-    /// Conduit ids, in link order.
-    pub conduit_ids: Vec<String>,
+    /// Node ids (junctions, then storage units), in volume order.
+    pub node_ids: Vec<String>,
+    /// Node inverts, m.
+    pub node_inverts: Vec<f64>,
+    /// Initial node depths, m.
+    pub node_init_depths: Vec<f64>,
+    /// Link ids (conduits, then outlets, then pumps), in link order.
+    pub link_ids: Vec<String>,
     /// Outfalls.
     pub outfalls: Vec<Outfall>,
     /// Constant point inflow per junction, m³/s.
@@ -157,34 +198,45 @@ impl std::error::Error for ModelError {}
 ///
 /// # Errors
 ///
-/// [`ModelError::Parse`] for malformed input, [`ModelError::Unsupported`] for elements Stage 1a
-/// does not model (storages, outlets, pumps) or an inconsistent network.
+/// [`ModelError::Parse`] for malformed input or unknown fields, [`ModelError::Unsupported`]
+/// for an inconsistent network or a value outside what is modelled.
 pub fn parse_network(json: &str) -> Result<Model, ModelError> {
     let raw: RawNetwork =
         serde_json::from_str(json).map_err(|e| ModelError::Parse(e.to_string()))?;
+    let bad = |m: String| Err(ModelError::Unsupported(m));
     if let Some(u) = &raw.units
         && !u.starts_with("SI")
     {
-        return Err(ModelError::Unsupported(format!(
-            "units {u:?}: only SI is read in Stage 1a"
-        )));
+        return bad(format!("units {u:?}: only SI is read"));
     }
-    for (name, v) in [
-        ("storages", &raw.storages),
-        ("outlets", &raw.outlets),
-        ("pumps", &raw.pumps),
-    ] {
-        if !v.is_empty() {
-            return Err(ModelError::Unsupported(format!("{name} are Stage 1b")));
+
+    // Nodes: junctions, then storage units, in volume order.
+    let mut node_ids: Vec<String> = Vec::new();
+    let mut node_inverts = Vec::new();
+    let mut node_init = Vec::new();
+    let mut node_area = Vec::new();
+    for j in &raw.junctions {
+        node_ids.push(j.id.clone());
+        node_inverts.push(j.invert);
+        node_init.push(0.0);
+        node_area.push(JUNCTION_AREA_M2);
+    }
+    for st in &raw.storages {
+        if !(st.area > 0.0 && st.init_depth >= 0.0) {
+            return bad(format!(
+                "storage {}: need area > 0 and init_depth ≥ 0",
+                st.id
+            ));
         }
+        node_ids.push(st.id.clone());
+        node_inverts.push(st.invert);
+        node_init.push(st.init_depth);
+        node_area.push(st.area);
     }
     let mut node_index: HashMap<&str, usize> = HashMap::new();
-    for (i, j) in raw.junctions.iter().enumerate() {
-        if node_index.insert(j.id.as_str(), i).is_some() {
-            return Err(ModelError::Unsupported(format!(
-                "duplicate junction {}",
-                j.id
-            )));
+    for (i, id) in node_ids.iter().enumerate() {
+        if node_index.insert(id.as_str(), i).is_some() {
+            return bad(format!("duplicate node {id}"));
         }
     }
     let outfall_index: HashMap<&str, usize> = raw
@@ -196,50 +248,32 @@ pub fn parse_network(json: &str) -> Result<Model, ModelError> {
     let invert_of = |name: &str| -> Option<f64> {
         node_index
             .get(name)
-            .map(|&i| raw.junctions[i].invert)
-            .or_else(|| outfall_index.get(name).map(|&i| raw.outfalls[i].invert))
+            .map(|&i| node_inverts[i])
+            .or_else(|| outfall_index.get(name).map(|&o| raw.outfalls[o].invert))
+    };
+    let end = |name: &str, link: &str| -> Result<End, ModelError> {
+        if let Some(&i) = node_index.get(name) {
+            Ok(End::Volume(i))
+        } else if let Some(&o) = outfall_index.get(name) {
+            Ok(End::Head(raw.outfalls[o].invert))
+        } else {
+            Err(ModelError::Unsupported(format!(
+                "{link} names unknown node {name}"
+            )))
+        }
     };
 
+    // Links: conduits, then outlets, then pumps.
+    let mut link_ids = Vec::new();
+    let mut link_ends: Vec<(String, String)> = Vec::new();
     let mut conduits = Vec::new();
-    let mut outfall_link: Vec<Option<(usize, bool)>> = vec![None; raw.outfalls.len()];
-    for (j, c) in raw.conduits.iter().enumerate() {
+    for c in &raw.conduits {
         if !(c.length > 0.0 && c.d > 0.0 && c.n > 0.0) {
-            return Err(ModelError::Unsupported(format!(
-                "conduit {}: need positive length, D, n",
-                c.id
-            )));
+            return bad(format!("conduit {}: need positive length, D and n", c.id));
         }
-        let end = |name: &str| -> Result<End, ModelError> {
-            if let Some(&i) = node_index.get(name) {
-                Ok(End::Volume(i))
-            } else if let Some(&o) = outfall_index.get(name) {
-                Ok(End::Head(raw.outfalls[o].invert))
-            } else {
-                Err(ModelError::Unsupported(format!(
-                    "conduit {} names unknown node {name}",
-                    c.id
-                )))
-            }
-        };
-        let (from, to) = (end(&c.from)?, end(&c.to)?);
-        if matches!((from, to), (End::Head(_), End::Head(_))) {
-            return Err(ModelError::Unsupported(format!(
-                "conduit {} joins two outfalls",
-                c.id
-            )));
-        }
-        for (name, at_to) in [(&c.from, false), (&c.to, true)] {
-            if let Some(&o) = outfall_index.get(name.as_str()) {
-                if outfall_link[o].is_some() {
-                    return Err(ModelError::Unsupported(format!(
-                        "outfall {name} has two conduits"
-                    )));
-                }
-                outfall_link[o] = Some((j, at_to));
-            }
-        }
-        let z_from = invert_of(&c.from).expect("checked above") + c.in_offset;
-        let z_to = invert_of(&c.to).expect("checked above") + c.out_offset;
+        let (from, to) = (end(&c.from, &c.id)?, end(&c.to, &c.id)?);
+        let z_from = invert_of(&c.from).expect("checked by end()") + c.in_offset;
+        let z_to = invert_of(&c.to).expect("checked by end()") + c.out_offset;
         conduits.push(Conduit {
             from,
             to,
@@ -249,43 +283,95 @@ pub fn parse_network(json: &str) -> Result<Model, ModelError> {
             z_from,
             z_to,
         });
+        link_ids.push(c.id.clone());
+        link_ends.push((c.from.clone(), c.to.clone()));
+    }
+    let mut structures = Vec::new();
+    for o in &raw.outlets {
+        let z_outlet = invert_of(&o.from).ok_or_else(|| {
+            ModelError::Unsupported(format!("outlet {} names unknown node {}", o.id, o.from))
+        })? + o.offset;
+        let st = Structure {
+            from: end(&o.from, &o.id)?,
+            to: end(&o.to, &o.id)?,
+            kind: StructureKind::Outlet {
+                z_outlet,
+                c: o.c,
+                b: o.exponent,
+            },
+        };
+        st.validate()
+            .map_err(|e| ModelError::Unsupported(format!("outlet {}: {e}", o.id)))?;
+        structures.push(st);
+        link_ids.push(o.id.clone());
+        link_ends.push((o.from.clone(), o.to.clone()));
+    }
+    for p in &raw.pumps {
+        let mut curve: Vec<(f64, f64)> = p.curve.iter().map(|&[h, q]| (h, q)).collect();
+        curve.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let st = Structure {
+            from: end(&p.from, &p.id)?,
+            to: end(&p.to, &p.id)?,
+            kind: StructureKind::Pump { curve },
+        };
+        st.validate()
+            .map_err(|e| ModelError::Unsupported(format!("pump {}: {e}", p.id)))?;
+        structures.push(st);
+        link_ids.push(p.id.clone());
+        link_ends.push((p.from.clone(), p.to.clone()));
+    }
+    for (k, (f, t)) in link_ends.iter().enumerate() {
+        if outfall_index.contains_key(f.as_str()) && outfall_index.contains_key(t.as_str()) {
+            return bad(format!("link {} joins two outfalls", link_ids[k]));
+        }
     }
 
+    // Each outfall is reached by exactly one link.
     let mut outfalls = Vec::new();
     for (o, raw_o) in raw.outfalls.iter().enumerate() {
         let kind = match (raw_o.kind.as_str(), raw_o.stage) {
             ("FIXED", Some(s)) => OutfallKind::Fixed(s),
-            ("FIXED", None) => {
-                return Err(ModelError::Unsupported(format!(
-                    "outfall {}: FIXED needs a stage",
-                    raw_o.id
-                )));
-            }
+            ("FIXED", None) => return bad(format!("outfall {}: FIXED needs a stage", raw_o.id)),
             ("NORMAL", _) => OutfallKind::Normal,
             ("FREE", _) => OutfallKind::Free,
-            (k, _) => return Err(ModelError::Unsupported(format!("outfall type {k}"))),
+            (k, _) => return bad(format!("outfall type {k}")),
         };
-        let (conduit, at_to_end) = outfall_link[o].ok_or_else(|| {
-            ModelError::Unsupported(format!("outfall {} has no conduit", raw_o.id))
-        })?;
+        let hits: Vec<(usize, bool)> = link_ends
+            .iter()
+            .enumerate()
+            .filter_map(|(k, (f, t))| {
+                if *t == raw_o.id {
+                    Some((k, true))
+                } else if *f == raw_o.id {
+                    Some((k, false))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let [(link, at_to_end)] = hits[..] else {
+            return bad(format!(
+                "outfall {} must be reached by exactly one link",
+                raw_o.id
+            ));
+        };
+        let _ = o;
         outfalls.push(Outfall {
             id: raw_o.id.clone(),
             invert: raw_o.invert,
             kind,
-            conduit,
+            link,
+            via_conduit: link < conduits.len(),
             at_to_end,
         });
     }
 
-    // Junction volumes: the shaft plus half of each attached conduit (spec 3.1).
-    let volumes = raw
-        .junctions
-        .iter()
-        .enumerate()
-        .map(|(i, jn)| {
+    // Node volumes: the shaft or storage, plus half of each attached conduit (spec 3.1).
+    let volumes = (0..node_ids.len())
+        .map(|i| {
             let mut parts = vec![VolumeFn::Prismatic(Prismatic::new(
-                jn.invert,
-                JUNCTION_AREA_M2,
+                node_inverts[i],
+                node_area[i],
             ))];
             for k in &conduits {
                 if k.from == End::Volume(i) {
@@ -303,23 +389,32 @@ pub fn parse_network(json: &str) -> Result<Model, ModelError> {
                     )));
                 }
             }
-            VolumeFn::Sum(parts)
+            if parts.len() == 1 {
+                parts.pop().expect("one part")
+            } else {
+                VolumeFn::Sum(parts)
+            }
         })
         .collect();
 
-    let mut sources = vec![0.0; raw.junctions.len()];
+    let mut sources = vec![0.0; node_ids.len()];
     for f in &raw.inflows {
-        let &i = node_index.get(f.node.as_str()).ok_or_else(|| {
-            ModelError::Unsupported(format!("inflow at unknown junction {}", f.node))
-        })?;
+        let &i = node_index
+            .get(f.node.as_str())
+            .ok_or_else(|| ModelError::Unsupported(format!("inflow at unknown node {}", f.node)))?;
         sources[i] += f.q;
     }
     let _ = raw.report_step_s;
     Ok(Model {
-        net: Network { volumes, conduits },
-        junction_ids: raw.junctions.iter().map(|j| j.id.clone()).collect(),
-        junction_inverts: raw.junctions.iter().map(|j| j.invert).collect(),
-        conduit_ids: raw.conduits.iter().map(|c| c.id.clone()).collect(),
+        net: Network {
+            volumes,
+            conduits,
+            structures,
+        },
+        node_ids,
+        node_inverts,
+        node_init_depths: node_init,
+        link_ids,
         outfalls,
         sources,
         duration_s: raw.duration_s,
@@ -327,43 +422,63 @@ pub fn parse_network(json: &str) -> Result<Model, ModelError> {
 }
 
 impl Model {
-    /// A dry start: every junction level at its invert, no flow.
+    /// The initial state: each node at its invert plus its initial depth, no flow.
     #[must_use]
-    pub fn dry_state(&self) -> State {
+    pub fn initial_state(&self) -> State {
         State {
-            eta: self.junction_inverts.clone(),
-            q: vec![0.0; self.net.conduits.len()],
+            eta: self
+                .node_inverts
+                .iter()
+                .zip(&self.node_init_depths)
+                .map(|(z, h)| z + h)
+                .collect(),
+            q: vec![0.0; self.net.links()],
         }
     }
 
-    /// Sets each outfall's level from the current flow in its conduit (explicit, lagged by
-    /// one step; exact at steady state).
+    /// Sets each outfall's level (explicit, lagged by one step; exact at steady state). A
+    /// fixed outfall holds its stage. A normal or free outfall reached by a conduit uses that
+    /// conduit's normal depth (or the lesser of normal and critical) at its current flow; one
+    /// reached by a structure sits at its invert (spec 6.1).
     pub fn update_outfalls(&mut self, state: &State, g: f64) {
         for o in &self.outfalls {
-            let k = self.net.conduits[o.conduit];
-            let q_out = if o.at_to_end {
-                state.q[o.conduit]
-            } else {
-                -state.q[o.conduit]
-            };
-            let slope = if o.at_to_end {
-                (k.z_from - k.z_to) / k.length
-            } else {
-                (k.z_to - k.z_from) / k.length
-            };
             let head = match o.kind {
                 OutfallKind::Fixed(s) => s,
-                OutfallKind::Normal => o.invert + normal_depth(k.d, k.n, slope, q_out.max(0.0)),
-                OutfallKind::Free => {
+                _ if !o.via_conduit => o.invert,
+                kind => {
+                    let k = self.net.conduits[o.link];
+                    let q_out = if o.at_to_end {
+                        state.q[o.link]
+                    } else {
+                        -state.q[o.link]
+                    };
+                    let slope = if o.at_to_end {
+                        (k.z_from - k.z_to) / k.length
+                    } else {
+                        (k.z_to - k.z_from) / k.length
+                    };
                     let q = q_out.max(0.0);
-                    o.invert + normal_depth(k.d, k.n, slope, q).min(critical_depth(k.d, q, g))
+                    let yn = normal_depth(k.d, k.n, slope, q);
+                    o.invert
+                        + if kind == OutfallKind::Free {
+                            yn.min(critical_depth(k.d, q, g))
+                        } else {
+                            yn
+                        }
                 }
             };
-            let c = &mut self.net.conduits[o.conduit];
-            if o.at_to_end {
-                c.to = End::Head(head);
+            let nc = self.net.conduits.len();
+            let ends = if o.via_conduit {
+                let c = &mut self.net.conduits[o.link];
+                (&mut c.from, &mut c.to)
             } else {
-                c.from = End::Head(head);
+                let s = &mut self.net.structures[o.link - nc];
+                (&mut s.from, &mut s.to)
+            };
+            if o.at_to_end {
+                *ends.1 = End::Head(head);
+            } else {
+                *ends.0 = End::Head(head);
             }
         }
     }
@@ -371,11 +486,18 @@ impl Model {
     /// Current level of each outfall, m.
     #[must_use]
     pub fn outfall_heads(&self) -> Vec<f64> {
+        let nc = self.net.conduits.len();
         self.outfalls
             .iter()
             .map(|o| {
-                let c = self.net.conduits[o.conduit];
-                match if o.at_to_end { c.to } else { c.from } {
+                let (from, to) = if o.via_conduit {
+                    let c = self.net.conduits[o.link];
+                    (c.from, c.to)
+                } else {
+                    let s = &self.net.structures[o.link - nc];
+                    (s.from, s.to)
+                };
+                match if o.at_to_end { to } else { from } {
                     End::Head(h) => h,
                     End::Volume(_) => unreachable!("an outfall end is a head"),
                 }
@@ -444,34 +566,37 @@ pub fn simulate(
     Ok(sum)
 }
 
-/// Results in Benchmark1D2D's contract as CSV: one row per junction, outfall and conduit.
-/// Node `h` is depth above the node's invert; a conduit's `h` is the mean of its end depths
-/// (the depth its flow area uses, spec 3.1), capped at its diameter.
+/// Results in Benchmark1D2D's contract as CSV: one row per node (junctions, storage units,
+/// outfalls) and per link (conduits, outlets, pumps). Node `h` is depth above the node's
+/// invert, never negative (an empty node's level lies below its bed). A conduit's `h` is the
+/// mean of its end depths (the depth its flow area uses, spec 3.1), capped at its diameter; a
+/// structure has no depth.
 #[must_use]
 pub fn results_csv(model: &Model, state: &State, t: f64) -> String {
     let mut s = String::from("t,element_id,element_type,h,Q\n");
-    for (i, id) in model.junction_ids.iter().enumerate() {
+    for (i, id) in model.node_ids.iter().enumerate() {
         let _ = writeln!(
             s,
             "{t},{id},node,{:.12},",
-            state.eta[i] - model.junction_inverts[i]
+            (state.eta[i] - model.node_inverts[i]).max(0.0)
         );
     }
     for (o, head) in model.outfalls.iter().zip(model.outfall_heads()) {
-        let _ = writeln!(s, "{t},{},node,{:.12},", o.id, head - o.invert);
+        let _ = writeln!(s, "{t},{},node,{:.12},", o.id, (head - o.invert).max(0.0));
     }
     let level = |e: End| match e {
         End::Volume(i) => state.eta[i],
         End::Head(h) => h,
     };
-    for (j, (id, k)) in model
-        .conduit_ids
-        .iter()
-        .zip(&model.net.conduits)
-        .enumerate()
-    {
-        let h = 0.5 * ((level(k.from) - k.z_from).max(0.0) + (level(k.to) - k.z_to).max(0.0));
-        let _ = writeln!(s, "{t},{id},link,{:.12},{:.12}", h.min(k.d), state.q[j]);
+    let nc = model.net.conduits.len();
+    for (j, id) in model.link_ids.iter().enumerate() {
+        if j < nc {
+            let k = model.net.conduits[j];
+            let h = 0.5 * ((level(k.from) - k.z_from).max(0.0) + (level(k.to) - k.z_to).max(0.0));
+            let _ = writeln!(s, "{t},{id},link,{:.12},{:.12}", h.min(k.d), state.q[j]);
+        } else {
+            let _ = writeln!(s, "{t},{id},link,,{:.12}", state.q[j]);
+        }
     }
     s
 }
@@ -492,9 +617,9 @@ mod tests {
     #[test]
     fn parses_and_runs() {
         let mut m = parse_network(TINY).expect("parses");
-        assert_eq!(m.junction_ids, ["J0"]);
+        assert_eq!(m.node_ids, ["J0"]);
         assert_eq!(m.outfalls[0].kind, OutfallKind::Fixed(1.5));
-        let mut s = m.dry_state();
+        let mut s = m.initial_state();
         let r = simulate(&mut m, &mut s, 600.0, 5.0, 0.9, &StepOptions::default()).expect("runs");
         assert!(r.mass_error < 1e-6);
         let csv = results_csv(&m, &s, 600.0);
@@ -503,10 +628,30 @@ mod tests {
     }
 
     #[test]
-    fn refuses_stage_1b_elements_and_bad_input() {
-        let with_pump = TINY.replace("\"duration_s\"", "\"pumps\": [{}], \"duration_s\"");
+    fn refuses_bad_input() {
+        // A pump whose flow rises with head is refused; an incomplete pump does not parse.
+        let rising = TINY.replace(
+            "\"duration_s\"",
+            "\"pumps\": [{\"id\": \"P\", \"from\": \"J0\", \"to\": \"J0\", \
+             \"curve\": [[1.0, 0.1], [2.0, 0.2]]}], \"duration_s\"",
+        );
         assert!(matches!(
-            parse_network(&with_pump),
+            parse_network(&rising),
+            Err(ModelError::Unsupported(_))
+        ));
+        let incomplete = TINY.replace("\"duration_s\"", "\"pumps\": [{}], \"duration_s\"");
+        assert!(matches!(
+            parse_network(&incomplete),
+            Err(ModelError::Parse(_))
+        ));
+        // A second link into the same outfall is refused.
+        let two_into_outfall = TINY.replace(
+            "\"inflows\"",
+            "\"outlets\": [{\"id\": \"W\", \"from\": \"J0\", \"to\": \"O\", \"C\": 1.0, \
+             \"exponent\": 0.5}], \"inflows\"",
+        );
+        assert!(matches!(
+            parse_network(&two_into_outfall),
             Err(ModelError::Unsupported(_))
         ));
         let unknown = TINY.replace("\"inflows\"", "\"widgets\": 1, \"inflows\"");

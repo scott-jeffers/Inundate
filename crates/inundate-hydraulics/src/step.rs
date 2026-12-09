@@ -1,8 +1,9 @@
 //! One semi-implicit time step on a volume–link network (design spec Sections 4.1–4.2).
 //!
-//! Stage 1a scope: circular conduits as links, full momentum with explicit conservative
-//! advection (the default) or local inertial, implicit friction, fixed-head boundaries and
-//! point sources. Structures and other cross-sections come in Stage 1b.
+//! Scope: circular conduits, with full momentum (explicit conservative advection, the default)
+//! or local inertial and implicit friction; power-law outlets and head–flow pumps as structure
+//! links (spec 6.1); fixed-head boundaries and point sources. Other cross-sections and
+//! structures come later in Stage 1b.
 //!
 //! Link geometry (spec 3.1): a link is dry when its upwind end is dry. Otherwise its flow area
 //! and hydraulic radius are taken at the mean of its two end depths (each end's level above
@@ -10,7 +11,7 @@
 //! `n`. These choices were measured on Benchmark1D2D A1D-005; see spec 4.3.
 
 use crate::newton::{Edge, NewtonOptions, NewtonStats, SolveError, solve};
-use inundate_geom::{VolumeFn, circle_area, circle_perimeter};
+use inundate_geom::{Prismatic, VolumeFn, circle_area, circle_perimeter};
 
 /// Standard gravity, m/s² (the value Benchmark1D2D's references use).
 pub const STANDARD_GRAVITY: f64 = 9.806_65;
@@ -43,6 +44,127 @@ pub struct Conduit {
     pub z_to: f64,
 }
 
+/// Head below which an outlet's rating `c h^b` is replaced by the line through zero and
+/// `(h_r, c h_r^b)`, m (spec 6.1). It bounds the secant conductance for `b < 1`; the flow is
+/// changed only for heads under a millimetre.
+pub const OUTLET_H_REG: f64 = 1e-3;
+
+/// A structure's discharge law (spec 6.1).
+#[derive(Debug, Clone, PartialEq)]
+pub enum StructureKind {
+    /// Power-law outlet `Q = c h^b`, `h` the head above `max(z_outlet, downstream level)`.
+    /// One-way: no reverse flow.
+    Outlet {
+        /// Control level (upstream invert plus offset), m.
+        z_outlet: f64,
+        /// Coefficient `c`, m^(3−b)/s.
+        c: f64,
+        /// Exponent `b ∈ [0, 1]`.
+        b: f64,
+    },
+    /// Head–flow pump curve: `(head rise, flow)` points, head ascending and flow not
+    /// increasing, interpolated linearly and clipped at the ends.
+    Pump {
+        /// The curve.
+        curve: Vec<(f64, f64)>,
+    },
+}
+
+/// A structure joining `from` to `to`. Positive flow runs from `from` to `to`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Structure {
+    /// Upstream end.
+    pub from: End,
+    /// Downstream end.
+    pub to: End,
+    /// Discharge law.
+    pub kind: StructureKind,
+}
+
+impl Structure {
+    /// Checks the law's parameters.
+    ///
+    /// # Errors
+    ///
+    /// A description of the first invalid parameter.
+    pub fn validate(&self) -> Result<(), String> {
+        match &self.kind {
+            StructureKind::Outlet { z_outlet, c, b } => {
+                if !(z_outlet.is_finite() && *c >= 0.0 && c.is_finite() && (0.0..=1.0).contains(b))
+                {
+                    return Err(format!(
+                        "outlet needs finite level, c ≥ 0 and 0 ≤ b ≤ 1: {self:?}"
+                    ));
+                }
+            }
+            StructureKind::Pump { curve } => {
+                if curve.is_empty() {
+                    return Err("pump curve is empty".into());
+                }
+                for w in curve.windows(2) {
+                    if !(w[1].0 > w[0].0 && w[1].1 <= w[0].1) {
+                        return Err(format!(
+                            "pump curve must have rising heads and non-increasing flows: {curve:?}"
+                        ));
+                    }
+                }
+                if curve
+                    .iter()
+                    .any(|&(h, q)| !(h.is_finite() && q.is_finite() && q >= 0.0))
+                {
+                    return Err(format!(
+                        "pump curve needs finite heads and flows ≥ 0: {curve:?}"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The tangent linearization `Q ≈ a + k (η_from − η_to)` at the given levels: exact at
+    /// those levels, with `k` the law's slope there (spec 6.1).
+    #[must_use]
+    pub fn linearize(&self, eta_from: f64, eta_to: f64) -> (f64, f64) {
+        match &self.kind {
+            StructureKind::Outlet { z_outlet, c, b } => {
+                let z_star = z_outlet.max(eta_to);
+                let h = eta_from - z_star;
+                if h <= 0.0 {
+                    return (0.0, 0.0);
+                }
+                // Secant conductance of the regularized rating: linear through zero below
+                // OUTLET_H_REG, so the conductance stays bounded as the head vanishes (spec 6.1).
+                // Tangent of the regularized rating at this head: f = c h^b for h ≥ h_r, the
+                // line through zero and (h_r, c h_r^b) below. If the downstream level controls
+                // (submerged), f depends on η_from − η_to; otherwise on η_from alone, and the
+                // fixed control level z* is folded into a.
+                let (f, df) = if h >= OUTLET_H_REG {
+                    (c * h.powf(*b), c * b * h.powf(b - 1.0))
+                } else {
+                    let k_lin = c * OUTLET_H_REG.powf(b - 1.0);
+                    (k_lin * h, k_lin)
+                };
+                (f - df * (eta_from - eta_to), df)
+            }
+            StructureKind::Pump { curve } => {
+                let rise = eta_to - eta_from;
+                let first = curve[0];
+                let last = curve[curve.len() - 1];
+                if rise <= first.0 {
+                    return (first.1, 0.0);
+                }
+                if rise >= last.0 {
+                    return (last.1, 0.0);
+                }
+                let i = curve.partition_point(|&(h, _)| h <= rise) - 1;
+                let ((h0, q0), (h1, q1)) = (curve[i], curve[i + 1]);
+                let s = (q1 - q0) / (h1 - h0);
+                (q0 - s * h0, -s)
+            }
+        }
+    }
+}
+
 /// The momentum model (spec 4.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Momentum {
@@ -63,6 +185,10 @@ pub struct StepOptions {
     pub experimental_theta: bool,
     /// Momentum model.
     pub momentum: Momentum,
+    /// Least weight of the new flow in each structure's volume transfer over a step: 1/2 is
+    /// trapezoidal (EPA SWMM averages old and new flows), 1 fully implicit. Each structure
+    /// raises it to `1 − 1/z` when stiff (spec 6.1).
+    pub structure_theta: f64,
     /// Gravity, m/s².
     pub g: f64,
     /// Nonlinear solver settings.
@@ -75,19 +201,31 @@ impl Default for StepOptions {
             theta: 1.0,
             experimental_theta: false,
             momentum: Momentum::Full,
+            structure_theta: 0.5,
             g: STANDARD_GRAVITY,
             newton: NewtonOptions::default(),
         }
     }
 }
 
-/// The network: volumes and the conduits between them.
+/// The network: volumes, and the conduits and structures between them. Links are numbered
+/// conduits first, then structures.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Network {
     /// Volume functions, one per volume.
     pub volumes: Vec<VolumeFn>,
     /// Conduits.
     pub conduits: Vec<Conduit>,
+    /// Structures.
+    pub structures: Vec<Structure>,
+}
+
+impl Network {
+    /// Number of links (conduits plus structures).
+    #[must_use]
+    pub fn links(&self) -> usize {
+        self.conduits.len() + self.structures.len()
+    }
 }
 
 /// The state at one time level.
@@ -95,7 +233,7 @@ pub struct Network {
 pub struct State {
     /// Water level of each volume, m.
     pub eta: Vec<f64>,
-    /// Flow in each conduit, m³/s, positive from `from` to `to`.
+    /// Flow in each link (conduits, then structures), m³/s, positive from `from` to `to`.
     pub q: Vec<f64>,
 }
 
@@ -112,7 +250,12 @@ pub struct StepReport {
     pub max_courant: f64,
     /// Links whose explicit flux the outflow limiter scaled down this step.
     pub limited_links: usize,
+    /// Times the step was solved again because a one-way link reversed (spec 6.1).
+    pub one_way_resolves: usize,
 }
+
+/// Re-solves allowed per step when one-way links reverse (spec 6.1).
+pub const MAX_ONE_WAY_RESOLVES: usize = 8;
 
 /// Advances `state` by `dt` seconds with point inflows `sources` (m³/s per volume).
 ///
@@ -128,7 +271,8 @@ pub fn step(
     opts: &StepOptions,
 ) -> Result<StepReport, SolveError> {
     let nv = net.volumes.len();
-    let nl = net.conduits.len();
+    let nc = net.conduits.len();
+    let nl = net.links();
     if state.eta.len() != nv || state.q.len() != nl || sources.len() != nv {
         return Err(SolveError::BadInput(
             "state, sources and network sizes disagree".into(),
@@ -144,6 +288,11 @@ pub fn step(
             "theta must be 1; theta < 1 is not yet admitted (spec 4.1)".into(),
         ));
     }
+    if !(0.5..=1.0).contains(&opts.structure_theta) {
+        return Err(SolveError::BadInput(
+            "structure_theta must be in [1/2, 1]".into(),
+        ));
+    }
     let (theta, g) = (opts.theta, opts.g);
     let level = |e: End| match e {
         End::Volume(i) => state.eta[i],
@@ -156,7 +305,15 @@ pub fn step(
     // conserved, and a volume isolated by dry links receives no explicit flux.
     let mut big_g = vec![0.0; nl];
     let mut c = vec![0.0; nl];
-    let mut q_old = vec![0.0; nl];
+    let mut q_old: Vec<f64> = vec![0.0; nl];
+    // Implicitness per link: θ for conduits, 1 for structures (spec 6.1).
+    let mut th = vec![theta; nl];
+    let ends: Vec<(End, End)> = net
+        .conduits
+        .iter()
+        .map(|k| (k.from, k.to))
+        .chain(net.structures.iter().map(|s| (s.from, s.to)))
+        .collect();
     let mut max_courant: f64 = 0.0;
     for (j, k) in net.conduits.iter().enumerate() {
         let (eta_f, eta_t) = (level(k.from), level(k.to));
@@ -186,6 +343,9 @@ pub fn step(
         }
         big_g[j] = (q - adv - g * dt * (1.0 - theta) * area / k.length * (eta_t - eta_f)) / denom;
     }
+    for st in &net.structures {
+        st.validate().map_err(SolveError::BadInput)?;
+    }
 
     // Explicit advection is stable only for |u| Δt / L ≤ 1 (spec 4.3, option 1).
     if opts.momentum == Momentum::Full && max_courant > 1.0 {
@@ -194,104 +354,260 @@ pub fn step(
         )));
     }
 
-    // Explicit-outflow limiter (spec 4.2): a volume cannot send away explicitly more than it
-    // holds at time n plus its own inflow. Each link's explicit part (G and the old flow
-    // together) is scaled by the factor of the volume it leaves; both ends see the scaled
-    // flux, so mass is conserved.
-    let explicit_of =
-        |j: usize, g: &[f64], q: &[f64]| theta * dt * g[j] + (1.0 - theta) * dt * q[j];
-    let mut out = vec![0.0; nv];
-    for (j, k) in net.conduits.iter().enumerate() {
-        let e = explicit_of(j, &big_g, &q_old);
-        match (k.from, k.to) {
-            (End::Volume(a), _) if e > 0.0 => out[a] += e,
-            (_, End::Volume(bb)) if e < 0.0 => out[bb] -= e,
-            _ => {}
-        }
-    }
-    let factor: Vec<f64> = (0..nv)
-        .map(|i| {
-            let avail = net.volumes[i].volume(state.eta[i]) + dt * sources[i].max(0.0);
-            if out[i] > avail { avail / out[i] } else { 1.0 }
-        })
-        .collect();
-    let mut limited = 0;
-    for (j, k) in net.conduits.iter().enumerate() {
-        let e = explicit_of(j, &big_g, &q_old);
-        let f = match (k.from, k.to) {
-            (End::Volume(a), _) if e > 0.0 => factor[a],
-            (_, End::Volume(bb)) if e < 0.0 => factor[bb],
-            _ => 1.0,
-        };
-        if f < 1.0 {
-            big_g[j] *= f;
-            q_old[j] *= f;
-            limited += 1;
-        }
-    }
-
-    // The water-level system V(η) + T η = b.
-    let mut b: Vec<f64> = (0..nv)
-        .map(|i| net.volumes[i].volume(state.eta[i]) + dt * sources[i])
-        .collect();
-    let mut anchors = Vec::new();
-    let mut edges = Vec::new();
-    for (j, k) in net.conduits.iter().enumerate() {
-        let w = theta * theta * dt * dt * c[j];
-        let explicit = explicit_of(j, &big_g, &q_old);
-        match (k.from, k.to) {
-            (End::Volume(a), End::Volume(bb)) => {
-                b[a] -= explicit;
-                b[bb] += explicit;
-                edges.push(Edge { a, b: bb, w });
-            }
-            (End::Volume(a), End::Head(hh)) => {
-                b[a] -= explicit;
-                anchors.push((a, w, hh));
-            }
-            (End::Head(hh), End::Volume(bb)) => {
-                b[bb] += explicit;
-                anchors.push((bb, w, hh));
-            }
-            (End::Head(_), End::Head(_)) => {
-                return Err(SolveError::BadInput(format!(
-                    "conduit {j} joins two boundaries"
-                )));
-            }
-        }
-    }
-
+    // Structures: tangent linearization at time n with the non-oscillatory weight (spec 6.1),
+    // a linearly implicit trapezoidal scheme. One pass: there is no structure iteration.
     let v_old: f64 = (0..nv).map(|i| net.volumes[i].volume(state.eta[i])).sum();
-    let mut eta = state.eta.clone();
-    let newton = solve(&net.volumes, &edges, &anchors, &b, &mut eta, &opts.newton)?;
-
-    // New flows, and the volume exchanged with boundaries.
-    let mut q_new = vec![0.0; nl];
-    let mut boundary_inflow = 0.0;
-    for (j, k) in net.conduits.iter().enumerate() {
-        let lev = |e: End| match e {
-            End::Volume(i) => eta[i],
-            End::Head(h) => h,
+    let ts = opts.structure_theta;
+    let lev = |e: End| match e {
+        End::Volume(i) => state.eta[i],
+        End::Head(h) => h,
+    };
+    for (s_idx, st) in net.structures.iter().enumerate() {
+        let j = nc + s_idx;
+        let (a, k) = st.linearize(lev(st.from), lev(st.to));
+        // A structure's flow is set by the levels (it has no memory): its old flow is its law
+        // at the old levels. One-way: never negative.
+        let q_now = (a + k * (lev(st.from) - lev(st.to))).max(0.0);
+        // Non-oscillatory weight: with stiffness z = k Δt Σ 1/A over the structure's volume
+        // ends, θ = max(structure_theta, 1 − 1/z). Trapezoidal (second order) while z ≤ 2,
+        // tending to fully implicit as z grows; fully implicit when an end is dry (A = 0).
+        let inv_area = |e: End| match e {
+            End::Volume(i) => {
+                let area = net.volumes[i].slope(lev(e));
+                if area > 0.0 {
+                    1.0 / area
+                } else {
+                    f64::INFINITY
+                }
+            }
+            End::Head(_) => 0.0,
         };
-        q_new[j] = big_g[j] - theta * dt * c[j] * (lev(k.to) - lev(k.from));
-        let moved = dt * (theta * q_new[j] + (1.0 - theta) * q_old[j]);
-        match (k.from, k.to) {
-            (End::Head(_), End::Volume(_)) => boundary_inflow += moved,
-            (End::Volume(_), End::Head(_)) => boundary_inflow -= moved,
-            _ => {}
-        }
+        let z = k * dt * (inv_area(st.from) + inv_area(st.to));
+        let theta_j = if z.is_nan() || z <= 0.0 {
+            ts
+        } else if z.is_infinite() {
+            1.0
+        } else {
+            ts.max(1.0 - 1.0 / z)
+        };
+        // Linearly implicit: Q^{n+1} = Q^n + k Δ(η_from − η_to), i.e. G = Q^n − k (η_f^n − η_t^n).
+        th[j] = theta_j;
+        big_g[j] = q_now - k * (lev(st.from) - lev(st.to));
+        c[j] = k / (theta_j * dt);
+        q_old[j] = q_now;
     }
-    let v_new: f64 = (0..nv).map(|i| net.volumes[i].volume(eta[i])).sum();
-    let mass_error = v_new - v_old - dt * sources.iter().sum::<f64>() - boundary_inflow;
-    state.eta = eta;
-    state.q = q_new;
+    let sol = solve_links(
+        net, state, sources, dt, opts, &ends, nc, &th, &big_g, &c, &q_old,
+    )?;
+    let v_new: f64 = (0..nv).map(|i| net.volumes[i].volume(sol.eta[i])).sum();
+    let mass_error = v_new - v_old - dt * sources.iter().sum::<f64>() - sol.boundary_inflow;
+    state.eta = sol.eta;
+    state.q = sol.q;
     Ok(StepReport {
-        newton,
-        boundary_inflow,
+        newton: sol.newton,
+        boundary_inflow: sol.boundary_inflow,
         mass_error,
         max_courant,
-        limited_links: limited,
+        limited_links: sol.limited,
+        one_way_resolves: sol.resolves,
     })
+}
+
+/// The outcome of one solve of the step's water-level system.
+struct Solved {
+    eta: Vec<f64>,
+    q: Vec<f64>,
+    boundary_inflow: f64,
+    newton: NewtonStats,
+    limited: usize,
+    resolves: usize,
+}
+
+/// Limits explicit outflows, assembles and solves `V(η) + T η = b` for the given per-link
+/// coefficients, and computes the new flows. One-way links that reverse are closed and the
+/// system solved again.
+#[allow(clippy::too_many_arguments)]
+fn solve_links(
+    net: &Network,
+    state: &State,
+    sources: &[f64],
+    dt: f64,
+    opts: &StepOptions,
+    ends: &[(End, End)],
+    nc: usize,
+    th: &[f64],
+    big_g: &[f64],
+    c: &[f64],
+    q_old: &[f64],
+) -> Result<Solved, SolveError> {
+    // One-way links (outlets and pumps, spec 6.1) whose new flow comes out negative are closed
+    // and the step is solved again, at most MAX_ONE_WAY_RESOLVES times.
+    let (nv, nl) = (net.volumes.len(), ends.len());
+    let mut closed = vec![false; nl];
+    let mut resolves = 0;
+    loop {
+        let mut big_g = big_g.to_vec();
+        let mut c = c.to_vec();
+        let mut q_old = q_old.to_vec();
+        for j in (0..nl).filter(|&j| closed[j]) {
+            big_g[j] = 0.0;
+            c[j] = 0.0;
+            q_old[j] = 0.0;
+        }
+
+        // Explicit-outflow limiter (spec 4.2): a volume cannot send away explicitly more than
+        // it holds at time n plus its own inflow. Each link's explicit part (G and the old flow
+        // together) is scaled by the factor of the volume it leaves; both ends see the scaled
+        // flux, so mass is conserved.
+        // A structure from a volume to a fixed head with k > 0 is "clipped": its new flow
+        // max(0, G + k (η_from − H)) is solved exactly inside the nested Newton as a convex
+        // term of its volume (spec 6.1), so only its (1 − θ) old-flow part is explicit.
+        let clipped: Vec<bool> = (0..nl)
+            .map(|j| j >= nc && c[j] > 0.0 && matches!(ends[j], (End::Volume(_), End::Head(_))))
+            .collect();
+        let explicit_of = |j: usize, g: &[f64], q: &[f64]| {
+            let implicit_part = if clipped[j] { 0.0 } else { th[j] * dt * g[j] };
+            implicit_part + (1.0 - th[j]) * dt * q[j]
+        };
+        let mut out = vec![0.0; nv];
+        for (j, &(from, to)) in ends.iter().enumerate() {
+            let e = explicit_of(j, &big_g, &q_old);
+            match (from, to) {
+                (End::Volume(a), _) if e > 0.0 => out[a] += e,
+                (_, End::Volume(bb)) if e < 0.0 => out[bb] -= e,
+                _ => {}
+            }
+        }
+        let factor: Vec<f64> = (0..nv)
+            .map(|i| {
+                let avail = net.volumes[i].volume(state.eta[i]) + dt * sources[i].max(0.0);
+                if out[i] > avail { avail / out[i] } else { 1.0 }
+            })
+            .collect();
+        let mut limited = 0;
+        for (j, &(from, to)) in ends.iter().enumerate() {
+            let e = explicit_of(j, &big_g, &q_old);
+            let f = match (from, to) {
+                (End::Volume(a), _) if e > 0.0 => factor[a],
+                (_, End::Volume(bb)) if e < 0.0 => factor[bb],
+                _ => 1.0,
+            };
+            if f < 1.0 {
+                if !clipped[j] {
+                    big_g[j] *= f;
+                }
+                q_old[j] *= f;
+                limited += 1;
+            }
+        }
+
+        // The water-level system V(η) + T η = b.
+        let mut b: Vec<f64> = (0..nv)
+            .map(|i| net.volumes[i].volume(state.eta[i]) + dt * sources[i])
+            .collect();
+        let mut anchors = Vec::new();
+        let mut edges = Vec::new();
+        let mut extra: Vec<Vec<VolumeFn>> = vec![Vec::new(); nv];
+        for (j, &(from, to)) in ends.iter().enumerate() {
+            let w = th[j] * th[j] * dt * dt * c[j];
+            let explicit = explicit_of(j, &big_g, &q_old);
+            match (from, to) {
+                (End::Volume(a), End::Volume(bb)) => {
+                    b[a] -= explicit;
+                    b[bb] += explicit;
+                    edges.push(Edge { a, b: bb, w });
+                }
+                (End::Volume(a), End::Head(hh)) => {
+                    b[a] -= explicit;
+                    if clipped[j] {
+                        // θ Δt max(0, G + k (η − H)) = w max(0, η − level), w = θ Δt k.
+                        let k = c[j] * th[j] * dt;
+                        let level = hh - big_g[j] / k;
+                        extra[a].push(VolumeFn::Prismatic(Prismatic::new(level, th[j] * dt * k)));
+                    } else {
+                        anchors.push((a, w, hh));
+                    }
+                }
+                (End::Head(hh), End::Volume(bb)) => {
+                    b[bb] += explicit;
+                    anchors.push((bb, w, hh));
+                }
+                (End::Head(_), End::Head(_)) => {
+                    return Err(SolveError::BadInput(format!(
+                        "link {j} joins two boundaries"
+                    )));
+                }
+            }
+        }
+
+        let mut eta = state.eta.clone();
+        // Volumes with clipped outflows solve with their outflow term added (spec 6.1); the
+        // mass account below uses the real volumes.
+        let augmented: Vec<VolumeFn>;
+        let volumes: &[VolumeFn] = if extra.iter().all(Vec::is_empty) {
+            &net.volumes
+        } else {
+            augmented = net
+                .volumes
+                .iter()
+                .zip(extra)
+                .map(|(v, x)| {
+                    if x.is_empty() {
+                        v.clone()
+                    } else {
+                        VolumeFn::Sum(std::iter::once(v.clone()).chain(x).collect())
+                    }
+                })
+                .collect();
+            &augmented
+        };
+        let newton = solve(volumes, &edges, &anchors, &b, &mut eta, &opts.newton)?;
+
+        // New flows, and the volume exchanged with boundaries.
+        let mut q_new = vec![0.0; nl];
+        let mut boundary_inflow = 0.0;
+        for (j, &(from, to)) in ends.iter().enumerate() {
+            let lev = |e: End| match e {
+                End::Volume(i) => eta[i],
+                End::Head(h) => h,
+            };
+            q_new[j] = big_g[j] - th[j] * dt * c[j] * (lev(to) - lev(from));
+            if clipped[j] {
+                q_new[j] = q_new[j].max(0.0);
+            }
+            let moved = dt * (th[j] * q_new[j] + (1.0 - th[j]) * q_old[j]);
+            match (from, to) {
+                (End::Head(_), End::Volume(_)) => boundary_inflow += moved,
+                (End::Volume(_), End::Head(_)) => boundary_inflow -= moved,
+                _ => {}
+            }
+        }
+
+        let reversed: Vec<usize> = (nc..nl)
+            .filter(|&j| !closed[j] && !clipped[j] && q_new[j] < -1e-12)
+            .collect();
+        if !reversed.is_empty() {
+            if resolves == MAX_ONE_WAY_RESOLVES {
+                return Err(SolveError::BadInput(format!(
+                    "one-way links {reversed:?} still reverse after {resolves} re-solves"
+                )));
+            }
+            for j in reversed {
+                closed[j] = true;
+            }
+            resolves += 1;
+            continue;
+        }
+
+        return Ok(Solved {
+            eta,
+            q: q_new,
+            boundary_inflow,
+            newton,
+            limited,
+            resolves,
+        });
+    }
 }
 
 /// Free-surface width of a circular section at depth `h`; zero when dry or full.

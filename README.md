@@ -2,7 +2,14 @@
 
 **An open, fast, verified engine for urban drainage and flood modelling: pipe networks (1D) and overland flow (2D) solved together.**
 
-> **Status: Stage 1a under review.** The hydraulic core exists: volume functions, the nested Newton water-level solver, and a semi-implicit time step for pipe networks. It also reads Benchmark1D2D drainage networks. It passes Benchmark1D2D A1D-001, A1D-002 and A1D-005 on Benchmark1D2D's own scorer ([results](docs/results/stage1a-benchmark1d2d.md)). Structures, storage units, 2D, hydrology and SWMM `.inp` input are not built yet. **Nothing here is ready for engineering use.**
+> **Status: Stage 1a under review.** The hydraulic core exists:
+> - volume functions and the nested Newton water-level solver;
+> - a semi-implicit time step for pipe networks, with circular conduits, prismatic storage units, power-law outlets and head–flow pumps;
+> - a reader for Benchmark1D2D drainage networks.
+>
+> It passes all five Benchmark1D2D drainage cases (A1D-001 to A1D-005) on Benchmark1D2D's own scorer ([results](docs/results/stage1a-benchmark1d2d.md)).
+>
+> Not built yet: other cross-sections, weirs and orifices, 2D, hydrology and SWMM `.inp` input. **Nothing here is ready for engineering use.**
 
 ## Aims
 

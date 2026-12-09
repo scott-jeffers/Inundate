@@ -52,7 +52,11 @@ fn random_network(rng: &mut Rng, n: usize) -> Network {
             junction(inverts[i], rng.range(0.8, 3.0), &attached)
         })
         .collect();
-    Network { volumes, conduits }
+    Network {
+        volumes,
+        conduits,
+        structures: Vec::new(),
+    }
 }
 
 #[test]
@@ -371,7 +375,11 @@ fn a1d001_normal_depth_by_time_stepping() {
                 junction(inverts[i], 1.167, &att)
             })
             .collect();
-        let net = Network { volumes, conduits };
+        let net = Network {
+            volumes,
+            conduits,
+            structures: Vec::new(),
+        };
         let mut src = vec![0.0; 10];
         src[0] = qin;
         let mut s = State {
@@ -443,7 +451,11 @@ fn a1d002_surcharged_grade_line_by_time_stepping() {
             junction(inverts[i], 1.167, &att)
         })
         .collect();
-    let net = Network { volumes, conduits };
+    let net = Network {
+        volumes,
+        conduits,
+        structures: Vec::new(),
+    };
     let mut src = vec![0.0; 5];
     src[0] = qin;
     let mut s = State {
@@ -529,7 +541,11 @@ fn a1d005_backwater_through_manholes() {
             junction(inverts[i], 1.167, &att)
         })
         .collect();
-    let net = Network { volumes, conduits };
+    let net = Network {
+        volumes,
+        conduits,
+        structures: Vec::new(),
+    };
     let mut src = vec![0.0; 20];
     src[0] = qin;
     let mut s = State {

@@ -69,7 +69,7 @@ fn run(a: &Args) -> Result<(), String> {
         },
         ..StepOptions::default()
     };
-    let mut state = model.dry_state();
+    let mut state = model.initial_state();
     let sum = simulate(&mut model, &mut state, duration, a.dt_max, a.courant, &opts)
         .map_err(|e| e.to_string())?;
     eprintln!(

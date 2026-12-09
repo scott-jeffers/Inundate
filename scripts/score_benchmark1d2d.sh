@@ -13,6 +13,8 @@ VERSION=$(git rev-parse --short HEAD)
 cases=(
   "A1D-001 track_a/1d_drainage/A1D-001_circular_pipe_normal_depth"
   "A1D-002 track_a/1d_drainage/A1D-002_surcharged_pipe_grade_line"
+  "A1D-003 track_a/1d_drainage/A1D-003_storage_power_law_outlet"
+  "A1D-004 track_a/1d_drainage/A1D-004_pump_on_its_curve"
   "A1D-005 track_a/1d_drainage/A1D-005_backwater_through_manholes"
 )
 echo "inundate $(git rev-parse --short HEAD), benchmark1d2d $(git -C "$BENCH" rev-parse --short HEAD)"

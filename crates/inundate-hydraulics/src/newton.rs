@@ -105,6 +105,9 @@ impl std::fmt::Display for SolveError {
 
 impl std::error::Error for SolveError {}
 
+/// How far above its bed each volume's inner iteration starts, m.
+const START_ABOVE_BED: f64 = 1e-6;
+
 /// Relative slack when judging monotonicity, to ignore round-off.
 const MONO_SLACK: f64 = 1e-9;
 
@@ -198,16 +201,60 @@ pub fn solve(
             let v = e.w * (x[e.a] - x[e.b]);
             f[e.a] += v;
             f[e.b] -= v;
-            let m = v.abs() + e.w * (x[e.a].abs() + x[e.b].abs());
+            // Rounding of the difference is a few ulps of w |y|; 1e-2 · rtol (1e-12) gives about
+            // 45 ulps of headroom without letting a very large w inflate the tolerance.
+            let m = v.abs() + 1e-2 * e.w * (x[e.a].abs() + x[e.b].abs());
             mag[e.a] += m;
             mag[e.b] += m;
         }
         for &(i, w, head) in anchors {
             let v = w * (x[i] - (head - datum));
             f[i] += v;
-            mag[i] += v.abs() + w * (x[i].abs() + (head - datum).abs());
+            mag[i] += v.abs() + 1e-2 * w * (x[i].abs() + (head - datum).abs());
         }
     };
+
+    // Connected groups without a boundary and without water: the exact solution is a common
+    // level at or below the group's lowest bed (V = 0 and T η = 0), provided every b_i is 0
+    // there. Such groups are taken out of the iteration, whose matrix would be singular on
+    // them (all storage slopes zero).
+    let group = components(n, edges);
+    let mut grp_anchored = vec![false; n];
+    let mut grp_water = vec![0.0; n];
+    let mut grp_scale = vec![0.0; n];
+    let mut grp_bottom = vec![f64::INFINITY; n];
+    for &(i, w, _) in anchors {
+        if w > 0.0 {
+            grp_anchored[group[i]] = true;
+        }
+    }
+    for i in (0..n).filter(|&i| connected[i]) {
+        let g = group[i];
+        grp_water[g] += b[i];
+        grp_scale[g] += b[i].abs();
+        grp_bottom[g] = grp_bottom[g].min(bottom(i));
+    }
+    let empty: Vec<usize> = (0..n)
+        .filter(|&i| {
+            let g = group[i];
+            connected[i]
+                && !grp_anchored[g]
+                && grp_water[g].abs() <= opts.atol + opts.rtol * grp_scale[g]
+        })
+        .collect();
+    for i in empty {
+        if b[i].abs() > opts.atol + opts.rtol * grp_scale[group[i]] {
+            for x in eta.iter_mut() {
+                *x += datum; // back to absolute levels before reporting the error
+            }
+            return Err(SolveError::Infeasible {
+                index: i,
+                target: b[i],
+            });
+        }
+        eta[i] = grp_bottom[group[i]];
+        connected[i] = false; // solved; excluded from the iteration below
+    }
 
     let start: Vec<f64> = eta.to_vec();
     let all_convex = volumes.iter().all(VolumeFn::is_convex);
@@ -239,7 +286,19 @@ pub fn solve(
         let qm: Vec<f64> = (0..n).map(|i| q_slope(i, eta_m[i])).collect();
         let big_qm: Vec<f64> = (0..n).map(|i| big_q(i, eta_m[i])).collect();
         // Step 3: Newton on the convex inner problem, from at or above eta^m.
-        let mut x: Vec<f64> = (0..n).map(|i| eta_m[i].max(start[i])).collect();
+        // Strictly above each bed (by START_ABOVE_BED, which survives rounding through the
+        // datum), so every storage slope in a group holding water is positive at the first step
+        // and the matrix is non-singular. Newton's first step lands at or above the solution
+        // from any start, so the offset does not matter.
+        let mut x: Vec<f64> = (0..n)
+            .map(|i| {
+                if connected[i] {
+                    eta_m[i].max(start[i]).max(bottom(i) + START_ABOVE_BED)
+                } else {
+                    start[i]
+                }
+            })
+            .collect();
         let mut steps = 0;
         let mut last_cg = 0.0;
         loop {
@@ -368,6 +427,26 @@ fn solve_scalar(v: &VolumeFn, target: f64, eta0: f64, tol: f64) -> Option<f64> {
         }
     }
     Some(hi)
+}
+
+/// Connected components of the graph of conducting links (union–find); isolated volumes are
+/// their own component.
+fn components(n: usize, edges: &[Edge]) -> Vec<usize> {
+    let mut parent: Vec<usize> = (0..n).collect();
+    fn find(p: &mut [usize], mut i: usize) -> usize {
+        while p[i] != i {
+            p[i] = p[p[i]];
+            i = p[i];
+        }
+        i
+    }
+    for e in edges.iter().filter(|e| e.w > 0.0) {
+        let (a, b) = (find(&mut parent, e.a), find(&mut parent, e.b));
+        if a != b {
+            parent[a] = b;
+        }
+    }
+    (0..n).map(|i| find(&mut parent, i)).collect()
 }
 
 /// Writes the iterate back as absolute levels.

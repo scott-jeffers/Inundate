@@ -30,3 +30,5 @@ The first version updated `Q` by `A` times the velocity form, which drops `u ∂
 | the same with advection off at Froude ≥ 1 | 9.2e-6 m | 0.60 |
 
 What is left between 0.60 and 0.90 is advection on the shoreline films (above 1 mm, at Froude ≥ 1) together with the energy branch; neither alone explains it. Next: S–D's own flooding and drying treatment of the films, then re-run all eight 2D cases.
+
+The Q-consistent version on the other cases: A1F-040 passes (L1 0.48 mm, order 0.98); A12-011 and A12-012 pass unchanged; A1F-010 still fails (front 249 m behind); **A12-010 fails again** (street depth +7.1 mm, gate 3 mm), as plain undamped advection did. The first version passed A12-010 only because dropping `u Δq̄` acted as damping. So every consistent undamped form tried so far lets the sheet flow below the surcharging manhole oscillate near Froude 1: that interaction (a point source feeding a near-critical sheet, explicit advection) is the thing to understand next.

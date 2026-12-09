@@ -162,6 +162,9 @@ pub enum Outside {
     Zero,
 }
 
+/// A conduit end this far above an outfall's invert or more is offset from it, m.
+const OFFSET_TOL: f64 = 1e-9;
+
 /// How an outfall sets its level.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum OutfallKind {
@@ -661,8 +664,9 @@ impl Model {
 
     /// Sets each outfall's level (explicit, lagged by one step; exact at steady state). A
     /// fixed outfall holds its stage. A normal or free outfall reached by a conduit uses that
-    /// conduit's normal depth (or the lesser of normal and critical) at its current flow; one
-    /// reached by a structure sits at its invert (spec 6.1).
+    /// conduit's normal depth (or the lesser of normal and critical) at its current flow,
+    /// unless the conduit enters above the outfall's invert, as in EPA SWMM; then, and when
+    /// reached by a structure, it sits at its invert (spec 6.1, 8).
     pub fn update_outfalls(&mut self, state: &State, g: f64) {
         for o in &self.outfalls {
             let head = match o.kind {
@@ -680,14 +684,22 @@ impl Model {
                     } else {
                         (k.z_to - k.z_from) / k.length
                     };
-                    let q = q_out.max(0.0);
-                    let yn = normal_depth(&k.section, k.n, slope, q);
-                    o.invert
-                        + if kind == OutfallKind::Free {
-                            yn.min(critical_depth(&k.section, q, g))
-                        } else {
-                            yn
-                        }
+                    // EPA SWMM (node.c, outfall_setOutletDepth): a conduit entering above
+                    // the outfall's invert discharges freely, and the outfall sits at its
+                    // invert.
+                    let z_end = if o.at_to_end { k.z_to } else { k.z_from };
+                    if z_end > o.invert + OFFSET_TOL {
+                        o.invert
+                    } else {
+                        let q = q_out.max(0.0);
+                        let yn = normal_depth(&k.section, k.n, slope, q);
+                        o.invert
+                            + if kind == OutfallKind::Free {
+                                yn.min(critical_depth(&k.section, q, g))
+                            } else {
+                                yn
+                            }
+                    }
                 }
             };
             let nc = self.net.conduits.len();

@@ -159,6 +159,19 @@ pub fn parse_inp(text: &str, max_segment: Option<f64>) -> Result<InpModel, Model
             .flat_map(|(_, rows)| rows.clone())
             .collect()
     };
+    // A section's rows, each with at least `min` fields (EPA SWMM's own minimums, ERR_ITEMS:
+    // junc_readParams 2, outfall_readParams 3, link_readXsectParams 6 for the standard
+    // shapes, conduit_readParams 7, inflow_readExtInflow 3). Shorter lines are errors.
+    let rows = |name: &str, min: usize| -> Result<Vec<Vec<String>>, ModelError> {
+        let rs = get(name);
+        if let Some(r) = rs.iter().find(|r| r.len() < min) {
+            return Err(parse(format!(
+                "[{name}] line needs at least {min} fields: {}",
+                r.join(" ")
+            )));
+        }
+        Ok(rs)
+    };
     for (name, _) in &sections {
         let known = INERT.contains(&name.as_str())
             || [
@@ -316,7 +329,7 @@ pub fn parse_inp(text: &str, max_segment: Option<f64>) -> Result<InpModel, Model
         sur_depth: f64,
     }
     let mut js = Vec::new();
-    for r in get("JUNCTIONS") {
+    for r in rows("JUNCTIONS", 2)? {
         let init = opt_num(&r, 3).unwrap_or(0.0);
         if init != 0.0 {
             return Err(bad(format!(
@@ -332,7 +345,7 @@ pub fn parse_inp(text: &str, max_segment: Option<f64>) -> Result<InpModel, Model
         });
     }
     let mut outfalls = Vec::new();
-    for r in get("OUTFALLS") {
+    for r in rows("OUTFALLS", 3)? {
         let kind = r.get(2).map(|k| k.to_ascii_uppercase()).unwrap_or_default();
         let (stage, gated_at) = match kind.as_str() {
             "FREE" | "NORMAL" => (None, 3),
@@ -366,7 +379,7 @@ pub fn parse_inp(text: &str, max_segment: Option<f64>) -> Result<InpModel, Model
 
     // Cross-sections.
     let mut xsec: HashMap<String, Section> = HashMap::new();
-    for r in get("XSECTIONS") {
+    for r in rows("XSECTIONS", 6)? {
         let shape = r[1].to_ascii_uppercase();
         let g: Vec<f64> = (2..6).map(|i| opt_num(&r, i).unwrap_or(0.0)).collect();
         if opt_num(&r, 6).is_some_and(|b| b != 1.0) {
@@ -404,7 +417,7 @@ pub fn parse_inp(text: &str, max_segment: Option<f64>) -> Result<InpModel, Model
         xsec.insert(r[0].clone(), sec);
     }
     let mut conduits = Vec::new();
-    for r in get("CONDUITS") {
+    for r in rows("CONDUITS", 7)? {
         let id = r[0].clone();
         let section = *xsec
             .get(&id)
@@ -476,7 +489,7 @@ pub fn parse_inp(text: &str, max_segment: Option<f64>) -> Result<InpModel, Model
         series.entry(r[0].clone()).or_default().push((t, v));
     }
     let mut inflows = Vec::new();
-    for r in get("INFLOWS") {
+    for r in rows("INFLOWS", 3)? {
         if !r[1].eq_ignore_ascii_case("FLOW") {
             return Err(bad(format!(
                 "inflow of {} is not supported (water quality)",
@@ -792,6 +805,54 @@ J1 0 0
         // Over the run: 2 · (½ · 5 · 1800 + 5 · 1800) + 1 · 10,800 = 37,800 cfs·s.
         let total = 10_800.0 * q(0.0, 10_800.0);
         assert!((total - 37_800.0).abs() < 1e-8, "{total}");
+    }
+
+    /// Issue #19: a short line is an error, never a panic.
+    #[test]
+    fn short_lines_are_errors_not_panics() {
+        for (from, to) in [
+            ("J2 99 10 0 0 0", "J2"),
+            ("O1 98 FREE NO", "O1 98"),
+            ("C1 CIRCULAR 2 0 0 0 1", "C1"),
+            ("C1 CIRCULAR 2 0 0 0 1", "C1 CIRCULAR 2"),
+            ("C1 J1 J2 500 0.013 0 0 0 0", "C1 J1"),
+            ("J1 FLOW TS FLOW 1.0 2.0 1.0", "J1"),
+            ("J1 FLOW TS FLOW 1.0 2.0 1.0", "J1 FLOW"),
+        ] {
+            let text = TWO_PIPES.replace(from, to);
+            let r = std::panic::catch_unwind(|| parse_inp(&text, None));
+            assert!(
+                matches!(r, Ok(Err(ModelError::Parse(_)))),
+                "{to}: {:?}",
+                r.map(|x| x.map(|_| ()))
+            );
+        }
+    }
+
+    /// Issue #19: EPA SWMM (node.c, outfall_setOutletDepth) puts a FREE or NORMAL outfall at
+    /// its invert when the conduit enters above it; only a flush conduit gets min(normal,
+    /// critical) depth (or normal depth).
+    #[test]
+    fn outfall_below_an_offset_conduit_sits_at_its_invert() {
+        for (offset, kind) in [(0.0, "FREE"), (0.5, "FREE"), (0.5, "NORMAL")] {
+            let text = TWO_PIPES
+                .replace(
+                    "C2 J2 O1 500 0.015 0 0 0 0",
+                    &format!("C2 J2 O1 500 0.015 0 {offset} 0 0"),
+                )
+                .replace("O1 98 FREE NO", &format!("O1 98 {kind} NO"));
+            let mut im = parse_inp(&text, None).expect("parses");
+            let mut s = im.model.initial_state();
+            simulate_inp(&mut im, &mut s, 20.0, 0.9).expect("runs");
+            let head = im.model.outfall_heads()[0];
+            let invert = 98.0 * FT;
+            assert!(s.q[1] > 0.1, "C2 carries flow: {:?}", s.q);
+            if offset > 0.0 {
+                assert_eq!(head, invert, "{kind} offset {offset}");
+            } else {
+                assert!(head > invert + 0.01, "flush: {head} vs {invert}");
+            }
+        }
     }
 
     #[test]

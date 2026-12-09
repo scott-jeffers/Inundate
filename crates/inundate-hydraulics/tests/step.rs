@@ -3,8 +3,9 @@
 //! normal depths reached by time-stepping to steady state.
 
 use inundate_geom::{Circular, Prismatic, Section, VolumeFn, circle_area, circle_perimeter};
+use inundate_hydraulics::section::{critical_depth, normal_depth as section_normal_depth};
 use inundate_hydraulics::step::{
-    Conduit, End, Momentum, Network, State, StepOptions, advance, stable_dt, step,
+    Conduit, ConduitAdvection, End, Momentum, Network, State, StepOptions, advance, stable_dt, step,
 };
 use inundate_testkit::Rng;
 
@@ -605,37 +606,49 @@ fn a1d005_backwater_through_manholes() {
     };
     let mut src = vec![0.0; 20];
     src[0] = qin;
-    let mut s = State {
-        eta: inverts.iter().map(|z| z + 0.7).collect(),
-        q: vec![0.0; 20],
-        face_area: Vec::new(),
-        conduit_area: Vec::new(),
-    };
-    for _ in 0..4000 {
-        let before = s.eta.clone();
-        advance(&net, &mut s, &src, 50.0, 5.0, 0.9, &StepOptions::default()).expect("advances");
-        let change = s
-            .eta
-            .iter()
-            .zip(&before)
-            .fold(0.0_f64, |m, (a, b)| m.max((a - b).abs()));
-        if change < 1e-12 {
-            break;
+    // Measured 0.30 mm with the end-area form of Stage 1a and 0.59 mm with the upwind form of
+    // Stage 1b, which takes each node's momentum flux from the conduit upstream of it, half a
+    // segment back (first order); the case README expects a link-node model within a few
+    // millimetres (docs/results/stage1b-conduit-upwind.md).
+    for (advection, bound) in [
+        (ConduitAdvection::EndAreas, 0.5e-3),
+        (ConduitAdvection::Upwind, 0.6e-3),
+    ] {
+        let opts = StepOptions {
+            conduit_advection: advection,
+            ..StepOptions::default()
+        };
+        let mut s = State {
+            eta: inverts.iter().map(|z| z + 0.7).collect(),
+            q: vec![0.0; 20],
+            face_area: Vec::new(),
+            conduit_area: Vec::new(),
+        };
+        for _ in 0..4000 {
+            let before = s.eta.clone();
+            advance(&net, &mut s, &src, 50.0, 5.0, 0.9, &opts).expect("advances");
+            let change = s
+                .eta
+                .iter()
+                .zip(&before)
+                .fold(0.0_f64, |m, (a, b)| m.max((a - b).abs()));
+            if change < 1e-12 {
+                break;
+            }
         }
-    }
-    let worst = (0..20).fold(0.0_f64, |m, i| {
-        m.max((s.eta[i] - inverts[i] - reference[i]).abs())
-    });
-    // Measured 0.30 mm; the case README expects a link-node model within a few millimetres.
-    assert!(
-        worst < 0.5e-3,
-        "worst manhole depth error {:.3} mm",
-        1000.0 * worst
-    );
-    // Steady state is declared when levels change by under 1e-12 m per 50 s; flows are then
-    // settled to about 1e-9 m³/s.
-    for q in &s.q {
-        assert!((q - qin).abs() < 1e-8, "flow {q}");
+        let worst = (0..20).fold(0.0_f64, |m, i| {
+            m.max((s.eta[i] - inverts[i] - reference[i]).abs())
+        });
+        assert!(
+            worst < bound,
+            "{advection:?}: worst manhole depth error {:.3} mm",
+            1000.0 * worst
+        );
+        // Steady state is declared when levels change by under 1e-12 m per 50 s; flows are then
+        // settled to about 1e-9 m³/s.
+        for q in &s.q {
+            assert!((q - qin).abs() < 1e-8, "flow {q}");
+        }
     }
 }
 
@@ -890,4 +903,100 @@ fn swmm_end_conditions_hold_an_offset_end_at_critical_depth() {
     // DN_DRY: upstream head (0.3 m) below the downstream invert (0.5 m), downstream end dry.
     let adverse = net(0.5, -1.0, 0.0);
     assert_eq!(run(&adverse, [0.3, -0.9], 0.1), 0.0);
+}
+
+/// Conduit advection on a chain of segments (spec 4.3): EXTRAN Example 1's outfall channel
+/// (conduit 1030: triangular, 3:1 sides, 4500 ft at a 0.26 % slope, n = 0.016) in ten
+/// segments, carrying a steady 122 cfs to a free outfall (held at critical depth), from
+/// normal depth everywhere. The flow is subcritical (Froude 0.85 at normal depth), and its
+/// steady state is normal depth upstream with a drawdown to critical depth at the outfall.
+/// - Upwinded node fluxes reach that steady state, at normal depth upstream.
+/// - The Stage 1a end-area form, a centred difference along the chain, without damping
+///   (`INERTIAL_DAMPING NONE`, as in EXTRAN), does not: the flow oscillates
+///   (`docs/results/stage1b-conduit-upwind.md`).
+#[test]
+fn upwinded_conduit_advection_keeps_a_near_critical_chain_steady() {
+    let ft = 0.3048;
+    let section = Section::Trapezoid {
+        bottom: 0.0,
+        left: 3.0,
+        right: 3.0,
+        depth: 9.0 * ft,
+        closed: false,
+    };
+    let (segments, length, n) = (10, 4500.0 * ft, 0.016);
+    let drop = 11.7 * ft;
+    let q_in = 122.0 * ft * ft * ft;
+    let seg = length / segments as f64;
+    let slope = drop / length;
+    let yn = section_normal_depth(&section, n, slope, q_in);
+    let yc = critical_depth(&section, q_in, 9.80665);
+    let z = |i: usize| drop * (1.0 - i as f64 / segments as f64);
+    let shaft = 12.557 * ft * ft;
+    let volumes: Vec<VolumeFn> = (0..segments)
+        .map(|i| {
+            let mut parts = vec![section.volume_fn(z(i), 0.5 * seg)];
+            if i == 0 {
+                parts.push(VolumeFn::Prismatic(Prismatic::new(z(0), shaft)));
+            } else {
+                parts.push(section.volume_fn(z(i), 0.5 * seg));
+            }
+            VolumeFn::Sum(parts)
+        })
+        .collect();
+    let conduits = (0..segments)
+        .map(|i| Conduit {
+            from: End::Volume(i),
+            to: if i + 1 < segments {
+                End::Volume(i + 1)
+            } else {
+                End::Head(yc) // a free outfall: critical depth
+            },
+            section,
+            length: seg,
+            n,
+            z_from: z(i),
+            z_to: z(i + 1),
+            flap_gate: false,
+            closed: false,
+        })
+        .collect();
+    let net = Network {
+        volumes,
+        conduits,
+        structures: Vec::new(),
+        faces: Vec::new(),
+    };
+    let mut sources = vec![0.0; segments];
+    sources[0] = q_in;
+    let run = |scheme| {
+        let opts = StepOptions {
+            conduit_advection: scheme,
+            conduit_damping: false,
+            ..StepOptions::default()
+        };
+        let mut s = State {
+            eta: (0..segments).map(|i| z(i) + yn).collect(),
+            q: vec![q_in; segments],
+            face_area: Vec::new(),
+            conduit_area: Vec::new(),
+        };
+        let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+        for k in 0..1080 {
+            step(&net, &mut s, &sources, 10.0, &opts).expect("step");
+            if k >= 720 {
+                lo = lo.min(s.q[segments - 1]);
+                hi = hi.max(s.q[segments - 1]);
+            }
+        }
+        (lo / q_in, hi / q_in, s.eta[0] - z(0))
+    };
+    let (lo, hi, y0) = run(ConduitAdvection::Upwind);
+    assert!(lo > 0.999 && hi < 1.001, "upwind: Q/Q_in from {lo} to {hi}");
+    assert!(
+        (y0 - yn).abs() < 1e-3,
+        "upwind: upstream depth {y0} against normal {yn}"
+    );
+    let (lo, hi, _) = run(ConduitAdvection::EndAreas);
+    assert!(hi - lo > 0.1, "end areas: Q/Q_in from {lo} to {hi}");
 }

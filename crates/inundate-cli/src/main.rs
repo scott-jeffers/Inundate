@@ -2,10 +2,10 @@
 //!
 //! ```text
 //! inundate run <network.json | model.inp> [--duration S] [--dt-max S] [--courant C]
-//!                             [--local-inertial] [--damped-advection] [--wave-courant C] [--theta T]
+//!                             [--local-inertial] [--damped-advection] [--end-area-advection] [--wave-courant C] [--theta T]
 //!                             [--max-segment M|none] [--swmm5] [--out results.csv]
 //! inundate couple <coupling.json> [--dt-max S] [--courant C] [--local-inertial]
-//!                             [--damped-advection] [--wave-courant C] [--theta T] [--out results.csv]
+//!                             [--damped-advection] [--end-area-advection] [--wave-courant C] [--theta T] [--out results.csv]
 //! ```
 //!
 //! `--max-segment` (default 150 m) splits longer conduits into equal segments (spec 3.1);
@@ -19,15 +19,15 @@
 
 #![forbid(unsafe_code)]
 
-use inundate_hydraulics::step::{FaceAdvection, Momentum, StepOptions};
+use inundate_hydraulics::step::{ConduitAdvection, FaceAdvection, Momentum, StepOptions};
 use inundate_io::coupled::{parse_coupling, simulate_coupled};
 use inundate_io::inp::{parse_inp, simulate_inp};
 use inundate_io::{DEFAULT_MAX_SEGMENT_M, parse_network_with, results_csv, simulate};
 use std::process::ExitCode;
 
 const USAGE: &str = "usage: inundate run <network.json | model.inp> [--duration S] \
-[--dt-max S] [--courant C] [--local-inertial] [--damped-advection] [--wave-courant C] [--theta T] [--max-segment M|none] [--swmm5] [--out results.csv]\n       inundate couple <coupling.json> \
-[--dt-max S] [--courant C] [--local-inertial] [--damped-advection] [--wave-courant C] [--theta T] [--out results.csv]";
+[--dt-max S] [--courant C] [--local-inertial] [--damped-advection] [--end-area-advection] [--wave-courant C] [--theta T] [--max-segment M|none] [--swmm5] [--out results.csv]\n       inundate couple <coupling.json> \
+[--dt-max S] [--courant C] [--local-inertial] [--damped-advection] [--end-area-advection] [--wave-courant C] [--theta T] [--out results.csv]";
 
 struct Args {
     coupled: bool,
@@ -38,6 +38,7 @@ struct Args {
     local_inertial: bool,
     swmm5: bool,
     damped: bool,
+    end_area: bool,
     wave_courant: Option<f64>,
     theta: f64,
     max_segment: Option<f64>,
@@ -60,6 +61,7 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
         local_inertial: false,
         swmm5: false,
         damped: false,
+        end_area: false,
         wave_courant: None,
         theta: 1.0,
         max_segment: Some(DEFAULT_MAX_SEGMENT_M),
@@ -77,6 +79,8 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
             "--courant" => a.courant = num(it.next(), "--courant")?,
             "--local-inertial" => a.local_inertial = true,
             "--damped-advection" => a.damped = true,
+            // Stage 1a conduit advection, for comparison (spec 4.3).
+            "--end-area-advection" => a.end_area = true,
             // The default since spec 4.3 adopted it; still accepted.
             "--stelling-duinmeijer" => a.damped = false,
             "--wave-courant" => a.wave_courant = Some(num(it.next(), "--wave-courant")?),
@@ -97,6 +101,14 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
     Ok(a)
 }
 
+fn conduit_advection(a: &Args) -> ConduitAdvection {
+    if a.end_area {
+        ConduitAdvection::EndAreas
+    } else {
+        ConduitAdvection::Upwind
+    }
+}
+
 fn options(a: &Args) -> StepOptions {
     StepOptions {
         momentum: if a.local_inertial {
@@ -109,6 +121,7 @@ fn options(a: &Args) -> StepOptions {
         } else {
             FaceAdvection::StellingDuinmeijer
         },
+        conduit_advection: conduit_advection(a),
         wave_courant: a.wave_courant,
         theta: a.theta,
         ..StepOptions::default()
@@ -167,6 +180,7 @@ fn run_inp(a: &Args) -> Result<(), String> {
         im.options.momentum = Momentum::LocalInertial;
     }
     im.options.theta = a.theta;
+    im.options.conduit_advection = conduit_advection(a);
     let mut state = im.model.initial_state();
     let dt_max = a.dt_max.min(im.routing_step_s);
     let (csv, sum) =

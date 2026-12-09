@@ -1016,6 +1016,8 @@ pub struct StepOptions {
     pub experimental_theta: bool,
     /// Momentum model.
     pub momentum: Momentum,
+    /// The advection scheme of conduits (spec 4.3).
+    pub conduit_advection: ConduitAdvection,
     /// SWMM's partial inertial damping of conduit advection (`INERTIAL_DAMPING PARTIAL`,
     /// spec 4.3). `false` keeps the full advection term at every Froude number (`NONE`).
     pub conduit_damping: bool,
@@ -1039,6 +1041,65 @@ pub struct StepOptions {
     /// EPA SWMM 5's dynamic-wave momentum terms for conduits, in the SWMM 5 compatibility
     /// mode only (spec 8). `false`: Inundate's conservative advection (the default engine).
     pub swmm_momentum: bool,
+}
+
+/// The advection scheme of conduits (spec 4.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ConduitAdvection {
+    /// Stage 1a: `σ Q² (1/A_to − 1/A_from) / L`, each conduit with its own flow and the
+    /// areas at its two ends. A centred difference along a chain of conduits: at Froude
+    /// numbers from about 0.75 to 1.3 without damping, steady flow oscillates
+    /// (`docs/results/stage1b-conduit-upwind.md`).
+    EndAreas,
+    /// The momentum flux at a node is `Q̄ |u|` of the conduits that feed it, as for 2D faces
+    /// (spec 4.3); each conduit's advection is the difference of the fluxes at its two
+    /// nodes. The default.
+    #[default]
+    Upwind,
+}
+
+/// The momentum flux `Q̄ |u|` at each volume fed by a conduit at time `n` (spec 4.3): `Q̄` the
+/// mean of the total flow into and out of it through conduits, and `|u|` the speed of the
+/// conduits that feed it, weighted by their flow. `None` for a volume no conduit feeds. A
+/// conduit's speed is its flow over its area at the mean of its end depths.
+fn conduit_node_flux(net: &Network, state: &State, nv: usize, g: f64) -> Vec<Option<f64>> {
+    let level = |e: End| match e {
+        End::Volume(i) => state.eta[i],
+        End::Head(h) => h,
+    };
+    let (mut q_in, mut q_out, mut qu_in) = (vec![0.0; nv], vec![0.0; nv], vec![0.0; nv]);
+    for (j, k) in net.conduits.iter().enumerate() {
+        let h = 0.5 * ((level(k.from) - k.z_from).max(0.0) + (level(k.to) - k.z_to).max(0.0));
+        let a = k.section.area(h);
+        if a <= 0.0 || h < SD_FILM_DEPTH {
+            continue;
+        }
+        let q = state.q[j];
+        // A conduit passes its flow at no less than critical depth, as at its ends below.
+        let a = if q != 0.0 {
+            a.max(k.section.area(critical_depth(&k.section, q.abs(), g)))
+        } else {
+            a
+        };
+        let (up, down) = if q >= 0.0 {
+            (k.from, k.to)
+        } else {
+            (k.to, k.from)
+        };
+        if let End::Volume(i) = down {
+            q_in[i] += q.abs();
+            qu_in[i] += q.abs() * (q / a).abs();
+        }
+        if let End::Volume(i) = up {
+            q_out[i] += q.abs();
+        }
+    }
+    (0..nv)
+        .map(|i| {
+            (q_in[i] > 0.0 && q_out[i] > 0.0)
+                .then(|| 0.5 * (q_in[i] + q_out[i]) * (qu_in[i] / q_in[i]))
+        })
+        .collect()
 }
 
 /// The advection scheme of 2D faces (spec 4.3).
@@ -1088,6 +1149,7 @@ impl Default for StepOptions {
             experimental_theta: false,
             momentum: Momentum::Full,
             conduit_damping: true,
+            conduit_advection: ConduitAdvection::Upwind,
             structure_theta: 0.5,
             g: STANDARD_GRAVITY,
             face_advection: FaceAdvection::StellingDuinmeijer,
@@ -1234,6 +1296,14 @@ pub fn step(
     // Summed advective Courant number of each volume's outflowing faces (spec 4.4).
     let mut cell_courant = vec![0.0_f64; nv];
     let mut new_conduit_area = vec![0.0; if opts.swmm_momentum { nc } else { 0 }];
+    let node_flux = if opts.conduit_advection == ConduitAdvection::Upwind
+        && opts.momentum == Momentum::Full
+        && !opts.swmm_momentum
+    {
+        conduit_node_flux(net, state, nv, g)
+    } else {
+        Vec::new()
+    };
     for (j, k) in net.conduits.iter().enumerate() {
         let (eta_f, eta_t) = (level(k.from), level(k.to));
         let q = state.q[j];
@@ -1313,7 +1383,25 @@ pub fn step(
                     };
                     let (af, at) = (end_area(h_from), end_area(h_to));
                     if af > 0.0 && at > 0.0 {
-                        adv = sigma * dt * q * q * (1.0 / at - 1.0 / af) / k.length;
+                        adv = if node_flux.is_empty() {
+                            sigma * dt * q * q * (1.0 / at - 1.0 / af) / k.length
+                        } else {
+                            // The momentum flux at each end is its node's upwinded flux; a
+                            // node fed by no conduit, or a head boundary, passes this
+                            // conduit's own `Q u` (spec 4.3).
+                            let u_own = q.abs()
+                                / area.max(k.section.area(critical_depth(&k.section, q.abs(), g)));
+                            let own = q.abs() * u_own;
+                            let flux = |e: End| match e {
+                                End::Volume(i) => node_flux[i].unwrap_or(own),
+                                End::Head(_) => own,
+                            };
+                            if h < SD_FILM_DEPTH {
+                                0.0
+                            } else {
+                                sigma * dt * (flux(k.to) - flux(k.from)) / k.length
+                            }
+                        };
                     }
                 }
             }

@@ -1,0 +1,564 @@
+//! Coupled 1D–2D models (spec 7): Benchmark1D2D `coupling.json`.
+//!
+//! The drainage network (`network`, the `network.json` format) and a Cartesian surface
+//! (`surface`) are assembled into one [`Network`]: network nodes first, then surface cells,
+//! then each manhole's exchange with the cell that holds it, then the surface's open-boundary
+//! outflows. One Newton solve per step covers both, so the exchange is implicit and the
+//! coupling cannot make or lose water (spec 7). Anything in the file that is not read is an
+//! error, never ignored.
+
+use super::{ModelError, RawNetwork, build_model};
+use inundate_hydraulics::step::{
+    End, Network, State, StepOptions, Structure, StructureKind, stable_dt, step,
+};
+use inundate_mesh::{Grid, build};
+use serde::Deserialize;
+use std::fmt::Write as _;
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawCoupling {
+    surface: RawSurface,
+    /// The unit-width discharge that sets the case's normal depth. Informational: the open
+    /// boundary uses the Manning rating of the outflow, which settles at that depth by itself.
+    #[allow(dead_code)]
+    normal_depth_q: Option<f64>,
+    #[serde(default)]
+    manholes: Vec<RawManhole>,
+    network: RawNetwork,
+    duration_s: f64,
+    output_interval_s: f64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSurface {
+    x0: f64,
+    x1: f64,
+    y0: f64,
+    y1: f64,
+    cell_size: f64,
+    manning_n: f64,
+    bed: RawBed,
+    boundaries: RawBoundaries,
+    #[allow(dead_code)]
+    open_boundary: Option<bool>,
+    /// Initial water level over the whole surface, m (dry if absent).
+    initial_level: Option<f64>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, tag = "type", rename_all = "snake_case")]
+enum RawBed {
+    /// Level everywhere.
+    Flat { z: f64 },
+    /// A plane through `z0` at `(x0, y0)`, falling by `slope_x` in +x and `slope_y` in +y.
+    Plane {
+        z0: f64,
+        #[serde(default)]
+        slope_x: f64,
+        #[serde(default)]
+        slope_y: f64,
+    },
+    /// A cone rising from `z_apex` at `apex` by `slope` per metre of distance.
+    Cone {
+        apex: [f64; 2],
+        z_apex: f64,
+        slope: f64,
+    },
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawBoundaries {
+    left: String,
+    right: String,
+    top: String,
+    bottom: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawManhole {
+    id: String,
+    x: f64,
+    y: f64,
+    crest: f64,
+    perimeter: f64,
+    area: f64,
+    cw: f64,
+    co: f64,
+}
+
+/// A coupled model: a drainage [`super::Model`] whose network also holds the surface.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CoupledModel {
+    /// The drainage model; its `net` holds the nodes, then the surface cells.
+    pub model: super::Model,
+    /// Number of drainage nodes (the first volumes).
+    pub nodes: usize,
+    /// The surface grid.
+    pub grid: Grid,
+    /// Bed level of each cell, m.
+    pub cell_bed: Vec<f64>,
+    /// Each manhole: its id and the index of its exchange link.
+    pub exchanges: Vec<(String, usize)>,
+    /// Link indices of the open-boundary outflows.
+    pub boundary_links: Vec<usize>,
+    /// Point inflow per volume, m³/s (nodes, then cells).
+    pub sources: Vec<f64>,
+    /// Initial water level on the surface, m (dry if `None`).
+    pub initial_level: Option<f64>,
+    /// Simulation length, s.
+    pub duration_s: f64,
+    /// Output interval, s.
+    pub output_interval_s: f64,
+}
+
+/// Builds a coupled model from Benchmark1D2D `coupling.json` text.
+///
+/// # Errors
+///
+/// [`ModelError::Parse`] for malformed input or unknown fields, [`ModelError::Unsupported`]
+/// for anything outside what is modelled.
+#[allow(clippy::too_many_lines)]
+pub fn parse_coupling(json: &str) -> Result<CoupledModel, ModelError> {
+    let raw: RawCoupling =
+        serde_json::from_str(json).map_err(|e| ModelError::Parse(e.to_string()))?;
+    let bad = |m: String| Err(ModelError::Unsupported(m));
+    let mut model = build_model(raw.network)?;
+    let nodes = model.node_ids.len();
+    let sf = &raw.surface;
+    let dx = sf.cell_size;
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let (nx, ny) = (
+        ((sf.x1 - sf.x0) / dx).round() as usize,
+        ((sf.y1 - sf.y0) / dx).round() as usize,
+    );
+    #[allow(clippy::cast_precision_loss)]
+    let fits = (sf.x0 + nx as f64 * dx - sf.x1).abs() < 1e-9 * dx
+        && (sf.y0 + ny as f64 * dx - sf.y1).abs() < 1e-9 * dx;
+    if !(dx > 0.0 && nx > 1 && ny > 1 && fits && sf.manning_n > 0.0) {
+        return bad(
+            "surface: need a positive cell size that divides the extent, ≥ 2 cells \
+                    each way, and positive Manning's n"
+                .into(),
+        );
+    }
+    let (x0, y0) = (sf.x0, sf.y0);
+    // Slopes towards each edge, for a normal-depth boundary (zero unless a plane).
+    let (slope_x, slope_y) = match sf.bed {
+        RawBed::Plane {
+            slope_x, slope_y, ..
+        } => (slope_x, slope_y),
+        _ => (0.0, 0.0),
+    };
+    let bed_spec = match sf.bed {
+        RawBed::Flat { z } => (0, [z, 0.0, 0.0, 0.0]),
+        RawBed::Plane {
+            z0,
+            slope_x,
+            slope_y,
+        } => (1, [z0, slope_x, slope_y, 0.0]),
+        RawBed::Cone {
+            apex,
+            z_apex,
+            slope,
+        } => (2, [z_apex, apex[0], apex[1], slope]),
+    };
+    let bed = move |x: f64, y: f64| {
+        let (kind, p) = bed_spec;
+        match kind {
+            0 => p[0],
+            1 => p[0] - p[1] * (x - x0) - p[2] * (y - y0),
+            _ => p[0] + p[3] * (x - p[1]).hypot(y - p[2]),
+        }
+    };
+    let grid = Grid {
+        x0,
+        y0,
+        dx,
+        nx,
+        ny,
+        sub: 1,
+    };
+    let surface = build(&grid, bed, sf.manning_n);
+    let cell_bed: Vec<f64> = surface.volumes.iter().map(|v| v.bottom()).collect();
+
+    // Combine: nodes, then cells. Surface faces join cells, offset by the node count.
+    let off = |e: End| match e {
+        End::Volume(i) => End::Volume(i + nodes),
+        h @ End::Head(_) => h,
+    };
+    let net: &mut Network = &mut model.net;
+    net.volumes.extend(surface.volumes);
+    let nf0 = net.faces.len();
+    net.faces.extend(surface.faces.into_iter().map(|mut f| {
+        f.from = off(f.from);
+        f.to = off(f.to);
+        f.prev = f.prev.map(|p| p + nf0);
+        f.next = f.next.map(|q| q + nf0);
+        f
+    }));
+
+    // Manholes: two-way exchange from the node of the same id to the cell holding (x, y).
+    let g = StepOptions::default().g;
+    let root2g = (2.0 * g).sqrt();
+    let mut exchanges = Vec::new();
+    for m in &raw.manholes {
+        let Some(node) = model.node_ids.iter().position(|id| *id == m.id) else {
+            return bad(format!("manhole {} is not a network node", m.id));
+        };
+        let inside = m.x >= sf.x0 && m.x < sf.x1 && m.y >= sf.y0 && m.y < sf.y1;
+        if !(inside && m.perimeter > 0.0 && m.area > 0.0 && m.cw > 0.0 && m.co > 0.0) {
+            return bad(format!(
+                "manhole {}: need a point on the surface and positive perimeter, area, cw, co",
+                m.id
+            ));
+        }
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let (i, j) = (
+            ((m.x - sf.x0) / dx).floor() as usize,
+            ((m.y - sf.y0) / dx).floor() as usize,
+        );
+        // Water enters the manhole only if there is water on the surface: the crest is never
+        // below the cell's bed (spec 7).
+        let cell = grid.cell(i, j);
+        let st = Structure {
+            from: End::Volume(node),
+            to: End::Volume(nodes + cell),
+            kind: StructureKind::Exchange {
+                crest: m.crest.max(cell_bed[cell]),
+                weir: m.cw * m.perimeter * root2g,
+                orifice: m.co * m.area * root2g,
+            },
+        };
+        st.validate()
+            .map_err(|e| ModelError::Unsupported(format!("manhole {}: {e}", m.id)))?;
+        exchanges.push((m.id.clone(), net.conduits.len() + net.structures.len()));
+        net.structures.push(st);
+    }
+
+    // Boundaries: walls need nothing (no face). A normal-depth edge drains each edge cell by
+    // the Manning rating of uniform sheet flow, Q = dx h^(5/3) √S / n, with S the bed slope
+    // across that edge and h the cell's depth (spec 7).
+    let mut boundary_links = Vec::new();
+    let sides = [
+        ("left", &sf.boundaries.left, -slope_x),
+        ("right", &sf.boundaries.right, slope_x),
+        ("bottom", &sf.boundaries.bottom, -slope_y),
+        ("top", &sf.boundaries.top, slope_y),
+    ];
+    for (side, kind, slope) in sides {
+        match kind.as_str() {
+            "wall" => {}
+            "normal_depth" => {
+                if slope <= 0.0 {
+                    return bad(format!(
+                        "{side} boundary: normal depth needs the bed to fall towards it"
+                    ));
+                }
+                let edge: Vec<usize> = match side {
+                    "left" => (0..ny).map(|j| grid.cell(0, j)).collect(),
+                    "right" => (0..ny).map(|j| grid.cell(nx - 1, j)).collect(),
+                    "bottom" => (0..nx).map(|i| grid.cell(i, 0)).collect(),
+                    _ => (0..nx).map(|i| grid.cell(i, ny - 1)).collect(),
+                };
+                for c in edge {
+                    let z = cell_bed[c];
+                    let st = Structure {
+                        from: End::Volume(nodes + c),
+                        to: End::Head(z - 1.0),
+                        kind: StructureKind::Outlet {
+                            z_outlet: z,
+                            c: dx * slope.sqrt() / sf.manning_n,
+                            b: 5.0 / 3.0,
+                        },
+                    };
+                    st.validate()
+                        .map_err(|e| ModelError::Unsupported(format!("{side} boundary: {e}")))?;
+                    boundary_links.push(net.conduits.len() + net.structures.len());
+                    net.structures.push(st);
+                }
+            }
+            other => return bad(format!("{side} boundary {other:?}")),
+        }
+    }
+    if !(raw.duration_s > 0.0 && raw.output_interval_s > 0.0) {
+        return bad("need positive duration_s and output_interval_s".into());
+    }
+    let mut sources = model.sources.clone();
+    sources.resize(net.volumes.len(), 0.0);
+    if let Some(level) = sf.initial_level
+        && !level.is_finite()
+    {
+        return bad("surface initial_level must be finite".into());
+    }
+    let initial_level = sf.initial_level;
+    Ok(CoupledModel {
+        initial_level,
+        model,
+        nodes,
+        grid,
+        cell_bed,
+        exchanges,
+        boundary_links,
+        sources,
+        duration_s: raw.duration_s,
+        output_interval_s: raw.output_interval_s,
+    })
+}
+
+/// What [`simulate_coupled`] did.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CoupledSummary {
+    /// Steps taken.
+    pub steps: usize,
+    /// Steps shortened by the Courant limit.
+    pub courant_limited: usize,
+    /// Sum of absolute step mass errors, m³.
+    pub mass_error: f64,
+    /// Cumulative inflow (sources and boundary inflow), m³.
+    pub inflow: f64,
+    /// Cumulative outflow through boundaries, m³.
+    pub outflow: f64,
+}
+
+impl CoupledModel {
+    /// Everything dry and still: nodes at their invert plus initial depth, cells at their bed.
+    #[must_use]
+    pub fn initial_state(&self) -> State {
+        let mut s = self.model.initial_state();
+        s.eta.extend(
+            self.cell_bed
+                .iter()
+                .map(|&z| self.initial_level.map_or(z, |l| l.max(z))),
+        );
+        s.q = vec![0.0; self.model.net.links()];
+        s
+    }
+
+    /// Water stored in the network nodes and on the surface, m³.
+    #[must_use]
+    pub fn stored(&self, state: &State) -> (f64, f64) {
+        let v = |i: usize| self.model.net.volumes[i].volume(state.eta[i]);
+        let network = (0..self.nodes).map(v).sum();
+        let surface = (self.nodes..self.model.net.volumes.len()).map(v).sum();
+        (network, surface)
+    }
+
+    /// Result rows at time `t` in Benchmark1D2D's contract: one per cell (`x, y, h, u, v, p,
+    /// z`), per network node (`h`), per link (`Q`), per exchange (`Q`, positive onto the
+    /// surface), and the four volume accounts (`V`).
+    #[must_use]
+    pub fn rows(&self, state: &State, t: f64, sum: &CoupledSummary) -> String {
+        let mut s = String::new();
+        let net = &self.model.net;
+        // Cell velocities: the mean of the face velocities on each axis (Bates face areas).
+        let nl0 = net.conduits.len() + net.structures.len();
+        let n_cells = self.grid.cells();
+        let mut acc = vec![[0.0_f64; 4]; n_cells];
+        let nxf = (self.grid.nx - 1) * self.grid.ny;
+        for (k, f) in net.faces.iter().enumerate() {
+            let (End::Volume(a), End::Volume(b)) = (f.from, f.to) else {
+                continue;
+            };
+            let level = state.eta[a].max(state.eta[b]);
+            let area = f.section.volume(level);
+            let vel = if area > 0.0 {
+                state.q[nl0 + k] / area
+            } else {
+                0.0
+            };
+            let axis = usize::from(k >= nxf) * 2;
+            for c in [a - self.nodes, b - self.nodes] {
+                acc[c][axis] += vel;
+                acc[c][axis + 1] += 1.0;
+            }
+        }
+        for jj in 0..self.grid.ny {
+            for ii in 0..self.grid.nx {
+                let c = self.grid.cell(ii, jj);
+                let (x, y) = self.grid.centre(ii, jj);
+                let z = self.cell_bed[c];
+                let h = (state.eta[self.nodes + c] - z).max(0.0);
+                let [us, un, vs, vn] = acc[c];
+                let (u, v) = if h > 0.0 {
+                    (us / un.max(1.0), vs / vn.max(1.0))
+                } else {
+                    (0.0, 0.0)
+                };
+                let _ = writeln!(
+                    s,
+                    "{t},c{c},cell,{x},{y},{h:.12},{u:.12},{v:.12},0,{z:.12},,"
+                );
+            }
+        }
+        for (i, id) in self.model.node_ids.iter().enumerate() {
+            let h = (state.eta[i] - self.model.node_inverts[i]).max(0.0);
+            let _ = writeln!(s, "{t},{id},node,,,{h:.12},,,,,,");
+        }
+        for (j, id) in self.model.link_ids.iter().enumerate() {
+            let _ = writeln!(s, "{t},{id},link,,,,,,,,{:.12},", state.q[j]);
+        }
+        for (id, j) in &self.exchanges {
+            let _ = writeln!(s, "{t},{id},exchange,,,,,,,,{:.12},", state.q[*j]);
+        }
+        let (network, surface) = self.stored(state);
+        for (name, v) in [
+            ("surface", surface),
+            ("network", network),
+            ("inflow", sum.inflow),
+            ("outflow", sum.outflow),
+        ] {
+            let _ = writeln!(s, "{t},{name},account,,,,,,,,,{v:.12}");
+        }
+        s
+    }
+}
+
+/// Header of the rows [`CoupledModel::rows`] writes.
+pub const COUPLED_HEADER: &str = "t,element_id,element_type,x,y,h,u,v,p,z,Q,V\n";
+
+/// Runs the coupled model for its duration, in steps of at most `dt_max` shortened to keep
+/// the advective Courant number at most `courant`, landing on each output time by splitting
+/// the rest of the interval evenly, and
+/// returns the results CSV (rows at t = 0 and every output interval).
+///
+/// Inflow and outflow are the volumes the solver moved across the system's boundary (sources
+/// and fixed heads), so the accounts check the step's own conservation, not a restatement of
+/// it.
+///
+/// # Errors
+///
+/// [`ModelError::Solve`] if a step fails.
+pub fn simulate_coupled(
+    cm: &mut CoupledModel,
+    state: &mut State,
+    dt_max: f64,
+    courant: f64,
+    opts: &StepOptions,
+) -> Result<(String, CoupledSummary), ModelError> {
+    let mut sum = CoupledSummary {
+        steps: 0,
+        courant_limited: 0,
+        mass_error: 0.0,
+        inflow: 0.0,
+        outflow: 0.0,
+    };
+    let mut csv = String::from(COUPLED_HEADER);
+    csv.push_str(&cm.rows(state, 0.0, &sum));
+    let mut t = 0.0;
+    let mut k_out = 1_u32;
+    while t < cm.duration_s - 1e-9 {
+        let next_out = (f64::from(k_out) * cm.output_interval_s).min(cm.duration_s);
+        cm.model.update_outfalls(state, opts.g);
+        // Split what is left of the output interval into equal steps no longer than the
+        // limits, rather than ending it with a short step: a step much shorter than its
+        // neighbours samples the near-field of a point source at a different phase.
+        let limit = stable_dt(&cm.model.net, state, opts, courant);
+        let cap = dt_max.min(limit);
+        if limit < dt_max {
+            sum.courant_limited += 1;
+        }
+        let left = next_out - t;
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let pieces = (left / cap).ceil().max(1.0) as u32;
+        let dt = left / f64::from(pieces);
+        let mut sources = cm.model.sources_over(t, t + dt);
+        sources.resize(cm.sources.len(), 0.0);
+        let r = step(&cm.model.net, state, &sources, dt, opts).map_err(|e| {
+            ModelError::Unsupported(format!("step from t = {t} s, dt = {dt} s failed: {e}"))
+        })?;
+        sum.steps += 1;
+        sum.mass_error += r.mass_error.abs();
+        sum.inflow += dt * sources.iter().sum::<f64>() + r.boundary_inflow + r.boundary_outflow;
+        sum.outflow += r.boundary_outflow;
+        t += dt;
+        if t >= next_out - 1e-9 {
+            t = next_out;
+            csv.push_str(&cm.rows(state, t, &sum));
+            k_out += 1;
+        }
+    }
+    Ok((csv, sum))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const YARD: &str = r#"{
+      "surface": {"x0": 0.0, "x1": 6.0, "y0": 0.0, "y1": 4.0, "cell_size": 1.0,
+                  "manning_n": 0.02, "bed": {"type": "flat", "z": 0.0}, "initial_level": 0.2,
+                  "boundaries": {"left": "wall", "right": "wall", "top": "wall", "bottom": "wall"}},
+      "manholes": [{"id": "M1", "x": 3.0, "y": 2.0, "crest": 0.05, "perimeter": 1.884956,
+                    "area": 0.282743, "cw": 0.5, "co": 0.6}],
+      "network": {"junctions": [{"id": "M1", "invert": -2.0, "max_depth": 2.05}],
+                  "outfalls": [{"id": "O1", "invert": -3.0, "type": "FREE"}],
+                  "conduits": [{"id": "P1", "from": "M1", "to": "O1", "length": 100.0,
+                                "D": 0.3, "n": 0.013}]},
+      "duration_s": 900, "output_interval_s": 60
+    }"#;
+
+    fn accounts(csv: &str, t: &str) -> [f64; 4] {
+        let mut a = [f64::NAN; 4];
+        for line in csv.lines().filter(|l| l.starts_with(&format!("{t},"))) {
+            let f: Vec<&str> = line.split(',').collect();
+            if f[2] == "account" {
+                let k = ["surface", "network", "inflow", "outflow"]
+                    .iter()
+                    .position(|n| *n == f[1])
+                    .expect("known account");
+                a[k] = f[11].parse().expect("number");
+            }
+        }
+        a
+    }
+
+    #[test]
+    fn yard_drains_to_the_crest_and_balances() {
+        let mut cm = parse_coupling(YARD).expect("parses");
+        assert_eq!(cm.nodes, 1);
+        assert_eq!(cm.exchanges.len(), 1);
+        let mut s = cm.initial_state();
+        let (csv, sum) =
+            simulate_coupled(&mut cm, &mut s, 10.0, 0.9, &StepOptions::default()).expect("runs");
+        assert!(sum.mass_error < 1e-9, "{sum:?}");
+        let [s0, n0, i0, o0] = accounts(&csv, "0");
+        let [s1, n1, i1, o1] = accounts(&csv, "900");
+        assert!((s0 - 24.0 * 0.2).abs() < 1e-12 && n0 == 0.0 && i0 == 0.0 && o0 == 0.0);
+        let imbalance = (s1 + n1) - (s0 + n0) - (i1 - i0) + (o1 - o0);
+        assert!(imbalance.abs() < 1e-9, "imbalance {imbalance}");
+        // Nothing below the crest leaves; the level ends a little above it (a weir tail).
+        let level = s1 / 24.0;
+        assert!((0.05 - 1e-9..0.06).contains(&level), "level {level}");
+        // The exchange runs from the surface into the network (negative).
+        let q: f64 = csv
+            .lines()
+            .find(|l| l.starts_with("60,M1,exchange,"))
+            .and_then(|l| l.split(',').nth(10))
+            .and_then(|v| v.parse().ok())
+            .expect("exchange row");
+        assert!(q < 0.0, "exchange {q}");
+    }
+
+    #[test]
+    fn refuses_what_it_does_not_model() {
+        let unknown = YARD.replace("\"duration_s\": 900", "\"duration_s\": 900, \"rain\": 1");
+        assert!(matches!(
+            parse_coupling(&unknown),
+            Err(ModelError::Parse(_))
+        ));
+        let not_a_node = YARD.replace("\"id\": \"M1\", \"x\"", "\"id\": \"M9\", \"x\"");
+        assert!(matches!(
+            parse_coupling(&not_a_node),
+            Err(ModelError::Unsupported(_))
+        ));
+        let uphill = YARD.replace("\"right\": \"wall\"", "\"right\": \"normal_depth\"");
+        assert!(matches!(
+            parse_coupling(&uphill),
+            Err(ModelError::Unsupported(_))
+        ));
+    }
+}

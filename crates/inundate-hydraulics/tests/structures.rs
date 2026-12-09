@@ -74,7 +74,7 @@ fn rejects_invalid_structures() {
         "a rising pump curve must be refused"
     );
     assert!(
-        outlet(0.0, 1.0, 1.5, End::Volume(0), End::Head(0.0))
+        outlet(0.0, 1.0, 3.5, End::Volume(0), End::Head(0.0))
             .validate()
             .is_err()
     );
@@ -126,7 +126,7 @@ fn a1d003_tank_drain() {
 #[test]
 fn tank_drain_is_second_order() {
     // Second-order convergence for general exponents (measured ratio 4.0 per halving).
-    for b in [0.5, 0.7, 1.0] {
+    for b in [0.5, 0.7, 1.0, 5.0 / 3.0, 2.5] {
         let (area, c, h0, t): (f64, f64, f64, f64) = (100.0, 0.5, 2.0, 300.0);
         let exact = if b == 1.0 {
             h0 * (-c * t / area).exp()
@@ -319,14 +319,20 @@ fn exchange_law_is_antisymmetric_monotone_and_continuous() {
     for _ in 0..20_000 {
         let a = rng.range(0.5, 1.6);
         let b = rng.range(0.5, 1.6);
-        assert!((q(a, b) + q(b, a)).abs() <= 1e-14, "antisymmetric at {a} {b}");
+        assert!(
+            (q(a, b) + q(b, a)).abs() <= 1e-14,
+            "antisymmetric at {a} {b}"
+        );
         if a <= 1.0 && b <= 1.0 {
             assert_eq!(q(a, b), 0.0);
         }
         let da = 1e-7;
         assert!(q(a + da, b) >= q(a, b) - 1e-15, "monotone at {a} {b}");
         // Continuity: a small move changes the flow by a small amount (no jump).
-        assert!((q(a + da, b) - q(a, b)).abs() < 1e-3, "continuous at {a} {b}");
+        assert!(
+            (q(a + da, b) - q(a, b)).abs() < 1e-3,
+            "continuous at {a} {b}"
+        );
         let (_, k) = st(a, b).linearize(a, b);
         // The tangent is the slope with respect to the higher level (the conductance is
         // symmetric in the solver's matrix, spec 7).

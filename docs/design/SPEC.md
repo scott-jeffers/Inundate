@@ -193,7 +193,9 @@ This is written from the method as understood here. Checking it line by line aga
    - A closed conduit: `p_i` is the running maximum of the top width (times length), and `q_i = p_i − V_i'`.
 2. **Outer iteration (`m`).** `Q` is replaced by its tangent at `η^m`. Because `Q` is convex, the tangent lies below `Q`, so the linearized volume function lies at or above `V`. Each outer solution is therefore at or below the true solution, and the outer iterates increase monotonically. The first outer iterate starts from each volume's lowest point, where `q = 0`.
 3. **Inner iteration (`k`).** Starting from `max(η^m, starting level)`, where the starting level is normally the previous time level, Newton's method is applied to `P(η) − Q(η^m) − q(η^m)(η − η^m) + T η = b`, which is convex in `η`. Each step solves the symmetric system `(diag(p(η^{m,k}) − q(η^m)) + T) η^{m,k+1} = right-hand side`. After the first step the iterates lie at or above the outer solution and decrease monotonically. For piecewise-linear volume functions, such as subgrid pixels, Newton's method terminates in finitely many steps in exact arithmetic.
+   - **Slope at a kink.** `p` is read just above the iterate (at `η + 10⁻¹² (1 + |η|)`, relative to the datum), so at a kink Newton uses the right derivative. Any subgradient of a convex function keeps a Newton step from above at or above the solution, so monotonicity is unaffected. The left derivative gave a cell that had just reached its bed a zero diagonal; on a near-dry surface (A12-012, `t` = 3930 s) Newton then cycled between two iterates for 100 steps.
 4. **Isolated volumes.** A volume with no conducting link in the step (all `c_j = 0`) is solved on its own as the scalar equation `V_i(η_i) = b_i`. If `b_i = 0`, its level is left unchanged.
+   - **Empty groups.** A connected group with no boundary whose volumes each hold no more than their own tolerance is set to the group's lowest bed and left out of the iteration, whose matrix would be singular there. Each volume is judged by its own tolerance, as the final test judges it: with the group's summed tolerance, a cell holding 2.7 × 10⁻¹² m³ (above its own 10⁻¹² m³) was emptied, and the outer iteration could then never pass (A12-012, `t` = 5070 s). A regression test covers 200 random walled groups holding traces of water.
 5. **Singular systems.** These are prevented by the condition of Section 3.4, which the input checker enforces. The solver reports, rather than hides, a singular or non-convergent system.
 
 ### 5.3 Determinism
@@ -225,11 +227,14 @@ The weight is non-oscillatory: `θ_j = max(1/2, 1 − 1/z)`, with stiffness `z =
 - **To a fixed head:** a structure discharging to a fixed head is **clipped**, with `Q^{n+1} = max(0, Q^n + k Δη_l)`. This is convex and non-decreasing in `η_l`, so it is solved exactly inside the nested Newton. It is added to that volume's function as `θ_j Δt k · max(0, η_l − level)`, which keeps the solver's hypotheses intact. A draining tank therefore empties exactly, and never overshoots into reverse flow.
 - **Between two volumes:** a structure whose new flow comes out negative is closed, and the step is solved again (at most 8 times, reported per step).
 
-**Outlet with a power-law rating** `Q = C h^b`, `0 ≤ b ≤ 1`:
+**Outlet with a power-law rating** `Q = C h^b`, `0 ≤ b ≤ 3`:
 - The head `h` is measured above the control level `z* = max(z_outlet, η_r^n)`, with `z_outlet` the upstream invert plus the outlet's offset.
 - If the downstream level controls (submerged), the law acts on the head difference.
 - The rating is regularized below `h_r = 1 mm` by the line through zero and `(h_r, C h_r^b)`. This bounds the slope `C b h^{b−1}`, which is unbounded at `h = 0` for `b < 1`, and changes the flow only for heads under a millimetre.
 - The outlet carries no reverse flow.
+- Exponents above 1 (a Manning rating has `b = 5/3`, a V-notch weir `5/2`) are second order too: the tank test measures the same ratio, 4.0 per halving, for `b` = 0.5, 0.7, 1, 5/3 and 5/2. The tangent of a convex rating lies below it, so the clipped update cannot overshoot.
+
+**Flap gates.** A conduit may carry a flap gate (flow only from `from` to `to`). A gated conduit whose new flow comes out negative is closed and the step solved again, as for one-way structures. A gated outfall puts the gate on the conduit that reaches it.
 
 **Pump with a head–flow curve** (SWMM type 3):
 - The curve is given as points `(H_i, Q_i)`, with `Q` not increasing in `H`, interpolated linearly and clipped at the ends.
@@ -255,10 +260,37 @@ Weirs, orifices, gates and the remaining pump types follow in Stage 1b, each che
 
 ## 7. 1D–2D coupling
 
-- **Manholes to surface cells:** a manhole connects to the 2D cell above it through an exchange link with a weir or orifice law, linearized as in Section 6. Surcharge from the pipes rises onto the street, and flood water drains back into the pipes, within the same system and the same step. There is no separate exchange iteration and no lagged coupling.
-- **Inlets:** street inlets (HEC-22 capture) are exchange links with a capture law.
-- **1D channels and floodplains:** a 1D river or channel joins its 2D floodplain through lateral weir links along the banks.
-- **Rain on grid:** rainfall and infiltration enter as `P_i` sources on 2D volumes.
+- **One system.** The network's nodes and the surface's cells are volumes of the same `V(η) + T η = b`; the links between them are structures. One Newton solve per step covers both, so there is no exchange iteration, no lagged coupling, and no water made or lost at the interface. Inflow and outflow accounts are the volumes the solver moved across the system's boundary, so a balance check tests the step, not a restatement of it.
+- **Manholes to surface cells:** each manhole joins the cell that holds its plan position through a two-way exchange. With `up` and `down` the higher and lower of the manhole and cell levels and `z_c` the crest:
+
+      Q = min( c_w P √(2g) (up − z_c)^{3/2},  c_o A √(2g) (up − max(down, z_c))^{1/2} )
+
+  The lesser of the weir and the orifice: continuous and non-decreasing in `up`, with no jump where the law changes. The orifice is regularized below 1 mm of head, as the outlet is (Section 6.1). The crest used is never below the cell's bed: water enters the manhole only if there is water on the surface.
+- **Free and submerged regimes.** The tangent of the law is used as in Section 6.1, with one difference:
+  - **Submerged** (both levels above the crest): the flow depends on the difference of the levels, and the exchange is an ordinary symmetric link.
+  - **Free** (the lower level below the crest): the flow depends on the upstream level only. A symmetric link would let the downstream level drive it: when a draining manhole fell during a step, the orifice tangent extrapolated across the change of regime and emptied a yard 1 cm below the crest (A12-011: 234 m³ discharged instead of 225). A free exchange is solved in two passes. Pass A treats it as a clipped outflow of its upstream volume, solved exactly inside the Newton iteration (Section 6.1). Pass B moves the volumes pass A found, as fixed transfers from the upstream to the downstream volume, so the water arrives and the step conserves mass exactly. If the two volumes are joined by no other path, pass B leaves the upstream side exactly as pass A found it.
+  - A submerged exchange whose lower level falls below the crest during the step is solved again as free (counted with the one-way re-solves).
+- **Open boundaries:** a `normal_depth` edge drains each edge cell by the Manning rating of uniform sheet flow, `Q = Δx h^{5/3} √S / n`, with `S` the bed slope across the edge. This is an outlet with `b = 5/3` to a level below the bed, so it is clipped and solved exactly. Walls need nothing: a cell edge with no face is closed.
+- **Output landing.** The rest of each output interval is split into equal steps within the limits, not ended with one short step. A short step sampled the near field of the surcharging manhole at a different phase: the reported exchange flow sat at 0.5025 m³/s instead of 0.5000 (A12-010), and settled to 10⁻¹⁰ once steps were equal.
+- **Inlets:** street inlets (HEC-22 capture) are exchange links with a capture law. Later.
+- **1D channels and floodplains:** a 1D river or channel joins its 2D floodplain through lateral weir links along the banks. Later.
+- **Rain on grid:** rainfall and infiltration enter as `P_i` sources on 2D volumes. Later.
+
+**Evidence** (Benchmark1D2D e52d59c, its own scorer; details in `docs/results/stage2b-coupled.md`):
+
+| Case | Criterion | Result | Gate |
+| :--- | :--- | :--- | :--- |
+| A12-010 manhole surcharge onto a street | exchange flow | 6.0e-9 % | 1 % |
+| | street depth at normal depth | 8.4e-8 m | 3 mm |
+| | continuity | 1.3e-12 % | 0.5 % |
+| A12-011 flooded yard draining into a pipe | final level | +3.1 mm | 10 mm |
+| | discharged volume | −1.30 % | 2 % |
+| | continuity | 1.4e-10 % | 0.5 % |
+| A12-012 surcharge and return | discharged volume | −7.5e-4 % | 2 % |
+| | surface empty | 6.8e-5 m³ | 1.8 m³ |
+| | continuity | 1.5e-9 % | 0.5 % |
+
+A12-011's 3.1 mm is the weir's tail, not an error. With `dh/dt = −a h^{3/2}`, `a = c_w P √(2g) / A_yard`, the level over the crest is `h = (1/√h₀ + a t/2)⁻²`: even with the weir alone from the start (h₀ = 0.25 m), it is still 2.9 mm after 2 hours, and the pipe, not the weir, limited the first 20 minutes. A12-001 (Rubinato's measured manhole) is not yet run.
 
 ## 8. SWMM compatibility
 

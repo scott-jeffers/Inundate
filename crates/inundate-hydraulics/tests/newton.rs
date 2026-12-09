@@ -300,3 +300,43 @@ fn rejects_bad_input() {
         Err(SolveError::BadInput(_))
     ));
 }
+
+/// A walled group of cells holding a trace of water, each cell just above or below its own
+/// tolerance (regression: the group's summed tolerance once emptied a cell that the outer
+/// test then judged by its own, so the solve never converged).
+#[test]
+fn trace_water_in_a_walled_group() {
+    let mut rng = Rng::new(23);
+    for trial in 0..200 {
+        let n = 2 + rng.index(30);
+        let volumes: Vec<VolumeFn> = (0..n)
+            .map(|_| VolumeFn::Pixels(Pixels::new(&[(rng.range(0.0, 0.1), 1.0)])))
+            .collect();
+        let edges: Vec<Edge> = (1..n)
+            .map(|i| Edge {
+                a: rng.index(i),
+                b: i,
+                w: rng.range(1e-6, 10.0),
+            })
+            .collect();
+        let b: Vec<f64> = (0..n)
+            .map(|_| {
+                if rng.unit() < 0.3 {
+                    rng.range(0.0, 5e-12)
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        let mut eta: Vec<f64> = volumes.iter().map(VolumeFn::bottom).collect();
+        let opts = NewtonOptions::default();
+        solve(&volumes, &edges, &[], &b, &mut eta, &opts)
+            .unwrap_or_else(|e| panic!("trial {trial}: {e:?}"));
+        let total: f64 = volumes.iter().zip(&eta).map(|(v, &h)| v.volume(h)).sum();
+        let want: f64 = b.iter().sum();
+        assert!(
+            (total - want).abs() <= 1e-12 * n as f64,
+            "trial {trial}: {total} vs {want}"
+        );
+    }
+}

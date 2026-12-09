@@ -44,6 +44,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "inundate-mesh"
+version = "0.0.1"
+dependencies = [
+ "inundate-geom",
+ "inundate-hydraulics",
+ "inundate-testkit",
+]
+
+[[package]]
 name = "inundate-testkit"
 version = "0.0.1"
 

@@ -188,7 +188,9 @@ impl Pixels {
         }
     }
 
-    fn bottom(&self) -> f64 {
+    /// The lowest pixel level.
+    #[must_use]
+    pub fn bottom(&self) -> f64 {
         self.z[0]
     }
 
@@ -197,13 +199,17 @@ impl Pixels {
         self.z.partition_point(|&z| z <= eta)
     }
 
-    fn volume(&self, eta: f64) -> f64 {
+    /// `Σ a_k max(0, η − z_k)`: a volume for cells, a flow area for faces (with `a_k` widths).
+    #[must_use]
+    pub fn volume(&self, eta: f64) -> f64 {
         let k = self.count(eta);
         // Σ_{z_i ≤ η} a_i (η − z_i), each term non-negative; guard the subtraction's rounding.
         (self.cum_a[k] * eta - self.cum_az[k]).max(0.0)
     }
 
-    fn slope(&self, eta: f64) -> f64 {
+    /// `Σ_{z_k ≤ η} a_k`: the wet plan area of a cell, or the wet width of a face.
+    #[must_use]
+    pub fn slope(&self, eta: f64) -> f64 {
         self.cum_a[self.count(eta)]
     }
 }

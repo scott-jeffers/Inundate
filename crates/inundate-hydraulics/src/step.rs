@@ -11,7 +11,7 @@
 //! `n`. These choices were measured on Benchmark1D2D A1D-005; see spec 4.3.
 
 use crate::newton::{Edge, NewtonOptions, NewtonStats, SolveError, solve};
-use inundate_geom::{Prismatic, VolumeFn, circle_area, circle_perimeter};
+use inundate_geom::{Pixels, Prismatic, VolumeFn, circle_area, circle_perimeter};
 
 /// Standard gravity, m/s² (the value Benchmark1D2D's references use).
 pub const STANDARD_GRAVITY: f64 = 9.806_65;
@@ -165,6 +165,29 @@ impl Structure {
     }
 }
 
+/// A 2D face between two cells (spec 3.2). Its flow area at level `η` is
+/// `Σ w_p max(0, η − z_p)` over the pixels along the face, and its wet width `Σ_{z_p ≤ η} w_p`.
+/// Under full momentum, advection along the face normal is momentum-conservative and upwind
+/// (spec 4.3); the cross terms are later work.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Face {
+    /// One cell (or a fixed head).
+    pub from: End,
+    /// The other cell (or a fixed head). Positive flow runs from `from` to `to`.
+    pub to: End,
+    /// Distance between the two cell centres, m.
+    pub length: f64,
+    /// Manning's n, s/m^(1/3).
+    pub n: f64,
+    /// The face's cross-section: pixel bed levels along it, each with its width.
+    pub section: Pixels,
+    /// The face on the far side of the `from` cell along the same axis, if any (a wall
+    /// otherwise). Used by advection.
+    pub prev: Option<usize>,
+    /// The face on the far side of the `to` cell along the same axis, if any.
+    pub next: Option<usize>,
+}
+
 /// The momentum model (spec 4.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Momentum {
@@ -208,9 +231,9 @@ impl Default for StepOptions {
     }
 }
 
-/// The network: volumes, and the conduits and structures between them. Links are numbered
-/// conduits first, then structures.
-#[derive(Debug, Clone, PartialEq)]
+/// The network: volumes, and the conduits, structures and 2D faces between them. Links are
+/// numbered conduits first, then structures, then faces.
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct Network {
     /// Volume functions, one per volume.
     pub volumes: Vec<VolumeFn>,
@@ -218,13 +241,15 @@ pub struct Network {
     pub conduits: Vec<Conduit>,
     /// Structures.
     pub structures: Vec<Structure>,
+    /// 2D faces.
+    pub faces: Vec<Face>,
 }
 
 impl Network {
-    /// Number of links (conduits plus structures).
+    /// Number of links (conduits, structures and faces).
     #[must_use]
     pub fn links(&self) -> usize {
-        self.conduits.len() + self.structures.len()
+        self.conduits.len() + self.structures.len() + self.faces.len()
     }
 }
 
@@ -313,6 +338,7 @@ pub fn step(
         .iter()
         .map(|k| (k.from, k.to))
         .chain(net.structures.iter().map(|s| (s.from, s.to)))
+        .chain(net.faces.iter().map(|f| (f.from, f.to)))
         .collect();
     let mut max_courant: f64 = 0.0;
     for (j, k) in net.conduits.iter().enumerate() {
@@ -345,6 +371,69 @@ pub fn step(
     }
     for st in &net.structures {
         st.validate().map_err(SolveError::BadInput)?;
+    }
+    // 2D faces: the flow area is taken at the higher of the two levels (Bates et al.); a face
+    // is dry when its upwind cell's level does not reach it.
+    let nf0 = nc + net.structures.len();
+    let face_level = |f: &Face| level(f.from).max(level(f.to));
+    let face_area: Vec<f64> = net
+        .faces
+        .iter()
+        .map(|f| f.section.volume(face_level(f)))
+        .collect();
+    // A face's velocity for advection: zero where advection is switched off (dry, or
+    // Fr ≥ 1, which includes the thin films at a moving shoreline; spec 4.3).
+    let face_u = |k: usize| {
+        let (a, w) = (
+            face_area[k],
+            net.faces[k].section.slope(face_level(&net.faces[k])),
+        );
+        if a <= 0.0 {
+            return 0.0;
+        }
+        let u = state.q[nf0 + k] / a;
+        if inertial_damping(u, a, w, g) > 0.0 {
+            u
+        } else {
+            0.0
+        }
+    };
+    for (f_idx, f) in net.faces.iter().enumerate() {
+        let j = nf0 + f_idx;
+        let (eta_f, eta_t) = (level(f.from), level(f.to));
+        let q = state.q[j];
+        let from_upwind = q > 0.0 || (q == 0.0 && eta_f >= eta_t);
+        let eta_up = if from_upwind { eta_f } else { eta_t };
+        if f.section.volume(eta_up) <= 0.0 {
+            continue; // dry face
+        }
+        let area = face_area[f_idx];
+        let width = f.section.slope(face_level(f));
+        q_old[j] = q;
+        let r = area / width;
+        let u = q / area;
+        let gamma = g * f.n * f.n * u.abs() / r.powf(4.0 / 3.0);
+        let denom = 1.0 + dt * gamma;
+        c[j] = g * area / (f.length * denom);
+        let mut adv = 0.0;
+        let sigma = inertial_damping(u, area, width, g);
+        if opts.momentum == Momentum::Full && sigma > 0.0 {
+            max_courant = max_courant.max(u.abs() * dt / f.length);
+            // Momentum-conservative upwind advection along the face normal (spec 4.3): the
+            // difference of cell-centre fluxes Q̄ u, with Q̄ the mean of a cell's two faces on
+            // this axis and u from the upwind one. For steady flow (equal discharges) this is
+            // the conduit form Q² (1/A_to − 1/A_from) / L.
+            let q_prev = f.prev.map_or(0.0, |k| state.q[nf0 + k]);
+            let q_next = f.next.map_or(0.0, |k| state.q[nf0 + k]);
+            let u_prev = f.prev.map_or(0.0, face_u);
+            let u_next = f.next.map_or(0.0, face_u);
+            let qbar_from = 0.5 * (q_prev + q);
+            let qbar_to = 0.5 * (q + q_next);
+            let flux_from = qbar_from * if qbar_from >= 0.0 { u_prev } else { u };
+            let flux_to = qbar_to * if qbar_to >= 0.0 { u } else { u_next };
+            adv = sigma * dt * (flux_to - flux_from) / f.length;
+        }
+        big_g[j] = (q - adv - g * dt * (1.0 - theta) * area / f.length * (eta_t - eta_f)) / denom;
     }
 
     // Explicit advection is stable only for |u| Δt / L ≤ 1 (spec 4.3, option 1).
@@ -397,7 +486,18 @@ pub fn step(
         q_old[j] = q_now;
     }
     let sol = solve_links(
-        net, state, sources, dt, opts, &ends, nc, &th, &big_g, &c, &q_old,
+        net,
+        state,
+        sources,
+        dt,
+        opts,
+        &ends,
+        nc,
+        net.structures.len(),
+        &th,
+        &big_g,
+        &c,
+        &q_old,
     )?;
     let v_new: f64 = (0..nv).map(|i| net.volumes[i].volume(sol.eta[i])).sum();
     let mass_error = v_new - v_old - dt * sources.iter().sum::<f64>() - sol.boundary_inflow;
@@ -435,6 +535,7 @@ fn solve_links(
     opts: &StepOptions,
     ends: &[(End, End)],
     nc: usize,
+    ns: usize,
     th: &[f64],
     big_g: &[f64],
     c: &[f64],
@@ -583,7 +684,7 @@ fn solve_links(
             }
         }
 
-        let reversed: Vec<usize> = (nc..nl)
+        let reversed: Vec<usize> = (nc..nc + ns)
             .filter(|&j| !closed[j] && !clipped[j] && q_new[j] < -1e-12)
             .collect();
         if !reversed.is_empty() {
@@ -654,6 +755,16 @@ pub fn stable_dt(net: &Network, state: &State, opts: &StepOptions, courant: f64)
         let area = circle_area(k.d, 0.5 * (h_from.max(0.0) + h_to.max(0.0)));
         if area > 0.0 && state.q[j] != 0.0 {
             dt = dt.min(courant * k.length * area / state.q[j].abs());
+        }
+    }
+    // Faces where advection is active (wet, Fr < 1), as in `step`.
+    let nf0 = net.conduits.len() + net.structures.len();
+    for (k, f) in net.faces.iter().enumerate() {
+        let lev = level(f.from).max(level(f.to));
+        let (area, width) = (f.section.volume(lev), f.section.slope(lev));
+        let q = state.q[nf0 + k];
+        if area > 0.0 && q != 0.0 && inertial_damping(q / area, area, width, opts.g) > 0.0 {
+            dt = dt.min(courant * f.length * area / q.abs());
         }
     }
     dt

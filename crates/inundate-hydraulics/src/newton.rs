@@ -21,10 +21,12 @@ pub struct Edge {
 /// Limits and tolerances for [`solve`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct NewtonOptions {
-    /// Absolute part of the convergence test, m³. Volume `i` has converged when its residual
-    /// `|V_i(η_i) + (T η)_i − b_i|` is at most `atol + rtol · scale_i`, where `scale_i` is the
-    /// sum of the magnitudes of the terms in that residual.
-    pub atol: f64,
+    /// Absolute part of the convergence test, as a level, m. Volume `i` has converged when its
+    /// residual `|V_i(η_i) + (T η)_i − b_i|` is at most
+    /// `atol_level · A_i + rtol · scale_i + ATOL_FLOOR`, where `A_i` is the volume's full plan
+    /// area (so the test means the same thing for a 1 cm² cell and a 1 ha pond) and `scale_i`
+    /// is the sum of the magnitudes of the terms in the residual.
+    pub atol_level: f64,
     /// Relative part of the convergence test: round-off grows with the size of the terms.
     pub rtol: f64,
     /// Outer (concave-part) iteration limit.
@@ -38,7 +40,7 @@ pub struct NewtonOptions {
 impl Default for NewtonOptions {
     fn default() -> Self {
         Self {
-            atol: 1e-9,
+            atol_level: 1e-12,
             rtol: 1e-12,
             max_outer: 100,
             max_inner: 100,
@@ -105,6 +107,9 @@ impl std::fmt::Display for SolveError {
 
 impl std::error::Error for SolveError {}
 
+/// Smallest absolute tolerance on any volume's residual, m³ (for volumes with no plan area).
+pub const ATOL_FLOOR: f64 = 1e-15;
+
 /// How far above its bed each volume's inner iteration starts, m.
 const START_ABOVE_BED: f64 = 1e-6;
 
@@ -165,10 +170,15 @@ pub fn solve(
         ));
     }
     let t = SymmetricCsr::from_entries(n, &entries);
+    // Absolute tolerance of each volume: a level tolerance over its full plan area.
+    let atol: Vec<f64> = volumes
+        .iter()
+        .map(|v| opts.atol_level * v.p_slope(1e300) + ATOL_FLOOR)
+        .collect();
 
     // Step 4: isolated volumes are scalar equations.
     for i in (0..n).filter(|&i| !connected[i]) {
-        let tol = opts.atol + opts.rtol * b[i].abs();
+        let tol = atol[i] + opts.rtol * b[i].abs();
         eta[i] = solve_scalar(&volumes[i], b[i], eta[i], tol).ok_or(SolveError::Infeasible {
             index: i,
             target: b[i],
@@ -223,6 +233,7 @@ pub fn solve(
     let mut grp_water = vec![0.0; n];
     let mut grp_scale = vec![0.0; n];
     let mut grp_bottom = vec![f64::INFINITY; n];
+    let mut grp_atol = vec![0.0; n];
     for &(i, w, _) in anchors {
         if w > 0.0 {
             grp_anchored[group[i]] = true;
@@ -232,6 +243,7 @@ pub fn solve(
         let g = group[i];
         grp_water[g] += b[i];
         grp_scale[g] += b[i].abs();
+        grp_atol[g] += atol[i];
         grp_bottom[g] = grp_bottom[g].min(bottom(i));
     }
     let empty: Vec<usize> = (0..n)
@@ -239,11 +251,11 @@ pub fn solve(
             let g = group[i];
             connected[i]
                 && !grp_anchored[g]
-                && grp_water[g].abs() <= opts.atol + opts.rtol * grp_scale[g]
+                && grp_water[g].abs() <= grp_atol[g] + opts.rtol * grp_scale[g]
         })
         .collect();
     for i in empty {
-        if b[i].abs() > opts.atol + opts.rtol * grp_scale[group[i]] {
+        if b[i].abs() > grp_atol[group[i]] + opts.rtol * grp_scale[group[i]] {
             for x in eta.iter_mut() {
                 *x += datum; // back to absolute levels before reporting the error
             }
@@ -309,7 +321,7 @@ pub fn solve(
                     let lin = big_qm[i] + qm[i] * (x[i] - eta_m[i]);
                     r[i] = pv - lin + f[i] - b[i];
                     let scale = pv.abs() + lin.abs() + mag[i] + b[i].abs();
-                    ratio[i] = r[i].abs() / (opts.atol + opts.rtol * scale);
+                    ratio[i] = r[i].abs() / (atol[i] + opts.rtol * scale);
                 } else {
                     r[i] = 0.0;
                     ratio[i] = 0.0;
@@ -378,7 +390,7 @@ pub fn solve(
             // The same scale as the inner test (P and Q evaluated separately), so an inner
             // solution that passes its test cannot fail this one through scale alone.
             let scale = big_p(i, eta_m[i]).abs() + big_q(i, eta_m[i]).abs() + mag[i] + b[i].abs();
-            ratio[i] = r[i].abs() / (opts.atol + opts.rtol * scale);
+            ratio[i] = r[i].abs() / (atol[i] + opts.rtol * scale);
         }
         stats.max_residual = max_abs(&r);
         stats.max_residual_ratio = max_abs(&ratio);

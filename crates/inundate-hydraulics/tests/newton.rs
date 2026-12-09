@@ -75,7 +75,8 @@ fn residual(v: &[VolumeFn], e: &[Edge], b: &[f64], eta: &[f64]) -> f64 {
         .fold(0.0, |m, (l, r)| m.max((l - r).abs()))
 }
 
-/// The solver's documented tolerance (atol 1e-9 m³ plus rtol 1e-12 of the terms), bounded
+/// A bound on the solver's documented tolerance (1e-12 m over each volume's plan area, at most
+/// 625 m² here, plus rtol 1e-12 of the terms), bounded
 /// generously by the largest term: an independent check, not the solver's own report.
 fn allowed(b: &[f64]) -> f64 {
     let big = b.iter().fold(0.0_f64, |m, x| m.max(x.abs()));

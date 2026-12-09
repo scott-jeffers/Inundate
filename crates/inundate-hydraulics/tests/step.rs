@@ -56,6 +56,7 @@ fn random_network(rng: &mut Rng, n: usize) -> Network {
         volumes,
         conduits,
         structures: Vec::new(),
+        faces: Vec::new(),
     }
 }
 
@@ -126,7 +127,7 @@ fn closed_networks_conserve_mass_every_step() {
             let v1 = total(&net, &s.eta);
             let added = t * src.iter().sum::<f64>();
             // Each step's error is bounded by the solver tolerance summed over volumes:
-            // atol = 1e-9 m³ each, plus rtol = 1e-12 of the terms' size.
+            // 1e-12 m over each volume's plan area, plus rtol = 1e-12 of the terms' size.
             #[allow(clippy::cast_precision_loss)]
             let bound = 1e-9 * n as f64 + 1e-10 * (v0 + v1);
             assert!(
@@ -379,6 +380,7 @@ fn a1d001_normal_depth_by_time_stepping() {
             volumes,
             conduits,
             structures: Vec::new(),
+            faces: Vec::new(),
         };
         let mut src = vec![0.0; 10];
         src[0] = qin;
@@ -455,6 +457,7 @@ fn a1d002_surcharged_grade_line_by_time_stepping() {
         volumes,
         conduits,
         structures: Vec::new(),
+        faces: Vec::new(),
     };
     let mut src = vec![0.0; 5];
     src[0] = qin;
@@ -545,6 +548,7 @@ fn a1d005_backwater_through_manholes() {
         volumes,
         conduits,
         structures: Vec::new(),
+        faces: Vec::new(),
     };
     let mut src = vec![0.0; 20];
     src[0] = qin;

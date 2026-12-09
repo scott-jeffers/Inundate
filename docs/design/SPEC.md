@@ -62,6 +62,13 @@ Each volume has a **volume function** `V_i(η)`. Each link has a **wet cross-sec
 - **Speed and fidelity.** Coarse cells keep the solve small, while the pixels keep the terrain detail in storage and conveyance.
 - **Shape of the 2D volume function.** For a 2D cell, `V_i` is piecewise linear, non-decreasing and convex.
 
+**Stage 2a implementation (Cartesian).** `inundate-mesh` builds a grid of square cells of side `dx`, each with `sub × sub` pixels sampled from a bed function at their centres.
+- **Faces:** each face between neighbours has `sub` pixel segments of width `dx/sub`. A segment's level is the higher of the two pixels that meet across it, so a ridge narrower than a cell still blocks flow.
+- **Flow area:** a face's flow area is taken at the higher of its two cells' levels (as in Bates et al.'s local inertial scheme). The face is dry when its upwind cell's level does not reach it.
+- **Edges:** the domain edge is a wall.
+
+Unstructured meshes, DEM input and boundary conditions on the 2D domain come later.
+
 ### 3.3 Conduit geometry and pressurization
 
 Conduit cross-section functions (area, top width, hydraulic radius against depth) are exact formulas where they exist, for example the circular section. Otherwise they are SWMM's shape tables, reproduced to match EPA SWMM 5.
@@ -133,6 +140,10 @@ Every explicit part of a link's flux, `θ Δt G_j + (1 − θ) Δt Q_j^n`, is ch
    - **Test results:** with the explicit-outflow limiter, this form passes the random-network tests and gives 0.30 mm on A1D-005.
    - **What it does not do:** it does not resolve hydraulic jumps; damping simply removes advection in supercritical flow. Replacing it with Stelling & Duinmeijer is Stage 1b work, gated on the Bélanger and SWASHES cases.
    - **Without the limiter,** this advection blew up on one random network, with flows reaching 10⁸ m³/s. Damping alone did not prevent it.
+   - **2D faces (Stage 2a)** use the momentum-conservative upwind form along the face normal. A face's advection is the difference of the cell-centre fluxes `Q̄ u` of its two cells, where `Q̄` is the mean of the cell's two faces on that axis and `u` is the velocity of the upwind one. For steady flow this reduces to the conduit form.
+     - **Damping:** faces at `Fr ≥ 1`, which include the thin films at a moving shoreline, carry no advection, feed no velocity to their neighbours, and do not limit the time step.
+     - **Cross terms:** the cross terms (`∂(qv)/∂y` for x-faces) are not yet included.
+   - **Why 2D needs advection (measured).** The local-inertial model drops `∂(h u²)/∂x`. In Thacker's bowl the velocity is uniform, so `u ∂u/∂x` vanishes but `∂(h u²)/∂x = u² ∂h/∂x` does not. Without it, the depth error stayed at 0.1 mm on every grid and time step: a model error of order `Fr²`, which would fail Benchmark1D2D's convergence-order test. With it, the error converges at first order (below).
 2. **Local inertial.** No advection term, so there is no advective limit.
 3. **Diffusion wave.** No inertia: `Q` follows from the gradient and friction alone. This is HEC-RAS's default 2D model.
 
@@ -166,7 +177,12 @@ The user sets the maximum step. The engine reduces it only when an explicit cons
   - the outer and inner iterations converge monotonically;
   - every volume stays non-negative, `V_i(η_i) ≥ 0`, and continuity holds exactly. So no volume is drained below empty, and no depth clipping is needed. (A dry volume's `η` may sit below its bed; its depth is `0`.)
 - **Where the textbook guarantees can fail:** Inundate's code must meet those hypotheses exactly, so any departure is a spec change. A known trap, found in related work, is a volume function that returns a non-zero slope below the bed. That breaks finite termination while monotone convergence still holds.
-- **Tolerance and reporting:** the stopping test is on the volume residual, in m³. The per-step mass error is reported in the run summary.
+- **Tolerance and reporting:** the stopping test is on each volume's residual, in m³. It is at most `atol_level · A_i + rtol · scale_i + 10⁻¹⁵ m³`, where:
+  - `A_i` is the volume's full plan area;
+  - `atol_level` is 10⁻¹² m;
+  - `scale_i` is the size of the residual's terms, including the rounding from representing levels (`rtol = 10⁻¹²`).
+
+  A fixed absolute tolerance in m³ was tried first. It let a 12.5 mm cell drift 6 μm per step and spoiled Thacker's convergence on the finest grid. The per-step mass error is reported in the run summary.
 
 #### 5.2.1 The iteration as implemented
 

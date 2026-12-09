@@ -87,6 +87,7 @@ fn tank(area: f64, c: f64, b: f64, h0: f64, dt: f64, t_end: f64) -> (f64, f64) {
         volumes: vec![VolumeFn::Prismatic(Prismatic::new(10.0, area))],
         conduits: Vec::<Conduit>::new(),
         structures: vec![outlet(10.0, c, b, End::Volume(0), End::Head(5.0))],
+        faces: Vec::new(),
     };
     let mut s = State {
         eta: vec![10.0 + h0],
@@ -158,6 +159,7 @@ fn stiff_tank_drains_without_oscillating() {
         volumes: vec![VolumeFn::Prismatic(Prismatic::new(10.0, 1.0))],
         conduits: Vec::<Conduit>::new(),
         structures: vec![outlet(10.0, 5.0, 0.5, End::Volume(0), End::Head(5.0))],
+        faces: Vec::new(),
     };
     let mut s = State {
         eta: vec![11.0],
@@ -188,6 +190,7 @@ fn pumped_wet_well_settles_on_the_curve() {
             End::Volume(0),
             End::Head(10.0),
         )],
+        faces: Vec::new(),
     };
     let mut s = State {
         eta: vec![1.0],
@@ -248,6 +251,7 @@ fn random_networks_with_structures_conserve_mass() {
             volumes,
             conduits: Vec::new(),
             structures,
+            faces: Vec::new(),
         };
         let mut s = State {
             eta: net

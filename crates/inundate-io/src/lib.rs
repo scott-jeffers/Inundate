@@ -410,6 +410,7 @@ pub fn parse_network(json: &str) -> Result<Model, ModelError> {
             volumes,
             conduits,
             structures,
+            faces: Vec::new(),
         },
         node_ids,
         node_inverts,

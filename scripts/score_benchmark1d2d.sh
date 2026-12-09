@@ -26,3 +26,12 @@ for c in "${cases[@]}"; do
     score "$1" --results "$OUT/$1.csv" --solver-name Inundate \
     --solver-version "$VERSION")
 done
+
+# A2A-001 (2D): four grids, scored with convergence.
+cargo run --release -q -p inundate-mesh --example a2a001_thacker -- "$OUT/a2a001"
+(cd "$BENCH" && PYTHONPATH=runner/python:. python3 -c \
+  "import sys; from benchmark1d2d.cli.main import main; sys.exit(main())" \
+  score A2A-001 --results "$OUT/a2a001/A2A-001_dx0.0125.csv" \
+  --refinement "$OUT/a2a001/A2A-001_dx0.1.csv" "$OUT/a2a001/A2A-001_dx0.05.csv" \
+  "$OUT/a2a001/A2A-001_dx0.025.csv" "$OUT/a2a001/A2A-001_dx0.0125.csv" \
+  --solver-name Inundate --solver-version "$VERSION")

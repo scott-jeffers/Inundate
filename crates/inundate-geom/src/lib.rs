@@ -21,6 +21,9 @@ pub enum VolumeFn {
     Pixels(Pixels),
     /// A closed circular conduit segment. Not convex; `Q ≠ 0` above half full.
     Circular(Circular),
+    /// A trapezoidal (or rectangular) conduit segment, closed at its full depth as EPA SWMM
+    /// treats a full open channel. Convex up to full; `Q ≠ 0` above.
+    Trapezoid(Trapezoid),
     /// The sum of several volume functions, for example a manhole shaft plus the pipe ends.
     Sum(Vec<VolumeFn>),
 }
@@ -33,6 +36,7 @@ impl VolumeFn {
             Self::Prismatic(s) => s.invert,
             Self::Pixels(s) => s.bottom(),
             Self::Circular(s) => s.invert,
+            Self::Trapezoid(s) => s.invert,
             Self::Sum(v) => v.iter().map(Self::bottom).fold(f64::INFINITY, f64::min),
         }
     }
@@ -44,6 +48,7 @@ impl VolumeFn {
             Self::Prismatic(s) => s.volume(eta),
             Self::Pixels(s) => s.volume(eta),
             Self::Circular(s) => s.p(eta),
+            Self::Trapezoid(s) => s.p(eta),
             Self::Sum(v) => v.iter().map(|f| f.p(eta)).sum(),
         }
     }
@@ -54,6 +59,7 @@ impl VolumeFn {
         match self {
             Self::Prismatic(_) | Self::Pixels(_) => 0.0,
             Self::Circular(s) => s.q(eta),
+            Self::Trapezoid(s) => s.q(eta),
             Self::Sum(v) => v.iter().map(|f| f.q(eta)).sum(),
         }
     }
@@ -65,6 +71,7 @@ impl VolumeFn {
             Self::Prismatic(s) => s.slope(eta),
             Self::Pixels(s) => s.slope(eta),
             Self::Circular(s) => s.p_slope(eta),
+            Self::Trapezoid(s) => s.p_slope(eta),
             Self::Sum(v) => v.iter().map(|f| f.p_slope(eta)).sum(),
         }
     }
@@ -75,6 +82,7 @@ impl VolumeFn {
         match self {
             Self::Prismatic(_) | Self::Pixels(_) => 0.0,
             Self::Circular(s) => s.q_slope(eta),
+            Self::Trapezoid(s) => s.q_slope(eta),
             Self::Sum(v) => v.iter().map(|f| f.q_slope(eta)).sum(),
         }
     }
@@ -86,6 +94,7 @@ impl VolumeFn {
             Self::Prismatic(s) => s.volume(eta),
             Self::Pixels(s) => s.volume(eta),
             Self::Circular(s) => s.volume(eta),
+            Self::Trapezoid(s) => s.volume(eta),
             Self::Sum(v) => v.iter().map(|f| f.volume(eta)).sum(),
         }
     }
@@ -97,6 +106,7 @@ impl VolumeFn {
             Self::Prismatic(s) => s.slope(eta),
             Self::Pixels(s) => s.slope(eta),
             Self::Circular(s) => s.surface_width(eta) * s.length,
+            Self::Trapezoid(s) => s.section.top_width(eta - s.invert) * s.length,
             Self::Sum(v) => v.iter().map(|f| f.slope(eta)).sum(),
         }
     }
@@ -106,7 +116,7 @@ impl VolumeFn {
     pub fn is_convex(&self) -> bool {
         match self {
             Self::Prismatic(_) | Self::Pixels(_) => true,
-            Self::Circular(_) => false,
+            Self::Circular(_) | Self::Trapezoid(_) => false,
             Self::Sum(v) => v.iter().all(Self::is_convex),
         }
     }
@@ -301,6 +311,242 @@ impl Circular {
             0.0
         } else {
             self.length * (self.d - self.surface_width(eta))
+        }
+    }
+}
+
+/// A conduit cross-section (EPA SWMM `[XSECTIONS]` shapes `CIRCULAR`, `TRAPEZOIDAL`,
+/// `RECT_OPEN`, `RECT_CLOSED`). Depth `h` is measured from the invert; every function clamps
+/// `h` to `[0, depth]`, so a full section behaves as closed.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Section {
+    /// Circle of diameter `d`.
+    Circular {
+        /// Diameter, m.
+        d: f64,
+    },
+    /// Trapezoid of bottom width `bottom` and side slopes `left`, `right` (horizontal per
+    /// vertical), full at `depth`. A rectangle has zero side slopes. `closed` adds the lid's
+    /// width to the full wetted perimeter.
+    Trapezoid {
+        /// Bottom width, m.
+        bottom: f64,
+        /// Left side slope, horizontal : vertical.
+        left: f64,
+        /// Right side slope, horizontal : vertical.
+        right: f64,
+        /// Full depth, m.
+        depth: f64,
+        /// Whether the section has a lid (`RECT_CLOSED`).
+        closed: bool,
+    },
+}
+
+impl Section {
+    /// A circle of diameter `d`.
+    #[must_use]
+    pub fn circular(d: f64) -> Self {
+        Self::Circular { d }
+    }
+
+    /// Whether the dimensions are finite and positive (side slopes non-negative).
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        match *self {
+            Self::Circular { d } => d.is_finite() && d > 0.0,
+            Self::Trapezoid {
+                bottom,
+                left,
+                right,
+                depth,
+                ..
+            } => {
+                [bottom, left, right, depth].iter().all(|v| v.is_finite())
+                    && depth > 0.0
+                    && left >= 0.0
+                    && right >= 0.0
+                    && (bottom > 0.0 || left + right > 0.0)
+            }
+        }
+    }
+
+    /// Full depth, m.
+    #[must_use]
+    pub fn depth(&self) -> f64 {
+        match *self {
+            Self::Circular { d } => d,
+            Self::Trapezoid { depth, .. } => depth,
+        }
+    }
+
+    /// Flow area at depth `h`, m².
+    #[must_use]
+    pub fn area(&self, h: f64) -> f64 {
+        match *self {
+            Self::Circular { d } => circle_area(d, h),
+            Self::Trapezoid {
+                bottom,
+                left,
+                right,
+                depth,
+                ..
+            } => {
+                let h = h.clamp(0.0, depth);
+                h * (bottom + 0.5 * (left + right) * h)
+            }
+        }
+    }
+
+    /// Wetted perimeter at depth `h`, m.
+    #[must_use]
+    pub fn perimeter(&self, h: f64) -> f64 {
+        match *self {
+            Self::Circular { d } => circle_perimeter(d, h),
+            Self::Trapezoid {
+                bottom,
+                left,
+                right,
+                depth,
+                closed,
+            } => {
+                if h <= 0.0 {
+                    return 0.0;
+                }
+                let hh = h.min(depth);
+                let sides = hh * ((1.0 + left * left).sqrt() + (1.0 + right * right).sqrt());
+                let lid = if closed && h >= depth {
+                    bottom + (left + right) * depth
+                } else {
+                    0.0
+                };
+                bottom + sides + lid
+            }
+        }
+    }
+
+    /// Free-surface width at depth `h`, m: zero when dry or full.
+    #[must_use]
+    pub fn top_width(&self, h: f64) -> f64 {
+        match *self {
+            Self::Circular { d } => {
+                if h <= 0.0 || h >= d {
+                    0.0
+                } else {
+                    2.0 * (h * (d - h)).sqrt()
+                }
+            }
+            Self::Trapezoid {
+                bottom,
+                left,
+                right,
+                depth,
+                ..
+            } => {
+                if h < 0.0 || h >= depth {
+                    0.0
+                } else {
+                    bottom + (left + right) * h
+                }
+            }
+        }
+    }
+
+    /// The volume function of a segment of this section, `length` long, with its invert at
+    /// `invert`.
+    #[must_use]
+    pub fn volume_fn(&self, invert: f64, length: f64) -> VolumeFn {
+        match *self {
+            Self::Circular { d } => VolumeFn::Circular(Circular::new(invert, d, length)),
+            Self::Trapezoid { .. } => VolumeFn::Trapezoid(Trapezoid::new(invert, *self, length)),
+        }
+    }
+}
+
+/// A trapezoidal conduit segment, closed at full depth (no storage above it). The convex
+/// split: `p` is the running maximum of the top width times length, which is the top width
+/// itself below full (it only widens) and the full top width above; `q = p − V'` is zero below
+/// full and the full top width (times length) above.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Trapezoid {
+    /// Invert level, m.
+    pub invert: f64,
+    /// The section (a `Section::Trapezoid`).
+    pub section: Section,
+    /// Length, m.
+    pub length: f64,
+}
+
+impl Trapezoid {
+    /// A trapezoidal segment. Panics unless the section is a valid trapezoid and `length > 0`.
+    #[must_use]
+    pub fn new(invert: f64, section: Section, length: f64) -> Self {
+        assert!(
+            matches!(section, Section::Trapezoid { .. })
+                && section.is_valid()
+                && invert.is_finite()
+                && length.is_finite()
+                && length > 0.0,
+            "invalid trapezoidal conduit"
+        );
+        Self {
+            invert,
+            section,
+            length,
+        }
+    }
+
+    fn full_width(&self) -> f64 {
+        let Section::Trapezoid {
+            bottom,
+            left,
+            right,
+            depth,
+            ..
+        } = self.section
+        else {
+            unreachable!("checked in new")
+        };
+        bottom + (left + right) * depth
+    }
+
+    fn volume(&self, eta: f64) -> f64 {
+        self.length * self.section.area(eta - self.invert)
+    }
+
+    fn p(&self, eta: f64) -> f64 {
+        let (h, dep) = (eta - self.invert, self.section.depth());
+        if h <= dep {
+            self.length * self.section.area(h)
+        } else {
+            self.length * (self.section.area(dep) + self.full_width() * (h - dep))
+        }
+    }
+
+    fn q(&self, eta: f64) -> f64 {
+        let (h, dep) = (eta - self.invert, self.section.depth());
+        if h <= dep {
+            0.0
+        } else {
+            self.length * self.full_width() * (h - dep)
+        }
+    }
+
+    fn p_slope(&self, eta: f64) -> f64 {
+        let (h, dep) = (eta - self.invert, self.section.depth());
+        if h < 0.0 {
+            0.0
+        } else if h < dep {
+            self.length * self.section.top_width(h)
+        } else {
+            self.length * self.full_width()
+        }
+    }
+
+    fn q_slope(&self, eta: f64) -> f64 {
+        if eta - self.invert < self.section.depth() {
+            0.0
+        } else {
+            self.length * self.full_width()
         }
     }
 }

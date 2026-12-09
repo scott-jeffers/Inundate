@@ -2,7 +2,7 @@
 //! against its exact solution, a pumped wet well against its exact solution, and mass
 //! conservation with structures in random networks.
 
-use inundate_geom::{Prismatic, VolumeFn};
+use inundate_geom::{Prismatic, Section, VolumeFn};
 use inundate_hydraulics::step::{
     Conduit, End, Network, State, StepOptions, Structure, StructureKind, step,
 };
@@ -400,7 +400,7 @@ fn flap_gate_blocks_reverse_flow() {
             conduits: vec![Conduit {
                 from: End::Volume(0),
                 to: End::Volume(1),
-                d: 0.5,
+                section: Section::circular(0.5),
                 length: 10.0,
                 n: 0.013,
                 z_from: 0.0,

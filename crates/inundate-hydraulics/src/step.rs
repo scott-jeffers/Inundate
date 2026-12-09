@@ -11,7 +11,7 @@
 //! `n`. These choices were measured on Benchmark1D2D A1D-005; see spec 4.3.
 
 use crate::newton::{Edge, NewtonOptions, NewtonStats, SolveError, solve};
-use inundate_geom::{Pixels, Prismatic, VolumeFn, circle_area, circle_perimeter};
+use inundate_geom::{Pixels, Prismatic, Section, VolumeFn};
 
 /// Standard gravity, m/s² (the value Benchmark1D2D's references use).
 pub const STANDARD_GRAVITY: f64 = 9.806_65;
@@ -25,15 +25,15 @@ pub enum End {
     Head(f64),
 }
 
-/// A circular conduit joining `from` to `to`. Positive flow runs from `from` to `to`.
+/// A conduit joining `from` to `to`. Positive flow runs from `from` to `to`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Conduit {
     /// Upstream end (by convention, not necessarily higher).
     pub from: End,
     /// Downstream end.
     pub to: End,
-    /// Diameter, m.
-    pub d: f64,
+    /// Cross-section.
+    pub section: Section,
     /// Length, m.
     pub length: f64,
     /// Manning's n, s/m^(1/3).
@@ -326,6 +326,9 @@ pub struct StepOptions {
     pub experimental_theta: bool,
     /// Momentum model.
     pub momentum: Momentum,
+    /// SWMM's partial inertial damping of conduit advection (`INERTIAL_DAMPING PARTIAL`,
+    /// spec 4.3). `false` keeps the full advection term at every Froude number (`NONE`).
+    pub conduit_damping: bool,
     /// Least weight of the new flow in each structure's volume transfer over a step: 1/2 is
     /// trapezoidal (EPA SWMM averages old and new flows), 1 fully implicit. Each structure
     /// raises it to `1 − 1/z` when stiff (spec 6.1).
@@ -342,6 +345,7 @@ impl Default for StepOptions {
             theta: 1.0,
             experimental_theta: false,
             momentum: Momentum::Full,
+            conduit_damping: true,
             structure_theta: 0.5,
             g: STANDARD_GRAVITY,
             newton: NewtonOptions::default(),
@@ -468,13 +472,13 @@ pub fn step(
         let from_upwind = q > 0.0 || (q == 0.0 && eta_f >= eta_t);
         let (h_from, h_to) = (eta_f - k.z_from, eta_t - k.z_to);
         let h_up = if from_upwind { h_from } else { h_to };
-        if circle_area(k.d, h_up) <= 0.0 {
+        if k.section.area(h_up) <= 0.0 {
             continue; // dry link: no flow, no conductance
         }
         q_old[j] = q;
         let h = 0.5 * (h_from.max(0.0) + h_to.max(0.0));
-        let area = circle_area(k.d, h);
-        let r = area / circle_perimeter(k.d, h);
+        let area = k.section.area(h);
+        let r = area / k.section.perimeter(h);
         let u = q / area;
         max_courant = max_courant.max(u.abs() * dt / k.length);
         let gamma = g * k.n * k.n * u.abs() / r.powf(4.0 / 3.0);
@@ -482,8 +486,12 @@ pub fn step(
         c[j] = g * area / (k.length * denom);
         let mut adv = 0.0;
         if opts.momentum == Momentum::Full {
-            let (af, at) = (circle_area(k.d, h_from), circle_area(k.d, h_to));
-            let sigma = inertial_damping(u, area, circle_top_width(k.d, h), g);
+            let (af, at) = (k.section.area(h_from), k.section.area(h_to));
+            let sigma = if opts.conduit_damping {
+                inertial_damping(u, area, k.section.top_width(h), g)
+            } else {
+                1.0
+            };
             if af > 0.0 && at > 0.0 && sigma > 0.0 {
                 adv = sigma * dt * q * q * (1.0 / at - 1.0 / af) / k.length;
             }
@@ -965,15 +973,6 @@ fn free_exchange(st: &Structure, l_from: f64, l_to: f64) -> Option<(bool, f64, f
     (k > 0.0).then_some((from_up, q, k))
 }
 
-/// Free-surface width of a circular section at depth `h`; zero when dry or full.
-fn circle_top_width(d: f64, h: f64) -> f64 {
-    if h <= 0.0 || h >= d {
-        0.0
-    } else {
-        2.0 * (h * (d - h)).sqrt()
-    }
-}
-
 /// EPA SWMM's partial inertial damping (Rossman 2017, Vol. II, dynamic wave): the advection
 /// term is kept in full for Froude number `Fr ≤ 1/2`, scaled by `2 (1 − Fr)` up to `Fr = 1`,
 /// and dropped for `Fr ≥ 1`. A full conduit (no free surface) keeps it in full.
@@ -1006,7 +1005,7 @@ pub fn stable_dt(net: &Network, state: &State, opts: &StepOptions, courant: f64)
     let mut dt = f64::INFINITY;
     for (j, k) in net.conduits.iter().enumerate() {
         let (h_from, h_to) = (level(k.from) - k.z_from, level(k.to) - k.z_to);
-        let area = circle_area(k.d, 0.5 * (h_from.max(0.0) + h_to.max(0.0)));
+        let area = k.section.area(0.5 * (h_from.max(0.0) + h_to.max(0.0)));
         if area > 0.0 && state.q[j] != 0.0 {
             dt = dt.min(courant * k.length * area / state.q[j].abs());
         }

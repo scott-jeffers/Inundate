@@ -2,16 +2,16 @@
 
 **An open, fast, verified engine for urban drainage and flood modelling: pipe networks (1D) and overland flow (2D) solved together.**
 
-> **Status: Stage 1a under review.** The hydraulic core exists:
+> **Status: Stages 1a, 2a (first part) and 2b (first part) under review; Stage 1b in progress.** What exists:
 > - volume functions and the nested Newton water-level solver;
-> - a semi-implicit time step for pipe networks, with circular conduits, prismatic storage units, power-law outlets and head–flow pumps;
-> - a reader for Benchmark1D2D drainage networks.
+> - a semi-implicit time step for pipe networks: circular, trapezoidal and rectangular conduits, prismatic storage, power-law outlets, head–flow pumps, flap gates, flooding;
+> - a first 2D model on Cartesian grids with subgrid terrain;
+> - 1D–2D coupling in one solve: manhole–surface exchange, normal-depth edges;
+> - readers for Benchmark1D2D networks and coupled models, and for EPA SWMM 5 `.inp` files (hydraulics subset).
 >
-> - **2D:** a first 2D model on Cartesian grids with subgrid terrain.
+> On Benchmark1D2D's own scorer it passes the five drainage cases (A1D-001 to 005, [results](docs/results/stage1a-benchmark1d2d.md)), the 2D Thacker bowl (A2A-001) with its convergence-order test, and the three analytic coupled cases (A12-010 to 012, [results](docs/results/stage2b-coupled.md)). It does **not** yet match EPA SWMM 5.2.4 on EXTRAN Example 1 within the 1 % parity gate ([results and diagnosis](docs/results/stage1b-extran.md)).
 >
-> On Benchmark1D2D's own scorer ([results](docs/results/stage1a-benchmark1d2d.md)) it passes all five drainage cases (A1D-001 to A1D-005) and the 2D Thacker bowl (A2A-001), including the convergence-order test.
->
-> Not built yet: other cross-sections, weirs and orifices, 1D–2D coupling, 2D input files and boundaries, hydrology and SWMM `.inp` input. **Nothing here is ready for engineering use.**
+> Not built yet: weirs, orifices and other structures from `.inp`, other shapes, storage curves, 2D input files, hydrology. **Nothing here is ready for engineering use.**
 
 ## Aims
 
@@ -36,6 +36,8 @@
 ```bash
 cargo test --workspace                       # unit, property and benchmark tests
 cargo run --release -p inundate-cli -- run path/to/network.json --out results.csv
+cargo run --release -p inundate-cli -- run path/to/model.inp --out results.csv      # EPA SWMM 5 input
+cargo run --release -p inundate-cli -- couple path/to/coupling.json --out results.csv
 scripts/score_benchmark1d2d.sh /path/to/benchmark1d2d   # score with Benchmark1D2D's scorer
 ```
 

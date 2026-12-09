@@ -11,7 +11,9 @@
 //! `n`. These choices were measured on Benchmark1D2D A1D-005; see spec 4.3.
 
 use crate::newton::{ATOL_FLOOR, Edge, NewtonOptions, NewtonStats, SolveError, solve};
-use crate::section::{critical_depth, normal_depth};
+use crate::section::critical_depth;
+use crate::swmm5;
+pub use crate::swmm5::NormalFlowLimit;
 use inundate_geom::{Hinges, Pixels, Prismatic, Section, VolumeFn};
 
 /// Standard gravity, m/s² (the value Benchmark1D2D's references use).
@@ -1039,17 +1041,6 @@ pub struct StepOptions {
     pub swmm_momentum: bool,
 }
 
-/// EPA SWMM's tests for limiting a conduit to its normal flow (`NORMAL_FLOW_LIMITED`; spec 8).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NormalFlowLimit {
-    /// The water surface slopes less than the conduit (upstream depth below downstream).
-    Slope,
-    /// The upstream end is at or above Froude 1.
-    Froude,
-    /// Either test.
-    Both,
-}
-
 /// The advection scheme of 2D faces (spec 4.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum FaceAdvection {
@@ -1079,57 +1070,6 @@ pub const SD_FILM_DEPTH: f64 = 1e-8;
 fn face_velocity(state: &State, nf0: usize, k: usize, area: f64) -> f64 {
     let a = state.face_area.get(k).copied().unwrap_or(area);
     if a > 0.0 { state.q[nf0 + k] / a } else { 0.0 }
-}
-
-/// EPA SWMM 5's normal flow limit for a conduit (`dwflow.c`, `checkNormalFlow`; public
-/// domain; spec 8): `Some((Q_N, dQ_N/dh₁))` when the conduit, flowing forwards at `q_dyn`, is
-/// to carry its normal flow at the upstream depth `h_from` instead.
-fn normal_flow_limit(
-    k: &Conduit,
-    rule: NormalFlowLimit,
-    q_dyn: f64,
-    h_from: f64,
-    h_to: f64,
-    g: f64,
-) -> Option<(f64, f64)> {
-    let full = k.section.depth();
-    if q_dyn <= 0.0 || h_from <= 0.0 || h_from >= full {
-        return None;
-    }
-    let outfall = matches!(k.from, End::Head(_)) || matches!(k.to, End::Head(_));
-    let slope_test = matches!(rule, NormalFlowLimit::Slope | NormalFlowLimit::Both) || outfall;
-    let mut check = slope_test && h_from < h_to;
-    if !check
-        && matches!(rule, NormalFlowLimit::Froude | NormalFlowLimit::Both)
-        && !outfall
-        && h_to > 0.0
-    {
-        // SWMM's link_getFroude: v / √(g · A/T) at the upstream depth.
-        let (a1, t1) = (k.section.area(h_from), k.section.top_width(h_from));
-        check = t1 > 0.0 && (q_dyn / a1) / (g * a1 / t1).sqrt() >= 1.0;
-    }
-    if !check {
-        return None;
-    }
-    let s0 = ((k.z_from - k.z_to) / k.length).abs();
-    let q_norm = |h: f64| {
-        let a = k.section.area(h);
-        let p = k.section.perimeter(h);
-        if a > 0.0 && p > 0.0 {
-            s0.sqrt() / k.n * a * (a / p).powf(2.0 / 3.0)
-        } else {
-            0.0
-        }
-    };
-    let q_n = q_norm(h_from);
-    if q_n >= q_dyn {
-        return None;
-    }
-    let dh = 1e-6 * full;
-    let lo = (h_from - dh).max(0.0);
-    let hi = (h_from + dh).min(full);
-    let dq_n = ((q_norm(hi) - q_norm(lo)) / (hi - lo)).max(0.0);
-    Some((q_n, dq_n))
 }
 
 /// Whether a wet face with this area, wet width and velocity carries advection.
@@ -1300,62 +1240,44 @@ pub fn step(
         let from_upwind = q > 0.0 || (q == 0.0 && eta_f >= eta_t);
         let (h_from, h_to) = (eta_f - k.z_from, eta_t - k.z_to);
         let h_up = if from_upwind { h_from } else { h_to };
-        let swmm = opts.swmm_momentum.then(|| {
-            let offset = |e: End, z: f64| match e {
-                End::Volume(i) => z - net.volumes[i].bottom(),
-                // An outfall's offset counts from its water level (EPA SWMM's getFlowClass).
-                End::Head(h) => (z - h).max(0.0),
-            };
-            SwmmEnds::new(
+        // EPA SWMM 5 compatibility mode (spec 8): its own conduit update, in `swmm5`.
+        let mut swmm_subcritical = true;
+        if opts.swmm_momentum {
+            match swmm5::conduit_update(
+                net,
                 k,
                 q,
                 (eta_f, eta_t),
-                (offset(k.from, k.z_from), offset(k.to, k.z_to)),
-                g,
-            )
-        });
-        if let Some(e) = &swmm {
-            // EPA SWMM keeps the end-mean area of a dry conduit as its next `aOld`.
-            new_conduit_area[j] = 0.5 * (e.a1 + e.a2);
-        }
-        let dry = match &swmm {
-            Some(e) => e.class == SwmmClass::Dry || e.a_mid <= SWMM_FUDGE * SWMM_FUDGE,
-            None => k.section.area(h_up) <= 0.0,
-        };
-        if dry {
-            continue; // dry link: no flow, no conductance
-        }
-        q_old[j] = q;
-        if let Some(e) = &swmm {
-            // EPA SWMM 5's momentum update (spec 8), with Q^n in place of EPA SWMM's
-            // Picard iterate and θ-weighted gravity.
-            new_conduit_area[j] = e.a_mid;
-            let a_old = state
-                .conduit_area
-                .get(j)
-                .copied()
-                .unwrap_or(e.a_mid)
-                .max(SWMM_FUDGE * SWMM_FUDGE);
-            let t = swmm_momentum(k, e, q, a_old, e.h1 >= e.h2, opts, dt);
-            max_courant = max_courant.max(t.v.abs() * dt / k.length);
-            let k_head = g * t.a_wtd / (k.length * t.denom);
-            if e.class == SwmmClass::Subcritical {
-                c[j] = k_head;
-                big_g[j] = (q + t.dq34
-                    - g * dt * (1.0 - theta) * t.a_wtd / k.length * (eta_t - eta_f))
-                    / t.denom;
-            } else {
-                // One end at critical (or normal) depth: its head is fixed, and the flow
-                // follows the other end only. Taken, as the normal flow limit is, as the
-                // tangent at the time-n levels in the symmetric form of structures
-                // (Section 6.1): Q = Q* + k (Δη_from − Δη_to).
-                let q_star = (q + t.dq34 - g * dt * t.a_wtd / k.length * (e.h2 - e.h1)) / t.denom;
-                let dq = theta * dt * k_head;
-                th[j] = 1.0;
-                big_g[j] = q_star - dq * (eta_f - eta_t);
-                c[j] = dq / dt;
+                state.conduit_area.get(j).copied(),
+                opts,
+                dt,
+            ) {
+                swmm5::Update::Dry { area } => {
+                    new_conduit_area[j] = area;
+                    continue; // dry link: no flow, no conductance
+                }
+                swmm5::Update::Wet {
+                    th: t,
+                    big_g: gg,
+                    c: cc,
+                    area,
+                    v,
+                    subcritical,
+                } => {
+                    new_conduit_area[j] = area;
+                    q_old[j] = q;
+                    max_courant = max_courant.max(v.abs() * dt / k.length);
+                    th[j] = t;
+                    big_g[j] = gg;
+                    c[j] = cc;
+                    swmm_subcritical = subcritical;
+                }
             }
         } else {
+            if k.section.area(h_up) <= 0.0 {
+                continue; // dry link: no flow, no conductance
+            }
+            q_old[j] = q;
             let h = 0.5 * (h_from.max(0.0) + h_to.max(0.0));
             let area = k.section.area(h);
             let r = area / k.section.perimeter(h);
@@ -1398,16 +1320,11 @@ pub fn step(
             big_g[j] =
                 (q - adv - g * dt * (1.0 - theta) * area / k.length * (eta_t - eta_f)) / denom;
         }
-        // EPA SWMM checks the normal flow limit only for its subcritical and supercritical
-        // classes, never at a critical end.
-        let swmm_sub = swmm
-            .as_ref()
-            .is_none_or(|e| e.class == SwmmClass::Subcritical);
-        if let (Some(rule), true) = (opts.normal_flow_limit, swmm_sub) {
-            // EPA SWMM 5's normal flow limit (dwflow.c, checkNormalFlow; public domain),
-            // decided at time n against the dynamic flow at time-n levels (spec 8).
+        if let (Some(rule), true) = (opts.normal_flow_limit, swmm_subcritical) {
+            // EPA SWMM 5's normal flow limit (spec 8), decided at time n against the dynamic
+            // flow at time-n levels; never at a critical end, as in EPA SWMM.
             let q_dyn = big_g[j] - theta * dt * c[j] * (eta_t - eta_f);
-            if let Some((q_n, dq_n)) = normal_flow_limit(k, rule, q_dyn, h_from, h_to, g) {
+            if let Some((q_n, dq_n)) = swmm5::normal_flow_limit(k, rule, q_dyn, h_from, h_to, g) {
                 th[j] = 1.0;
                 big_g[j] = q_n - dq_n * (eta_f - eta_t);
                 c[j] = dq_n / dt;
@@ -2337,226 +2254,6 @@ enum Regime {
     /// and the non-oscillatory weight `θ` for `k_s`. Used when the tangent or the free law
     /// would carry water past the level of its source within the step.
     Secant(f64, f64),
-}
-
-/// EPA SWMM 5's `FUDGE` (0.0001 ft), m: the least depth of a conduit end (`dwflow.c`).
-const SWMM_FUDGE: f64 = 0.0001 * 0.3048;
-
-/// EPA SWMM 5's flow classes of a conduit (`dwflow.c`, `getFlowClass`), as Inundate uses
-/// them: its supercritical class acts as subcritical here, and its three dry classes as one.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SwmmClass {
-    Subcritical,
-    /// The upstream end at the lesser of critical and normal depth.
-    UpCritical,
-    /// The downstream end at the lesser of critical and normal depth.
-    DnCritical,
-    /// No flow: both ends dry, or one end dry with the other end's head below its invert.
-    Dry,
-}
-
-/// A conduit's end and mid-section geometry as EPA SWMM 5 takes it (`dwflow.c`,
-/// `dwflow_findConduitFlow`, `getFlowClass` and `findSurfArea`; public domain): heads raised
-/// to the end inverts, depths at least [`SWMM_FUDGE`] and at most full, and an end at the
-/// lesser of critical and normal depth where its class says so.
-struct SwmmEnds {
-    class: SwmmClass,
-    h1: f64,
-    h2: f64,
-    y1: f64,
-    y2: f64,
-    a1: f64,
-    a2: f64,
-    a_mid: f64,
-    y_mid: f64,
-}
-
-impl SwmmEnds {
-    /// `levels` are the end nodes' levels, `offsets` the conduit's end offsets above its
-    /// nodes' inverts (for an outfall, above its level), `q` the flow at time `n`.
-    fn new(k: &Conduit, q: f64, levels: (f64, f64), offsets: (f64, f64), g: f64) -> Self {
-        let full = k.section.depth();
-        let mut h1 = levels.0.max(k.z_from);
-        let mut h2 = levels.1.max(k.z_to);
-        // Unclamped depths decide the class; EPA SWMM's `y > FUDGE` tests them.
-        let (d1, d2) = (h1 - k.z_from, h2 - k.z_to);
-        let mut y1 = d1.max(SWMM_FUDGE).min(full);
-        let mut y2 = d2.max(SWMM_FUDGE).min(full);
-        // The lesser of critical and normal depth for |q| (link_getYcrit, link_getYnorm).
-        let end_depth = || {
-            let s0 = ((k.z_from - k.z_to) / k.length).abs();
-            let yc = critical_depth(&k.section, q.abs(), g);
-            let yn = normal_depth(&k.section, k.n, s0, q.abs());
-            (yc, yn)
-        };
-        let wet = |d: f64| d > SWMM_FUDGE;
-        let class = if y1 >= full && y2 >= full {
-            SwmmClass::Subcritical
-        } else if wet(d1) && wet(d2) {
-            if q < 0.0 && offsets.0 > 0.0 {
-                let (yc, yn) = end_depth();
-                if y1 < yc.min(yn) {
-                    SwmmClass::UpCritical
-                } else {
-                    SwmmClass::Subcritical
-                }
-            } else if q >= 0.0 && offsets.1 > 0.0 {
-                let (yc, yn) = end_depth();
-                if y2 < yc.min(yn) {
-                    SwmmClass::DnCritical
-                } else {
-                    SwmmClass::Subcritical
-                }
-            } else {
-                SwmmClass::Subcritical
-            }
-        } else if !wet(d1) && !wet(d2) {
-            SwmmClass::Dry
-        } else if wet(d2) {
-            if h2 < k.z_from {
-                SwmmClass::Dry // UP_DRY
-            } else if offsets.0 > 0.0 {
-                SwmmClass::UpCritical
-            } else {
-                SwmmClass::Subcritical
-            }
-        } else if h1 < k.z_to {
-            SwmmClass::Dry // DN_DRY
-        } else if offsets.1 > 0.0 {
-            SwmmClass::DnCritical
-        } else {
-            SwmmClass::Subcritical
-        };
-        // findSurfArea: a critical end takes the lesser of critical and normal depth, and a
-        // dry end of a dry class the least depth.
-        match class {
-            SwmmClass::UpCritical => {
-                let (yc, yn) = end_depth();
-                y1 = yc.min(yn).max(SWMM_FUDGE);
-                h1 = k.z_from + y1;
-            }
-            SwmmClass::DnCritical => {
-                let (yc, yn) = end_depth();
-                y2 = yc.min(yn).max(SWMM_FUDGE);
-                h2 = k.z_to + y2;
-            }
-            SwmmClass::Dry => {
-                if !wet(d1) {
-                    y1 = SWMM_FUDGE;
-                }
-                if !wet(d2) {
-                    y2 = SWMM_FUDGE;
-                }
-            }
-            SwmmClass::Subcritical => {}
-        }
-        let y_mid = 0.5 * (y1 + y2);
-        Self {
-            class,
-            h1,
-            h2,
-            y1,
-            y2,
-            a1: k.section.area(y1),
-            a2: k.section.area(y2),
-            a_mid: k.section.area(y_mid),
-            y_mid,
-        }
-    }
-}
-
-/// The terms of EPA SWMM 5's conduit momentum update (`dwflow.c`, `dwflow_findConduitFlow`).
-struct SwmmTerms {
-    /// Velocity, `Q / A_mid`.
-    v: f64,
-    /// Upstream-weighted area of the gravity term.
-    a_wtd: f64,
-    /// `dq3 + dq4`: the inertial terms.
-    dq34: f64,
-    /// `1 + dq1`: one plus the friction term.
-    denom: f64,
-}
-
-/// Whether a section has a lid (EPA SWMM's `!xsect_isOpen`).
-fn is_closed(s: &Section) -> bool {
-    match *s {
-        Section::Circular { .. } => true,
-        Section::Trapezoid { closed, .. } => closed,
-        Section::Shaped(sh) => !sh.is_open(),
-    }
-}
-
-/// EPA SWMM 5's momentum terms for conduit `k` at flow `q` (`dwflow.c`,
-/// `dwflow_findConduitFlow`; public domain; spec 8). `a_old` is the mid-section area of the
-/// previous step and `from_higher` whether the upstream head is at least the downstream one.
-/// EPA SWMM's `h1 ≥ h2` compares heads raised to the end inverts; Inundate's levels are not
-/// raised, which differs only when an end is dry.
-fn swmm_momentum(
-    k: &Conduit,
-    e: &SwmmEnds,
-    q: f64,
-    a_old: f64,
-    from_higher: bool,
-    opts: &StepOptions,
-    dt: f64,
-) -> SwmmTerms {
-    let g = opts.g;
-    let s = &k.section;
-    let full = s.depth();
-    let hyd_rad = |y: f64| {
-        let p = s.perimeter(y);
-        if p > 0.0 { s.area(y) / p } else { 0.0 }
-    };
-    let (r1, r_mid) = (hyd_rad(e.y1), hyd_rad(e.y_mid));
-    let is_full = e.y1 >= full && e.y2 >= full;
-    let v = q / e.a_mid;
-    // link_getFroude (link.c): zero for an empty conduit or a full closed one.
-    let width = s.top_width(e.y_mid);
-    let fr = if e.y_mid <= SWMM_FUDGE || (is_closed(s) && full - e.y_mid <= SWMM_FUDGE) {
-        0.0
-    } else if width > 0.0 {
-        v.abs() / (g * e.a_mid / width).sqrt()
-    } else {
-        0.0
-    };
-    let mut sigma = if fr <= 0.5 {
-        1.0
-    } else if fr >= 1.0 {
-        0.0
-    } else {
-        2.0 * (1.0 - fr)
-    };
-    // Upstream weighting of area and hydraulic radius by the Froude-based factor, whatever
-    // the damping option (EPA SWMM's version of R. Dickinson's slope weighting).
-    let rho = if !is_full && q > 0.0 && from_higher {
-        sigma
-    } else {
-        1.0
-    };
-    let a_wtd = e.a1 + (e.a_mid - e.a1) * rho;
-    let r_wtd = r1 + (r_mid - r1) * rho;
-    if !opts.conduit_damping {
-        sigma = 1.0; // INERTIAL_DAMPING NONE
-    }
-    if opts.momentum == Momentum::LocalInertial || (is_full && is_closed(s)) {
-        sigma = 0.0;
-    }
-    let dq1 = if r_wtd > 0.0 {
-        dt * g * k.n * k.n / r_wtd.powf(4.0 / 3.0) * v.abs()
-    } else {
-        0.0
-    };
-    let dq34 = if sigma > 0.0 {
-        2.0 * v * (e.a_mid - a_old) * sigma + dt * v * v * (e.a2 - e.a1) / k.length * sigma
-    } else {
-        0.0
-    };
-    SwmmTerms {
-        v,
-        a_wtd,
-        dq34,
-        denom: 1.0 + dq1,
-    }
 }
 
 /// EPA SWMM's partial inertial damping (Rossman 2017, Vol. II, dynamic wave): the advection

@@ -129,9 +129,21 @@ The user sets the maximum step. The engine reduces it only when an explicit cons
 - **What it guarantees, under the paper's stated hypotheses:**
   - the solution exists and is unique;
   - the outer and inner iterations converge monotonically;
-  - water levels never go below the bed, so depths stay non-negative.
+  - every volume stays non-negative, `V_i(η_i) ≥ 0`, and continuity holds exactly. So no volume is drained below empty, and no depth clipping is needed. (A dry volume's `η` may sit below its bed; its depth is `0`.)
 - **Where the textbook guarantees can fail:** Inundate's code must meet those hypotheses exactly, so any departure is a spec change. A known trap, found in related work, is a volume function that returns a non-zero slope below the bed. That breaks finite termination while monotone convergence still holds.
 - **Tolerance and reporting:** the stopping test is on the volume residual, in m³. The per-step mass error is reported in the run summary.
+
+#### 5.2.1 The iteration as implemented
+
+This is written from the method as understood here. Checking it line by line against Casulli & Zanolli (2012) is part of the Stage 1 review.
+
+1. **The split.** Each `V_i = P_i − Q_i`, with `P_i` and `Q_i` non-decreasing and convex, and slopes `p_i = P_i'` and `q_i = Q_i'`. Both are zero below the volume's lowest point.
+   - Open terrain and prismatic storage: `Q_i = 0`.
+   - A closed conduit: `p_i` is the running maximum of the top width (times length), and `q_i = p_i − V_i'`.
+2. **Outer iteration (`m`).** `Q` is replaced by its tangent at `η^m`. Because `Q` is convex, the tangent lies below `Q`, so the linearized volume function lies at or above `V`. Each outer solution is therefore at or below the true solution, and the outer iterates increase monotonically. The first outer iterate starts from each volume's lowest point, where `q = 0`.
+3. **Inner iteration (`k`).** Newton's method on `P(η) − Q(η^m) − q(η^m)(η − η^m) + T η = b`, which is convex in `η`. Each step solves the symmetric system `(diag(p(η^{m,k}) − q(η^m)) + T) η^{m,k+1} = right-hand side`. After the first step the iterates lie at or above the outer solution and decrease monotonically. For piecewise-linear volume functions, such as subgrid pixels, Newton's method terminates in finitely many steps in exact arithmetic.
+4. **Isolated volumes.** A volume with no conducting link in the step (all `c_j = 0`) is solved on its own as the scalar equation `V_i(η_i) = b_i`. If `b_i = 0`, its level is left unchanged.
+5. **Singular systems.** These are prevented by the condition of Section 3.4, which the input checker enforces. The solver reports, rather than hides, a singular or non-convergent system.
 
 ### 5.3 Determinism
 
@@ -224,13 +236,15 @@ Speed and accuracy figures in any document come only from recorded runs: commit,
 | 3 | Hydrology ports | Routine-level parity with EPA SWMM 5 |
 | 4 | Quality, controls in full, Python bindings, GPU backend | Benchmark1D2D A1P-030 and parity |
 
-## 12. Decisions for the owner before Stage 1
+## 12. Decisions (adopted 2026-12-09)
 
-1. **Default momentum model:** full momentum with conservative advection, or local inertial. Recommendation: full momentum, with local inertial as an option. Full momentum is what hydraulic jumps and bores need; local inertial is the robust fallback.
-2. **Conduit segmentation:** one segment per conduit (SWMM's layout, best for parity), or split long conduits (better accuracy). Recommendation: one by default, splitting as an option.
-3. **Units:** SI internally, reading and writing SWMM's US units at the boundary. Recommendation: yes.
-4. **GPU backend:** CUDA first (via `cudarc`, matching Bill's stack), or portable `wgpu`. Recommendation: decide at Stage 2. It is not needed for Stage 1.
-5. **Minimum supported Rust version and platforms:** recommendation: the latest stable Rust, on Linux, Windows and macOS CI.
+The owner delegated these decisions. The recommended option was adopted in each case, and any of them can be reopened by a spec change.
+
+1. **Default momentum model:** full momentum with the conservative advection of Section 4.3, option 1. Local inertial and diffusion wave are options.
+2. **Conduit segmentation:** one segment per conduit by default (SWMM's layout). Splitting long conduits is an option.
+3. **Units:** SI internally. SWMM's US units are converted when input is read and output written.
+4. **GPU backend:** deferred to Stage 2. Stage 1 is CPU only.
+5. **Rust and platforms:** the latest stable Rust (1.97 at adoption), edition 2024. CI on Linux, Windows and macOS.
 
 ## 13. References
 

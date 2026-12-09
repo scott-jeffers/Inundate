@@ -577,8 +577,19 @@ pub fn parse_inp(text: &str, max_segment: Option<f64>) -> Result<InpModel, Model
         junction_area,
         max_segment,
     };
+    let file_conduits = raw.conduits.len();
     let mut model = build_model(raw)?;
     let file_links = model.link_ids.len();
+    if let Some(dx) = max_segment
+        && model.net.conduits.len() > file_conduits
+    {
+        notes.push(format!(
+            "conduits longer than {dx} m are split into equal segments (spec 3.1): {} \
+conduits in the file, {} segments; --max-segment none keeps one link per conduit",
+            file_conduits,
+            model.net.conduits.len()
+        ));
+    }
     // Flooding: with ponding off, water above a junction's rim (its full depth plus surcharge
     // depth) leaves the system, as SWMM's flooding does. A clipped outflow to a level below
     // the rim, solved exactly (spec 8).

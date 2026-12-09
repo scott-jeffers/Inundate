@@ -13,7 +13,7 @@
 
 #![forbid(unsafe_code)]
 
-use inundate_hydraulics::step::{Momentum, StepOptions};
+use inundate_hydraulics::step::{FaceAdvection, Momentum, StepOptions};
 use inundate_io::coupled::{parse_coupling, simulate_coupled};
 use inundate_io::inp::{parse_inp, simulate_inp};
 use inundate_io::{parse_network_with, results_csv, simulate};
@@ -30,6 +30,7 @@ struct Args {
     dt_max: f64,
     courant: f64,
     local_inertial: bool,
+    stelling: bool,
     max_segment: Option<f64>,
     out: Option<String>,
 }
@@ -48,6 +49,7 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
         dt_max: 10.0,
         courant: 0.9,
         local_inertial: false,
+        stelling: false,
         max_segment: None,
         out: None,
     };
@@ -62,6 +64,7 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
             "--dt-max" => a.dt_max = num(it.next(), "--dt-max")?,
             "--courant" => a.courant = num(it.next(), "--courant")?,
             "--local-inertial" => a.local_inertial = true,
+            "--stelling-duinmeijer" => a.stelling = true,
             "--max-segment" => a.max_segment = Some(num(it.next(), "--max-segment")?),
             "--out" => a.out = Some(it.next().ok_or("--out needs a path")?),
             other => return Err(format!("unknown option {other}\n{USAGE}")),
@@ -76,6 +79,11 @@ fn options(a: &Args) -> StepOptions {
             Momentum::LocalInertial
         } else {
             Momentum::Full
+        },
+        face_advection: if a.stelling {
+            FaceAdvection::StellingDuinmeijer
+        } else {
+            FaceAdvection::Damped
         },
         ..StepOptions::default()
     }

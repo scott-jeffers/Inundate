@@ -38,6 +38,19 @@ Every run conserves mass: the sum of per-step mass errors is below 2 × 10⁻⁶
 
 4. **Full advection is unstable at the free outfall.** With `NONE` the outfall 10208 peaks 48–51 % high and pipe 1030 reaches 183 cfs against SWMM's 122. Inundate's conduit advection is a centred momentum-flux difference, which needs damping above Froude 1 (SWMM's own reason for `PARTIAL`).
 
+## Tried and rejected
+
+**SWMM's `NORMAL_FLOW_LIMITED`, decided at time `n`.** A conduit whose flow had reached the Manning normal flow at its upstream depth (with SWMM's slope and Froude tests) was solved as a free link: a function of the upstream level only, using the two-pass solve of spec 7. Diagnosis behind it: with the area at the mean end depth, a rise in the *downstream* depth of a steep link increases its conveyance, a positive feedback that fits finding 1; the normal-flow limit removes that dependence. Measured:
+
+| Run | Worst node peak depth | Worst link volume |
+| :--- | :--- | :--- |
+| file as is (NONE), one segment | +1141 % (80608) | −82.1 % |
+| file as is (NONE), 75 m segments | +14.0 % (outfall) | −3.8 % |
+| PARTIAL, one segment | +33.4 % (16009) | +4.2 % |
+| PARTIAL, 75 m segments | −7.5 % (81009) | −4.5 % |
+
+Decided once per step, the limit switches on and off from step to step; with full advection, junction 80608 swung between flooding and 899 ft. Rejected. The code is kept on the `experiment/normal-flow-limit` branch. A version that decides the limit inside the nonlinear solve (as SWMM does within its iterations) is still open.
+
 ## Next steps (proposed, not started)
 
 - Decide in the spec how a SWMM conduit is discretized by default: one link (SWMM's layout, needed for parity) or segments (needed for accuracy). Finding 1 says one link per long conduit is not safe with mean-depth areas; the options are an upwind-weighted area near the crown, or splitting by default.

@@ -425,6 +425,7 @@ fn flap_gate_blocks_reverse_flow() {
                 z_from: 0.0,
                 z_to: 0.0,
                 flap_gate: gate,
+                closed: false,
             }],
             structures: Vec::new(),
             faces: Vec::new(),

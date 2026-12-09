@@ -10,8 +10,8 @@ use std::collections::HashMap;
 
 use inundate_hydraulics::step::{State, StructureKind};
 
-use crate::Model;
 use crate::inp::FT;
+use crate::{Gate, Model, SEGMENT_MARK};
 
 /// Cubic feet per second in m³/s.
 const CFS: f64 = FT * FT * FT;
@@ -19,11 +19,19 @@ const CFS: f64 = FT * FT * FT;
 /// Seconds per day.
 const DAY: f64 = 86_400.0;
 
+/// How far EPA SWMM's control clock runs ahead of the routing time, s: `getDateTime`
+/// (`swmm5.c`) adds 1 ms, so a premise such as `TIME > 1` is already true at the step that
+/// starts at 1 h.
+const CLOCK_LEAD: f64 = 0.001;
+
 /// A link whose setting the controls change: its network index and its kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Controlled {
     Pump,
     Outlet,
+    Orifice,
+    Weir,
+    Conduit,
 }
 
 /// What a premise reads.
@@ -129,12 +137,17 @@ struct Rule {
     otherwise: Vec<Action>,
 }
 
-/// A link whose setting may change: a pump or an outlet.
+/// A link whose setting may change: a pump or an outlet, or an orifice, weir or conduit that
+/// an action names.
 #[derive(Debug, Clone, PartialEq)]
 struct Link {
-    /// Network link index.
+    /// Network link index (a split conduit's middle segment).
     link: usize,
     kind: Controlled,
+    /// An orifice's or weir's law at any setting.
+    gate: Option<Gate>,
+    /// A conduit's segments, by network link index.
+    segments: Vec<usize>,
     /// EPA SWMM's `setting` and `targetSetting`.
     setting: f64,
     target: f64,
@@ -241,12 +254,6 @@ pub struct Context<'a> {
     pub curves: &'a HashMap<String, Vec<(f64, f64)>>,
     /// Time series by name, `(s from the start, value)`.
     pub series: &'a HashMap<String, Vec<(f64, f64)>>,
-    /// Ids of the file's orifices (their settings are not read yet).
-    pub orifices: &'a [String],
-    /// Ids of the file's weirs (their settings are not read yet).
-    pub weirs: &'a [String],
-    /// Ids of the file's conduits (their status is not read yet).
-    pub conduits: &'a [String],
 }
 
 const RULE_WORDS: [&str; 9] = [
@@ -302,8 +309,8 @@ impl Controls {
     /// # Errors
     ///
     /// A message naming the line, for anything EPA SWMM refuses, and for what Inundate does not
-    /// read yet: named variables and expressions, rain gages, junction volumes, conduit
-    /// depths, velocities and full flows, and settings of orifices, weirs and conduits.
+    /// read yet: named variables and expressions, rain gages, junction volumes, and conduit
+    /// depths, velocities and full flows.
     #[allow(clippy::too_many_lines)]
     pub fn parse(lines: &[Vec<String>], cx: &Context) -> Result<Self, String> {
         let m = cx.model;
@@ -338,6 +345,8 @@ impl Controls {
             links.push(Link {
                 link: j,
                 kind,
+                gate: None,
+                segments: Vec::new(),
                 setting,
                 target: setting,
                 last_set: -cx.start_clock,
@@ -411,7 +420,7 @@ impl Controls {
                             Self::premise(tok, kw == 3, &link_of, &node_of).map_err(|e| err(&e))?;
                         rule.premises.push(p);
                     } else {
-                        let a = Self::action(tok, &link_of, &controlled, &links, cx)
+                        let a = Self::action(tok, &link_of, &mut controlled, &mut links, cx)
                             .map_err(|e| err(&e))?;
                         if after(a.1) {
                             return Err(err("another clause on the same line"));
@@ -428,7 +437,7 @@ impl Controls {
                     if !ok {
                         return Err(err("clause out of order"));
                     }
-                    let a = Self::action(tok, &link_of, &controlled, &links, cx)
+                    let a = Self::action(tok, &link_of, &mut controlled, &mut links, cx)
                         .map_err(|e| err(&e))?;
                     if after(a.1) {
                         return Err(err("another clause on the same line"));
@@ -647,44 +656,73 @@ impl Controls {
     }
 
     /// EPA SWMM `addAction` and `setActionSetting`. Returns the action and the index of the
-    /// token after it.
+    /// token after it. An orifice, weir or conduit that an action names becomes controlled.
     fn action(
         tok: &[String],
         link_of: &dyn Fn(&str) -> Option<usize>,
-        controlled: &HashMap<usize, usize>,
-        links: &[Link],
+        controlled: &mut HashMap<usize, usize>,
+        links: &mut Vec<Link>,
         cx: &Context,
     ) -> Result<(Action, usize), String> {
         if tok.len() < 6 {
             return Err("too few items".into());
         }
+        // EPA SWMM acts on conduits, pumps, orifices, weirs and outlets, not on a LINK.
         let obj = find_match(&tok[1], &OBJECT_WORDS)
-            .filter(|o| (2..=7).contains(o))
+            .filter(|o| (3..=7).contains(o))
             .ok_or_else(|| format!("cannot act on {}", tok[1]))?;
         let id = tok[2].as_str();
         let link = link_of(id).ok_or_else(|| format!("unknown link {id}"))?;
-        let named = |list: &[String]| list.iter().any(|x| x == id);
         let attr = find_match(&tok[3], &ATTRIB_WORDS)
             .map(|a| ATTRIB_WORDS[a])
             .ok_or_else(|| format!("unknown attribute {}", tok[3]))?;
-        if obj == 2 && named(cx.conduits) || obj == 3 {
-            return Err("conduit status actions are not read yet".into());
+        let m = cx.model;
+        let nc = m.net.conduits.len();
+        let not_a = || format!("{id} is not a {}", OBJECT_WORDS[obj]);
+        if let std::collections::hash_map::Entry::Vacant(e) = controlled.entry(link) {
+            let gate = m
+                .gates
+                .iter()
+                .find(|(s, _)| *s + nc == link)
+                .map(|(_, g)| g.clone());
+            let kind = match (obj, &gate) {
+                (3, _) if link < nc => Controlled::Conduit,
+                (5, Some(Gate::Orifice { .. })) => Controlled::Orifice,
+                (6, Some(Gate::Weir { .. })) => Controlled::Weir,
+                _ => return Err(not_a()),
+            };
+            // A split conduit's segments: its own id and those marked with it.
+            let mark = format!("{id}{SEGMENT_MARK}");
+            let segments = if kind == Controlled::Conduit {
+                (0..nc)
+                    .filter(|&k| m.link_ids[k] == id || m.link_ids[k].starts_with(&mark))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            e.insert(links.len());
+            links.push(Link {
+                link,
+                kind,
+                gate,
+                segments,
+                setting: 1.0,
+                target: 1.0,
+                last_set: -cx.start_clock,
+                switch: None,
+            });
         }
-        if (obj == 2 && named(cx.orifices)) || obj == 5 || (obj == 2 && named(cx.weirs)) || obj == 6
-        {
-            return Err("orifice and weir settings are not read yet".into());
-        }
-        let target = *controlled
-            .get(&link)
-            .ok_or_else(|| format!("{id} is not a {}", OBJECT_WORDS[obj]))?;
+        let target = controlled[&link];
         let kind = links[target].kind;
         let want = match obj {
-            4 => Some(Controlled::Pump),
-            7 => Some(Controlled::Outlet),
-            _ => None,
+            3 => Controlled::Conduit,
+            4 => Controlled::Pump,
+            5 => Controlled::Orifice,
+            6 => Controlled::Weir,
+            _ => Controlled::Outlet,
         };
-        if want.is_some_and(|w| w != kind) {
-            return Err(format!("{id} is not a {}", OBJECT_WORDS[obj]));
+        if want != kind {
+            return Err(not_a());
         }
         let mut setting = Setting::Fixed;
         let mut value = 1.0;
@@ -695,55 +733,59 @@ impl Controls {
                     .ok_or_else(|| format!("bad status {}", tok[5]))?
                     as f64;
             }
-            (Controlled::Pump | Controlled::Outlet, "SETTING") => {
-                match find_match(&tok[5], &["CURVE", "TIMESERIES", "PID"]) {
-                    Some(0) => {
-                        let name = tok.get(6).ok_or("too few items")?;
-                        let c = cx
-                            .curves
-                            .get(name)
-                            .ok_or_else(|| format!("unknown curve {name}"))?;
-                        setting = Setting::Curve(c.clone());
-                        next = 7;
+            (Controlled::Conduit, "STATUS") => {
+                value = find_match(&tok[5], &["CLOSED", "OPEN"])
+                    .ok_or_else(|| format!("bad status {}", tok[5]))?
+                    as f64;
+            }
+            (Controlled::Conduit, _) => return Err(format!("{attr} cannot be set on {id}")),
+            (_, "SETTING") => match find_match(&tok[5], &["CURVE", "TIMESERIES", "PID"]) {
+                Some(0) => {
+                    let name = tok.get(6).ok_or("too few items")?;
+                    let c = cx
+                        .curves
+                        .get(name)
+                        .ok_or_else(|| format!("unknown curve {name}"))?;
+                    setting = Setting::Curve(c.clone());
+                    next = 7;
+                }
+                Some(1) => {
+                    let name = tok.get(6).ok_or("too few items")?;
+                    let s = cx
+                        .series
+                        .get(name)
+                        .ok_or_else(|| format!("unknown time series {name}"))?;
+                    setting = Setting::Series(s.clone());
+                    next = 7;
+                }
+                Some(_) => {
+                    if tok.len() < 9 {
+                        return Err("too few items".into());
                     }
-                    Some(1) => {
-                        let name = tok.get(6).ok_or("too few items")?;
-                        let s = cx
-                            .series
-                            .get(name)
-                            .ok_or_else(|| format!("unknown time series {name}"))?;
-                        setting = Setting::Series(s.clone());
-                        next = 7;
+                    let g = |i: usize| -> Result<f64, String> {
+                        tok[i].parse().map_err(|_| format!("bad number {}", tok[i]))
+                    };
+                    setting = Setting::Pid {
+                        kp: g(6)?,
+                        ki: g(7)?,
+                        kd: g(8)?,
+                        e1: 0.0,
+                        e2: 0.0,
+                    };
+                    next = 9;
+                }
+                None => {
+                    value = tok[5]
+                        .parse()
+                        .map_err(|_| format!("bad number {}", tok[5]))?;
+                    if kind != Controlled::Pump && !(0.0..=1.0).contains(&value) {
+                        return Err(format!("bad setting {}", tok[5]));
                     }
-                    Some(_) => {
-                        if tok.len() < 9 {
-                            return Err("too few items".into());
-                        }
-                        let g = |i: usize| -> Result<f64, String> {
-                            tok[i].parse().map_err(|_| format!("bad number {}", tok[i]))
-                        };
-                        setting = Setting::Pid {
-                            kp: g(6)?,
-                            ki: g(7)?,
-                            kd: g(8)?,
-                            e1: 0.0,
-                            e2: 0.0,
-                        };
-                        next = 9;
-                    }
-                    None => {
-                        value = tok[5]
-                            .parse()
-                            .map_err(|_| format!("bad number {}", tok[5]))?;
-                        if kind == Controlled::Outlet && !(0.0..=1.0).contains(&value) {
-                            return Err(format!("bad setting {}", tok[5]));
-                        }
-                        if !(value.is_finite() && value >= 0.0) {
-                            return Err(format!("bad setting {}", tok[5]));
-                        }
+                    if !(value.is_finite() && value >= 0.0) {
+                        return Err(format!("bad setting {}", tok[5]));
                     }
                 }
-            }
+            },
             _ => return Err(format!("{attr} cannot be set on {id}")),
         }
         Ok((
@@ -779,6 +821,7 @@ impl Controls {
     /// A variable's value in the file's units at `t` s from the start (EPA SWMM
     /// `getVariableValue`); `None` is EPA SWMM's `MISSING`.
     fn value(&self, v: Var, m: &Model, state: &State, t: f64) -> Option<f64> {
+        let t = t + CLOCK_LEAD;
         let (len, flow) = if self.us_units { (FT, CFS) } else { (1.0, 1.0) };
         let clock = (self.start_clock + t) / DAY;
         #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
@@ -820,18 +863,26 @@ impl Controls {
                 let c = self.links.iter().find(|l| l.link == link);
                 match attr {
                     LinkAttr::Flow => Some(state.q[link] / flow),
-                    // A conduit's status (always open until conduit actions are read) or a
-                    // pump's setting; MISSING for other links.
+                    // A conduit's status or a pump's setting; MISSING for other links. A
+                    // conduit that no action names is always open.
                     LinkAttr::Status => match c {
-                        Some(l) if l.kind == Controlled::Pump => Some(l.setting),
+                        Some(l) if matches!(l.kind, Controlled::Pump | Controlled::Conduit) => {
+                            Some(l.setting)
+                        }
                         Some(_) => None,
                         None => (link < m.net.conduits.len()).then_some(1.0),
                     },
-                    // A pump's, orifice's or weir's setting (orifices and weirs are fully
-                    // open until their settings are read); MISSING for outlets and conduits,
-                    // as in EPA SWMM.
+                    // A pump's, orifice's or weir's setting (fully open if no action names
+                    // it); MISSING for outlets and conduits, as in EPA SWMM.
                     LinkAttr::Setting => match c {
-                        Some(l) if l.kind == Controlled::Pump => Some(l.setting),
+                        Some(l)
+                            if matches!(
+                                l.kind,
+                                Controlled::Pump | Controlled::Orifice | Controlled::Weir
+                            ) =>
+                        {
+                            Some(l.setting)
+                        }
                         Some(_) => None,
                         None => {
                             let nc = m.net.conduits.len();
@@ -923,7 +974,7 @@ impl Controls {
         match &mut a.setting {
             Setting::Fixed => {}
             Setting::Curve(c) => a.value = table_lookup(c, cv),
-            Setting::Series(s) => a.value = table_lookup(s, t),
+            Setting::Series(s) => a.value = table_lookup(s, t + CLOCK_LEAD),
             Setting::Pid { kp, ki, kd, e1, e2 } => {
                 // EPA SWMM getPIDSetting, with the step in minutes.
                 let dtm = dt / 60.0;
@@ -975,12 +1026,32 @@ impl Controls {
         }
     }
 
+    /// Sets a controlled link's setting in the network.
+    fn write(l: &Link, m: &mut Model, nc: usize) {
+        if l.kind == Controlled::Conduit {
+            for &k in &l.segments {
+                m.net.conduits[k].closed = l.setting == 0.0;
+            }
+            return;
+        }
+        let kind = &mut m.net.structures[l.link - nc].kind;
+        match (kind, &l.gate) {
+            (k, Some(g)) => *k = g.kind(l.setting),
+            (StructureKind::Pump { setting, .. } | StructureKind::DepthPump { setting, .. }, _) => {
+                *setting = l.setting;
+            }
+            (StructureKind::Rating(r), _) => r.setting = l.setting,
+            _ => unreachable!("controlled links are pumps, outlets, orifices, weirs, conduits"),
+        }
+    }
+
     /// Applies the pump switches and the rules at `t` s from the start, before a step of `dt`
     /// s from the state `state`, and sets the network's pumps and outlets (EPA SWMM
     /// `evaluateControlRules`). `inflow` is each node's external inflow at `t`, m³/s.
     pub fn apply(&mut self, m: &mut Model, state: &State, t: f64, dt: f64, inflow: &[f64]) {
-        // Pump startup and shutoff depths (link_setTargetSetting).
-        for l in &mut self.links {
+        // Pump startup and shutoff depths (link_setTargetSetting). Only a pump's target is
+        // reset: an orifice keeps moving towards its target between rule evaluations.
+        for l in self.links.iter_mut().filter(|l| l.kind == Controlled::Pump) {
             l.target = l.setting;
             if let Some((on, off, inlet, invert)) = l.switch {
                 let depth = state.eta[inlet] - invert;
@@ -1037,22 +1108,30 @@ impl Controls {
         if self.rule_step > 0.0 && t + dt >= self.next_rule + self.rule_step - 1e-3 {
             self.next_rule += self.rule_step;
         }
-        // Each changed setting (link_setSetting).
+        // Each changed setting (routing.c, evaluateControlRules; link.c, link_setSetting and
+        // orifice_setSetting): an orifice with an opening time moves `Δt / rate` a step towards
+        // its target, and reaches it within 0.001.
         let nc = m.net.conduits.len();
         for l in &mut self.links {
-            if l.target != l.setting {
-                if l.target * l.setting == 0.0 {
-                    l.last_set = t;
-                }
+            if l.target == l.setting {
+                continue;
+            }
+            if l.target * l.setting == 0.0 {
+                l.last_set = t + CLOCK_LEAD;
+            }
+            let rate = l.gate.as_ref().map_or(0.0, Gate::rate);
+            if rate == 0.0 || dt == 0.0 {
                 l.setting = l.target;
-            }
-            match &mut m.net.structures[l.link - nc].kind {
-                StructureKind::Pump { setting, .. } | StructureKind::DepthPump { setting, .. } => {
-                    *setting = l.setting;
+            } else {
+                let delta = l.target - l.setting;
+                let step = dt / rate;
+                if step + 0.001 >= delta.abs() {
+                    l.setting = l.target;
+                } else {
+                    l.setting += step.copysign(delta);
                 }
-                StructureKind::Rating(r) => r.setting = l.setting,
-                _ => unreachable!("controlled links are pumps and outlets"),
             }
+            Self::write(l, m, nc);
         }
         let nv = self.last_inflow.len();
         self.last_inflow.copy_from_slice(&inflow[..nv]);
@@ -1258,6 +1337,19 @@ AND SIMULATION DAYOFYEAR = 1\nTHEN PUMP P1 STATUS = ON",
             (
                 "RULE A\nIF NODE W1 DEPTH > 1\nTHEN OUTLET R3 SETTING = CURVE NONE",
                 "unknown curve",
+            ),
+            // EPA SWMM acts on conduits, pumps, orifices, weirs and outlets, not on a LINK.
+            (
+                "RULE A\nIF NODE W1 DEPTH > 1\nTHEN LINK P1 STATUS = ON",
+                "cannot act on LINK",
+            ),
+            (
+                "RULE A\nIF NODE W1 DEPTH > 1\nTHEN WEIR P1 SETTING = 0.5",
+                "not a WEIR",
+            ),
+            (
+                "RULE A\nIF NODE W1 DEPTH > 1\nTHEN CONDUIT R3 STATUS = CLOSED",
+                "not a CONDUIT",
             ),
             (
                 "RULE A\nIF GAGE G1 INTENSITY > 1\nTHEN PUMP P1 STATUS = ON",

@@ -38,6 +38,7 @@ fn random_network(rng: &mut Rng, n: usize) -> Network {
             z_from: inverts[a],
             z_to: inverts[b],
             flap_gate: false,
+            closed: false,
         });
     }
     let volumes = (0..n)
@@ -290,6 +291,7 @@ fn draining_to_a_boundary_balances() {
             z_from: net.volumes[0].bottom(),
             z_to: -1.0,
             flap_gate: false,
+            closed: false,
         });
         let mut s = State {
             eta: net
@@ -373,6 +375,7 @@ fn a1d001_normal_depth_by_time_stepping() {
                 z_from: inverts[i],
                 z_to: inverts[i] - 0.2,
                 flap_gate: false,
+                closed: false,
             })
             .collect();
         conduits.shrink_to_fit();
@@ -453,6 +456,7 @@ fn a1d002_surcharged_grade_line_by_time_stepping() {
             z_from: inverts[i],
             z_to: inverts[i] - 0.1,
             flap_gate: false,
+            closed: false,
         })
         .collect();
     let volumes: Vec<VolumeFn> = (0..5)
@@ -546,6 +550,7 @@ fn a1d005_backwater_through_manholes() {
             z_from: inverts[i],
             z_to: inverts[i] - 0.05,
             flap_gate: false,
+            closed: false,
         })
         .collect();
     let volumes: Vec<VolumeFn> = (0..20)
@@ -617,6 +622,7 @@ fn backflow_fills_a_nearly_dry_storage() {
             z_from: 0.0,
             z_to: z_out,
             flap_gate: false,
+            closed: false,
         }],
         structures: Vec::new(),
         faces: Vec::new(),

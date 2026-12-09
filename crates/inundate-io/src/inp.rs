@@ -27,7 +27,7 @@ use inundate_hydraulics::step::{
 };
 use std::collections::HashMap;
 
-use crate::controls::{Context as ControlContext, Controls};
+use crate::controls::{ConduitFacts, Context as ControlContext, Controls};
 use std::fmt::Write as _;
 
 pub(crate) const FT: f64 = 0.3048;
@@ -401,7 +401,12 @@ pub fn parse_inp(text: &str, max_segment: Option<f64>) -> Result<InpModel, Model
         if used.contains(&k.as_str()) {
             continue;
         }
-        if SOLVER_OPTIONS.contains(&k.as_str()) {
+        if k == "MIN_SLOPE" {
+            notes.push(format!(
+                "option {k} {v}: used only for the conduit slopes, full flows and normal \
+depths that control rules read"
+            ));
+        } else if SOLVER_OPTIONS.contains(&k.as_str()) {
             notes.push(format!(
                 "option {k} {v}: SWMM solver or hydrology control, not used"
             ));
@@ -1218,6 +1223,35 @@ ratings are supported",
     // A storage unit floods above its maximum depth: EPA SWMM (link.c, link_validate) does
     // not raise it to the link crowns unless the unit has a surcharge depth, which is not
     // read.
+    // For control-rule premises (spec 6.2): EPA SWMM's full depth of each node (MAXDEPTH),
+    // with a junction's and an outfall's raised to their links' crowns, and the conduits.
+    let max_depths: HashMap<String, f64> = js
+        .iter()
+        .map(|j| (j.id.clone(), j.max_depth.max(crown(&j.id))))
+        .chain(
+            storages
+                .iter()
+                .map(|st| (st.id.clone(), st.max_depth.expect("set by read_storage"))),
+        )
+        .chain(outfalls.iter().map(|o| (o.id.clone(), crown(&o.id))))
+        .collect();
+    let conduit_facts: HashMap<String, ConduitFacts> = conduits
+        .iter()
+        .map(|c| {
+            (
+                c.id.clone(),
+                ConduitFacts {
+                    from: c.from.clone(),
+                    to: c.to.clone(),
+                    section: c.section.unwrap_or(Section::Circular { d: c.d }),
+                    length: c.length,
+                    n: c.n,
+                    in_offset: c.in_offset,
+                    out_offset: c.out_offset,
+                },
+            )
+        })
+        .collect();
     let rims: Vec<(String, f64)> = js
         .iter()
         .map(|j| {
@@ -1294,6 +1328,18 @@ conduits in the file, {} segments; --max-segment none keeps one link per conduit
     let start_day = (start / 86_400.0).floor() as i64;
     #[allow(clippy::cast_precision_loss)]
     let start_clock = start - start_day as f64 * 86_400.0;
+    // MIN_SLOPE, in percent (project.c): it changes conduits' slopes as control rules read
+    // them.
+    let min_slope = match opt("MIN_SLOPE") {
+        None => 0.0,
+        Some(v) => {
+            v.parse::<f64>()
+                .ok()
+                .filter(|x| (0.0..100.0).contains(x))
+                .ok_or_else(|| parse(format!("MIN_SLOPE {v}")))?
+                / 100.0
+        }
+    };
     let curve_points: HashMap<String, Vec<(f64, f64)>> = curves
         .iter()
         .map(|(k, (_, pts))| (k.clone(), pts.clone()))
@@ -1307,6 +1353,11 @@ conduits in the file, {} segments; --max-segment none keeps one link per conduit
             start_clock,
             curves: &curve_points,
             series: &series,
+            conduits: &conduit_facts,
+            max_depths: &max_depths,
+            min_slope,
+            slot: opt("SURCHARGE_METHOD").is_some_and(|v| v.eq_ignore_ascii_case("SLOT")),
+            g: options.g,
         },
     )
     .map_err(parse)?;

@@ -8,9 +8,12 @@
 
 use std::collections::HashMap;
 
-use inundate_hydraulics::step::{State, StructureKind};
+use inundate_geom::Section;
+use inundate_hydraulics::section::{critical_depth, normal_depth};
+use inundate_hydraulics::step::{End, State, StructureKind};
 
 use crate::inp::FT;
+use crate::mathexpr::Expr;
 use crate::{Gate, Model, SEGMENT_MARK};
 
 /// Cubic feet per second in m³/s.
@@ -45,7 +48,7 @@ enum Var {
     Sim(SimAttr),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NodeRef {
     Volume(usize),
     Outfall(usize),
@@ -56,6 +59,8 @@ enum NodeAttr {
     Depth,
     Head,
     Inflow,
+    Volume,
+    MaxDepth,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,6 +70,12 @@ enum LinkAttr {
     Setting,
     TimeOpen,
     TimeClosed,
+    Depth,
+    FullFlow,
+    FullDepth,
+    Length,
+    Slope,
+    Velocity,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,12 +104,51 @@ enum Rhs {
     Var(Var),
 }
 
+/// A premise's left-hand side: a variable, or a math expression (by index).
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Lhs {
+    Var(Var),
+    Expr(usize),
+}
+
 #[derive(Debug, Clone, PartialEq)]
 struct Premise {
     or: bool,
-    lhs: Var,
+    lhs: Lhs,
     rel: Rel,
     rhs: Rhs,
+}
+
+/// EPA SWMM's `MISSING` value code (`consts.h`), which a missing variable takes inside an
+/// expression.
+const MISSING: f64 = -1.0e10;
+
+/// EPA SWMM's `FUDGE`, ft.
+const FUDGE_FT: f64 = 0.0001;
+
+/// A conduit as EPA SWMM's dynamic wave sees it after `conduit_validate` (spec 6.2): with an
+/// adverse slope it is reversed, so `n1` is the end its positive flow leaves.
+#[derive(Debug, Clone, PartialEq)]
+struct ConduitGeom {
+    /// End nodes and their inverts, m.
+    n1: NodeRef,
+    n2: NodeRef,
+    inv1: f64,
+    inv2: f64,
+    /// Invert offsets, m (≥ 0).
+    off1: f64,
+    off2: f64,
+    section: Section,
+    /// Length, m.
+    length: f64,
+    /// Manning's n.
+    n: f64,
+    /// Slope (positive), as `conduit_getSlope` and `conduit_reverse` leave it.
+    slope: f64,
+    /// Full flow, ft³/s, as `conduit_validate` computes it.
+    q_full_cfs: f64,
+    /// −1 if reversed: its flow is −1 times the reported flow.
+    direction: f64,
 }
 
 /// How an action's setting is found (`controls.c`, `setActionSetting`).
@@ -178,6 +228,54 @@ pub struct Controls {
     /// Each node's external inflow at the start of the previous step, m³/s (EPA SWMM's
     /// `newLatFlow` when the rules are evaluated).
     last_inflow: Vec<f64>,
+    /// Named variables (`VARIABLE`), in file order.
+    variables: Vec<(String, Var)>,
+    /// Math expressions (`EXPRESSION`), in file order.
+    expressions: Vec<(String, Expr)>,
+    /// The file's conduits, by network link index (a split conduit's middle segment).
+    conduits: HashMap<usize, ConduitGeom>,
+    /// EPA SWMM's full depth of each volume and each outfall, m (`MAXDEPTH`).
+    max_depth: Vec<f64>,
+    outfall_max_depth: Vec<f64>,
+    /// Whether depths in a conduit may exceed its full depth (`SURCHARGE_METHOD SLOT`).
+    slot: bool,
+    /// Gravity, m/s².
+    g: f64,
+}
+
+/// A conduit from the file, for the premises on conduits (spec 6.2).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ConduitFacts {
+    /// Upstream and downstream node ids, as in the file.
+    pub from: String,
+    /// Downstream node id.
+    pub to: String,
+    /// Cross-section.
+    pub section: Section,
+    /// Length, m.
+    pub length: f64,
+    /// Manning's n.
+    pub n: f64,
+    /// Inlet and outlet offsets above the node inverts, m.
+    pub in_offset: f64,
+    /// Outlet offset, m.
+    pub out_offset: f64,
+}
+
+/// The lesser of a conduit's normal and critical depths at flow `q` (getFlowClass's
+/// `ycMin`), m.
+fn fall_min(section: &Section, g: &ConduitGeom, q: f64, grav: f64) -> f64 {
+    let yc = critical_depth(section, q, grav).min(section.depth());
+    let yn = normal_depth(section, g.n, g.slope, q);
+    yn.min(yc)
+}
+
+/// EPA SWMM's `match`: whether `s` starts with `word`, ignoring case (a word that is empty
+/// never matches).
+fn starts_with_word(s: &str, word: &str) -> bool {
+    !word.is_empty()
+        && s.to_ascii_uppercase()
+            .starts_with(&word.to_ascii_uppercase())
 }
 
 /// EPA SWMM's `findmatch`: the index of the first keyword that `token` starts with, ignoring
@@ -254,6 +352,17 @@ pub struct Context<'a> {
     pub curves: &'a HashMap<String, Vec<(f64, f64)>>,
     /// Time series by name, `(s from the start, value)`.
     pub series: &'a HashMap<String, Vec<(f64, f64)>>,
+    /// The file's conduits by id.
+    pub conduits: &'a HashMap<String, ConduitFacts>,
+    /// EPA SWMM's full depth of each junction, storage unit and outfall by id, m: its
+    /// maximum depth, raised to the crowns of its links as `link_validate` raises it.
+    pub max_depths: &'a HashMap<String, f64>,
+    /// `MIN_SLOPE`, as a fraction (0 if not set).
+    pub min_slope: f64,
+    /// Whether `SURCHARGE_METHOD` is `SLOT`.
+    pub slot: bool,
+    /// Gravity, m/s².
+    pub g: f64,
 }
 
 const RULE_WORDS: [&str; 9] = [
@@ -363,6 +472,64 @@ impl Controls {
                 .position(|o| o.id == id)
                 .map(NodeRef::Outfall)
         };
+        let invert = |r: NodeRef| match r {
+            NodeRef::Volume(i) => m.node_inverts[i],
+            NodeRef::Outfall(o) => m.outfalls[o].invert,
+        };
+        // The file's conduits as EPA SWMM's dynamic wave sees them (link.c, conduit_validate,
+        // conduit_getSlope and conduit_reverse), in feet where EPA SWMM computes in feet.
+        let mut conduits = HashMap::new();
+        for (id, c) in cx.conduits {
+            let (Some(link), Some(a), Some(b)) = (link_of(id), node_of(&c.from), node_of(&c.to))
+            else {
+                continue;
+            };
+            let (off_a, off_b) = (c.in_offset.max(0.0), c.out_offset.max(0.0));
+            let (e1, e2) = (invert(a) + off_a, invert(b) + off_b);
+            let length = c.length / FT;
+            let delta = ((e1 - e2).abs() / FT).max(0.001);
+            let mut slope = if delta >= length {
+                delta / length
+            } else {
+                delta / (length * length - delta * delta).sqrt()
+            };
+            if cx.min_slope > 0.0 && slope < cx.min_slope {
+                slope = cx.min_slope;
+            }
+            // Full flow, PHI A R^(2/3) √S / n with PHI = 1.486 (xsect.c sFull; link.c beta).
+            let d = c.section.depth();
+            let a_full = c.section.area(d) / (FT * FT);
+            let r_full = c.section.area(d) / c.section.perimeter(d) / FT;
+            let q_full_cfs = 1.486 * a_full * r_full.powf(2.0 / 3.0) * slope.sqrt() / c.n;
+            // An adverse conduit is reversed.
+            let ((n1, off1), (n2, off2), direction) = if e1 < e2 {
+                ((b, off_b), (a, off_a), -1.0)
+            } else {
+                ((a, off_a), (b, off_b), 1.0)
+            };
+            conduits.insert(
+                link,
+                ConduitGeom {
+                    n1,
+                    n2,
+                    inv1: invert(n1),
+                    inv2: invert(n2),
+                    off1,
+                    off2,
+                    section: c.section,
+                    length: c.length,
+                    n: c.n,
+                    slope,
+                    q_full_cfs,
+                    direction,
+                },
+            );
+        }
+        let full_depth = |id: &str| cx.max_depths.get(id).copied().unwrap_or(0.0);
+        let max_depth: Vec<f64> = m.node_ids.iter().map(|id| full_depth(id)).collect();
+        let outfall_max_depth: Vec<f64> = m.outfalls.iter().map(|o| full_depth(&o.id)).collect();
+        let mut variables: Vec<(String, Var)> = Vec::new();
+        let mut expressions: Vec<(String, Expr)> = Vec::new();
 
         let mut rules: Vec<Rule> = Vec::new();
         // EPA SWMM's InputState: which clause may come next.
@@ -416,8 +583,15 @@ impl Controls {
                     };
                     let rule = rules.last_mut().expect("in a rule");
                     if premise {
-                        let p =
-                            Self::premise(tok, kw == 3, &link_of, &node_of).map_err(|e| err(&e))?;
+                        let p = Self::premise(
+                            tok,
+                            kw == 3,
+                            &link_of,
+                            &node_of,
+                            &variables,
+                            &expressions,
+                        )
+                        .map_err(|e| err(&e))?;
                         rule.premises.push(p);
                     } else {
                         let a = Self::action(tok, &link_of, &mut controlled, &mut links, cx)
@@ -462,10 +636,40 @@ impl Controls {
                     rules.last_mut().expect("in a rule").priority = p;
                     state = State::Priority;
                 }
+                // VARIABLE name = Object id Attribute | SIMULATION Attribute
+                // (controls_addVariable).
+                7 => {
+                    if tok.len() < 5 {
+                        return Err(err("too few items"));
+                    }
+                    if ATTRIB_WORDS.iter().any(|a| a.eq_ignore_ascii_case(&tok[1])) {
+                        return Err(err("a variable cannot be named after an attribute"));
+                    }
+                    if !starts_with_word(&tok[2], "=") {
+                        return Err(err("expected ="));
+                    }
+                    if !starts_with_word(&tok[3], "SIMULATION") && tok.len() < 6 {
+                        return Err(err("too few items"));
+                    }
+                    let mut n = 3;
+                    let v = Self::variable(tok, &mut n, &link_of, &node_of).map_err(|e| err(&e))?;
+                    variables.push((tok[1].clone(), v));
+                }
+                // EXPRESSION name = formula (controls_addExpression): the formula may use
+                // variables named before it.
                 _ => {
-                    return Err(err(
-                        "named variables and expressions (VARIABLE, EXPRESSION) are not read yet",
-                    ));
+                    if tok.len() < 4 {
+                        return Err(err("too few items"));
+                    }
+                    let formula = tok[3..].join(" ");
+                    let lookup = |name: &str| {
+                        variables
+                            .iter()
+                            .position(|(v, _)| starts_with_word(name, v))
+                    };
+                    let e = Expr::parse(&formula, &lookup)
+                        .ok_or_else(|| err("not a valid math expression"))?;
+                    expressions.push((tok[1].clone(), e));
                 }
             }
         }
@@ -481,6 +685,13 @@ impl Controls {
             control_value: 0.0,
             set_point: 0.0,
             last_inflow: vec![0.0; nv],
+            variables,
+            expressions,
+            conduits,
+            max_depth,
+            outfall_max_depth,
+            slot: cx.slot,
+            g: cx.g,
         })
     }
 
@@ -516,9 +727,8 @@ impl Controls {
                     "DEPTH" => NodeAttr::Depth,
                     "HEAD" => NodeAttr::Head,
                     "INFLOW" => NodeAttr::Inflow,
-                    "VOLUME" | "MAXDEPTH" => {
-                        return Err(format!("node {word} premises are not read yet"));
-                    }
+                    "VOLUME" => NodeAttr::Volume,
+                    "MAXDEPTH" => NodeAttr::MaxDepth,
                     _ => return Err(format!("{word} is not a node attribute")),
                 };
                 Ok(Var::Node { node, attr })
@@ -532,11 +742,12 @@ impl Controls {
                     "FLOW" => LinkAttr::Flow,
                     "STATUS" if matches!(obj, 2..=4) => LinkAttr::Status,
                     "SETTING" if matches!(obj, 4..=7) => LinkAttr::Setting,
-                    "DEPTH" | "FULLFLOW" | "FULLDEPTH" | "LENGTH" | "SLOPE" | "VELOCITY"
-                        if matches!(obj, 2 | 3) =>
-                    {
-                        return Err(format!("link {word} premises are not read yet"));
-                    }
+                    "DEPTH" if matches!(obj, 2 | 3) => LinkAttr::Depth,
+                    "FULLFLOW" if matches!(obj, 2 | 3) => LinkAttr::FullFlow,
+                    "FULLDEPTH" if matches!(obj, 2 | 3) => LinkAttr::FullDepth,
+                    "LENGTH" if matches!(obj, 2 | 3) => LinkAttr::Length,
+                    "SLOPE" if matches!(obj, 2 | 3) => LinkAttr::Slope,
+                    "VELOCITY" if matches!(obj, 2 | 3) => LinkAttr::Velocity,
                     _ => {
                         return Err(format!(
                             "{word} is not an attribute of {}",
@@ -561,18 +772,38 @@ impl Controls {
         }
     }
 
-    /// EPA SWMM `addPremise`.
+    /// EPA SWMM `addPremise`. The left-hand side is the first expression whose name the token
+    /// starts with, else the first such named variable, else an object variable; the
+    /// right-hand side a named variable, an object variable or a value (EPA SWMM's `match`
+    /// ignores case and compares only the name's length).
     fn premise(
         tok: &[String],
         or: bool,
         link_of: &dyn Fn(&str) -> Option<usize>,
         node_of: &dyn Fn(&str) -> Option<NodeRef>,
+        variables: &[(String, Var)],
+        expressions: &[(String, Expr)],
     ) -> Result<Premise, String> {
         if tok.len() < 4 {
             return Err("too few items".into());
         }
+        let named = |t: &str| {
+            variables
+                .iter()
+                .find(|(name, _)| starts_with_word(t, name))
+                .map(|&(_, v)| v)
+        };
         let mut n = 1;
-        let lhs = Self::variable(tok, &mut n, link_of, node_of)?;
+        let lhs = if let Some(e) = expressions
+            .iter()
+            .position(|(name, _)| starts_with_word(&tok[1], name))
+        {
+            Lhs::Expr(e)
+        } else if let Some(v) = named(&tok[1]) {
+            Lhs::Var(v)
+        } else {
+            Lhs::Var(Self::variable(tok, &mut n, link_of, node_of)?)
+        };
         n += 1;
         let op = tok.get(n).ok_or("too few items")?;
         let rel = match op.as_str() {
@@ -586,10 +817,15 @@ impl Controls {
         };
         n += 1;
         let v = tok.get(n).ok_or("too few items")?;
-        let rhs = if find_match(v, &OBJECT_WORDS).is_some() {
+        let rhs = if let Some(var) = named(v) {
+            Rhs::Var(var)
+        } else if find_match(v, &OBJECT_WORDS).is_some() {
             Rhs::Var(Self::variable(tok, &mut n, link_of, node_of)?)
         } else {
-            Rhs::Value(Self::premise_value(v, lhs)?)
+            match lhs {
+                Lhs::Var(l) => Rhs::Value(Self::premise_value(v, l)?),
+                Lhs::Expr(_) => Rhs::Value(v.parse().map_err(|_| format!("bad value {v}"))?),
+            }
         };
         n += 1;
         if tok
@@ -746,6 +982,7 @@ impl Controls {
                         .curves
                         .get(name)
                         .ok_or_else(|| format!("unknown curve {name}"))?;
+                    check_settings(kind, c, name)?;
                     setting = Setting::Curve(c.clone());
                     next = 7;
                 }
@@ -755,6 +992,7 @@ impl Controls {
                         .series
                         .get(name)
                         .ok_or_else(|| format!("unknown time series {name}"))?;
+                    check_settings(kind, s, name)?;
                     setting = Setting::Series(s.clone());
                     next = 7;
                 }
@@ -840,22 +1078,28 @@ impl Controls {
                 })
             }
             Var::Node { node, attr } => {
-                let (depth, invert) = match node {
-                    NodeRef::Volume(i) => (
-                        (state.eta[i] - m.node_inverts[i]).max(0.0),
-                        m.node_inverts[i],
-                    ),
-                    NodeRef::Outfall(o) => {
-                        let inv = m.outfalls[o].invert;
-                        ((m.outfall_heads()[o] - inv).max(0.0), inv)
-                    }
-                };
+                let (depth, head) = Self::node_state(m, state, node);
                 Some(match attr {
                     NodeAttr::Depth => depth / len,
-                    NodeAttr::Head => (depth + invert) / len,
+                    NodeAttr::Head => head / len,
                     NodeAttr::Inflow => match node {
                         NodeRef::Volume(i) => self.last_inflow[i] / flow,
                         NodeRef::Outfall(_) => 0.0,
+                    },
+                    // A storage unit's own volume, held at its full volume above its full
+                    // depth (node.c, storage_getVolume); EPA SWMM's junctions and outfalls
+                    // have none (node_getVolume, with a full volume of 0).
+                    NodeAttr::Volume => match node {
+                        NodeRef::Volume(i) => {
+                            m.storage_volumes[i].as_ref().map_or(0.0, |(v, full)| {
+                                v.volume(m.node_inverts[i] + depth.min(*full)) / (len * len * len)
+                            })
+                        }
+                        NodeRef::Outfall(_) => 0.0,
+                    },
+                    NodeAttr::MaxDepth => match node {
+                        NodeRef::Volume(i) => self.max_depth[i] / len,
+                        NodeRef::Outfall(o) => self.outfall_max_depth[o] / len,
                     },
                 })
             }
@@ -903,9 +1147,233 @@ impl Controls {
                         }
                         Some((t - last) / DAY)
                     }
+                    LinkAttr::Depth => self.link_depth(link, m, state).map(|d| d / len),
+                    // Conduits only; MISSING for other links (getVariableValue).
+                    LinkAttr::FullFlow => self.conduits.get(&link).map(|g| {
+                        if self.us_units {
+                            g.q_full_cfs
+                        } else {
+                            g.q_full_cfs * CFS
+                        }
+                    }),
+                    LinkAttr::FullDepth => {
+                        self.conduits.get(&link).map(|g| g.section.depth() / len)
+                    }
+                    LinkAttr::Length => self.conduits.get(&link).map(|g| g.length / len),
+                    LinkAttr::Slope => self.conduits.get(&link).map(|g| g.slope),
+                    // link_getVelocity: the flow over the area at the conduit's depth, zero at
+                    // depths up to 0.01 ft, in EPA SWMM's orientation of the conduit.
+                    LinkAttr::Velocity => {
+                        let g = self.conduits.get(&link)?;
+                        let depth = self.link_depth(link, m, state)?;
+                        if depth <= 0.01 * FT {
+                            return Some(0.0);
+                        }
+                        let area = g.section.area(depth);
+                        if area <= FUDGE_FT * FT * FT {
+                            return Some(0.0);
+                        }
+                        Some(g.direction * state.q[link] / area / len)
+                    }
                 }
             }
         }
+    }
+
+    /// A node's depth and head, m.
+    fn node_state(m: &Model, state: &State, node: NodeRef) -> (f64, f64) {
+        match node {
+            NodeRef::Volume(i) => {
+                let depth = (state.eta[i] - m.node_inverts[i]).max(0.0);
+                (depth, m.node_inverts[i] + depth)
+            }
+            NodeRef::Outfall(o) => {
+                let inv = m.outfalls[o].invert;
+                let depth = (m.outfall_heads()[o] - inv).max(0.0);
+                (depth, inv + depth)
+            }
+        }
+    }
+
+    /// The depth and head at a structure's end, m: a volume's, or the outfall's at a fixed
+    /// head.
+    fn end_state(m: &Model, state: &State, link: usize, end: End) -> (f64, f64) {
+        match end {
+            End::Volume(i) => Self::node_state(m, state, NodeRef::Volume(i)),
+            End::Head(h) => {
+                let inv = m
+                    .outfalls
+                    .iter()
+                    .find(|o| o.link == link && !o.via_conduit)
+                    .map_or(h, |o| o.invert);
+                let depth = (h - inv).max(0.0);
+                (depth, inv + depth)
+            }
+        }
+    }
+
+    /// A link's depth, m, as EPA SWMM's `Link.newDepth` (spec 6.2): `None` for a link that
+    /// is not in the file.
+    fn link_depth(&self, link: usize, m: &Model, state: &State) -> Option<f64> {
+        let fudge = FUDGE_FT * FT;
+        if let Some(g) = self.conduits.get(&link) {
+            return Some(self.conduit_depth(g, m, state, g.direction * state.q[link]));
+        }
+        let nc = m.net.conduits.len();
+        let st = &m.net.structures[link.checked_sub(nc)?];
+        let (y_a, h_a) = Self::end_state(m, state, link, st.from);
+        let (y_b, h_b) = Self::end_state(m, state, link, st.to);
+        let setting = self
+            .links
+            .iter()
+            .find(|l| l.link == link)
+            .map_or(1.0, |l| l.setting);
+        let gate = m
+            .gates
+            .iter()
+            .find(|(s, _)| *s + nc == link)
+            .map(|(_, g)| g);
+        match (&st.kind, gate) {
+            // A pump's depth is never set (link.c).
+            (StructureKind::Pump { .. } | StructureKind::DepthPump { .. }, _) => Some(0.0),
+            // orifice_getInflow.
+            (
+                _,
+                Some(Gate::Orifice {
+                    crest,
+                    section,
+                    bottom,
+                    ..
+                }),
+            ) => {
+                let (h1, h2, y1) = if h_a >= h_b {
+                    (h_a, h_b, y_a)
+                } else {
+                    (h_b, h_a, y_b)
+                };
+                let d = section.depth();
+                let (head, f) = if *bottom {
+                    let head = if h1 < *crest {
+                        0.0
+                    } else if h2 > *crest {
+                        h1 - h2
+                    } else {
+                        h1 - crest
+                    };
+                    (head, 1.0)
+                } else {
+                    let crown = crest + d * setting;
+                    let mid = 0.5 * (crest + crown);
+                    let f = if h1 < crown && crown > *crest {
+                        (h1 - crest) / (crown - crest)
+                    } else {
+                        1.0
+                    };
+                    let head = if f < 1.0 {
+                        h1 - crest
+                    } else if h2 < mid {
+                        h1 - mid
+                    } else {
+                        h1 - h2
+                    };
+                    (head, f)
+                };
+                if head <= fudge || y1 <= fudge {
+                    Some(0.0)
+                } else {
+                    Some(d * setting * f)
+                }
+            }
+            // weir_getInflow.
+            (_, Some(Gate::Weir { full, .. })) => {
+                let h1 = if h_a > h_b { h_a } else { h_b };
+                let crest = full.crest + (1.0 - setting) * full.height;
+                let crown = full.crest + full.height;
+                if h1 - crest <= fudge || crest >= crown {
+                    Some(0.0)
+                } else if h1 >= crown && full.surcharge {
+                    Some(crown - crest)
+                } else {
+                    Some((h1 - crest).min(full.height))
+                }
+            }
+            // outlet_getInflow.
+            (StructureKind::Rating(r), _) => {
+                let forward = h_a >= h_b;
+                let (h1, h2, y1) = if forward {
+                    (h_a, h_b, y_a)
+                } else {
+                    (h_b, h_a, y_b)
+                };
+                let head = if r.head {
+                    h1 - h2.max(r.crest)
+                } else {
+                    h1 - r.crest
+                };
+                if head <= fudge || y1 <= fudge || (r.gated && !forward) {
+                    Some(0.0)
+                } else {
+                    Some(head)
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// A conduit's depth, m, as EPA SWMM's dynamic wave leaves it (dwflow.c,
+    /// `dwflow_findConduitFlow`, `getFlowClass`, `findSurfArea`): the mean of its end depths,
+    /// at most its full depth, where an end that falls freely is at the lesser of critical
+    /// and normal depth and a dry end at `FUDGE`. `q` is its flow in EPA SWMM's orientation.
+    fn conduit_depth(&self, g: &ConduitGeom, m: &Model, state: &State, q: f64) -> f64 {
+        let fudge = FUDGE_FT * FT;
+        let full = g.section.depth();
+        let (d1, h1) = Self::node_state(m, state, g.n1);
+        let (d2, h2) = Self::node_state(m, state, g.n2);
+        let (z1, z2) = (g.inv1 + g.off1, g.inv2 + g.off2);
+        let (h1, h2) = (h1.max(z1), h2.max(z2));
+        let cap = |y: f64| if self.slot { y } else { y.min(full) };
+        let mut y1 = cap((h1 - z1).max(fudge));
+        let mut y2 = cap((h2 - z2).max(fudge));
+        // Offsets above an outfall's water count from its surface.
+        let off1 = match g.n1 {
+            NodeRef::Outfall(_) => (g.off1 - d1).max(0.0),
+            NodeRef::Volume(_) => g.off1,
+        };
+        let off2 = match g.n2 {
+            NodeRef::Outfall(_) => (g.off2 - d2).max(0.0),
+            NodeRef::Volume(_) => g.off2,
+        };
+        let qa = q.abs();
+        let fall = || {
+            let yc = critical_depth(&g.section, qa, self.g).min(full);
+            let yn = normal_depth(&g.section, g.n, g.slope, qa);
+            (if yn < yc { yn } else { yc }).max(fudge)
+        };
+        let both_full = y1 >= full && y2 >= full;
+        if !both_full {
+            if y1 > fudge && y2 > fudge {
+                if q < 0.0 {
+                    if off1 > 0.0 && y1 < fall_min(&g.section, g, qa, self.g) {
+                        y1 = fall();
+                    }
+                } else if off2 > 0.0 && y2 < fall_min(&g.section, g, qa, self.g) {
+                    y2 = fall();
+                }
+            } else if y1 <= fudge && y2 <= fudge {
+                // Dry: both ends at FUDGE.
+            } else if y2 > fudge {
+                if h2 < z1 {
+                    y1 = fudge;
+                } else if off1 > 0.0 {
+                    y1 = fall();
+                }
+            } else if h1 < z2 {
+                y2 = fudge;
+            } else if off2 > 0.0 {
+                y2 = fall();
+            }
+        }
+        (0.5 * (y1 + y2)).min(full)
     }
 
     /// EPA SWMM `compareValues`, which also records the two sides.
@@ -933,8 +1401,23 @@ impl Controls {
 
     /// EPA SWMM `evaluatePremise`.
     fn premise_true(&mut self, p: &Premise, m: &Model, state: &State, t: f64, dt: f64) -> bool {
-        let Some(l) = self.value(p.lhs, m, state, t) else {
-            return false;
+        let l = match p.lhs {
+            Lhs::Var(v) => match self.value(v, m, state, t) {
+                Some(l) => l,
+                None => return false,
+            },
+            // mathexpr_eval, with a missing variable's value MISSING.
+            Lhs::Expr(e) => {
+                let var = |i: usize| {
+                    self.value(self.variables[i].1, m, state, t)
+                        .unwrap_or(MISSING)
+                };
+                let l = self.expressions[e].1.eval(&var);
+                if l == MISSING {
+                    return false;
+                }
+                l
+            }
         };
         let r = match p.rhs {
             Rhs::Value(v) => v,
@@ -945,11 +1428,13 @@ impl Controls {
         };
         let half = dt / DAY / 2.0;
         match p.lhs {
-            Var::Sim(SimAttr::Time | SimAttr::ClockTime) => self.compare_times(l, p.rel, r, half),
-            Var::Link {
+            Lhs::Var(Var::Sim(SimAttr::Time | SimAttr::ClockTime)) => {
+                self.compare_times(l, p.rel, r, half)
+            }
+            Lhs::Var(Var::Link {
                 attr: LinkAttr::TimeOpen | LinkAttr::TimeClosed,
                 ..
-            } => {
+            }) => {
                 let res = self.compare_times(l, p.rel, r, half);
                 self.control_value = l * 24.0;
                 res
@@ -1138,7 +1623,29 @@ impl Controls {
     }
 }
 
-/// EPA SWMM `table_lookup`: linear between points, held at the ends.
+/// A curve or time series that sets a link refused unless every value it can give is a
+/// setting Inundate's links take: at least 0, and at most 1 except for a pump. EPA SWMM
+/// passes any value through (`updateActionValue`); Inundate refuses the deck when it is
+/// read, as it does a fixed setting outside these bounds, not part way through a run.
+fn check_settings(kind: Controlled, t: &[(f64, f64)], name: &str) -> Result<(), String> {
+    let top = if kind == Controlled::Pump {
+        f64::INFINITY
+    } else {
+        1.0
+    };
+    if t.iter()
+        .all(|&(_, y)| y.is_finite() && (0.0..=top).contains(&y))
+    {
+        Ok(())
+    } else {
+        Err(format!("{name} gives settings outside 0 to {top}"))
+    }
+}
+
+/// EPA SWMM `table_lookup`: linear between points, held at the ends. The interpolated
+/// value is kept between the two points' values, which exact arithmetic does and rounding
+/// may not by an ulp: a setting of 1 + 2e-16 from a curve that ends at 1 would be refused
+/// by the hydraulics, where EPA SWMM's would give a flow larger by that ulp.
 fn table_lookup(t: &[(f64, f64)], x: f64) -> f64 {
     let (first, last) = (t[0], t[t.len() - 1]);
     if x <= first.0 {
@@ -1152,7 +1659,7 @@ fn table_lookup(t: &[(f64, f64)], x: f64) -> f64 {
             if dx.abs() < 1e-20 {
                 return (y1 + y2) / 2.0;
             }
-            return y1 + (x - x1) * (y2 - y1) / dx;
+            return (y1 + (x - x1) * (y2 - y1) / dx).clamp(y1.min(y2), y1.max(y2));
         }
     }
     last.1
@@ -1314,6 +1821,21 @@ AND SIMULATION DAYOFYEAR = 1\nTHEN PUMP P1 STATUS = ON",
             1.0,
         );
         assert_eq!(setting(&im, "P1"), 1.0);
+        // A premise names the first expression whose name its word starts with (controls.c,
+        // `getExpressionIndex`, `match`): EXTRA is E, 0.5.
+        let im = run(
+            "EXPRESSION E = 0.5\nRULE A\nIF EXTRA > 0.4\nTHEN OUTLET R3 SETTING = 0.7",
+            0.0,
+            1.0,
+        );
+        assert_eq!(setting(&im, "R3"), 0.7);
+        // A pump's setting from a curve may exceed 1.
+        let im = run(
+            "RULE A\nIF NODE W3 DEPTH > 0\nTHEN PUMP P1 SETTING = CURVE PC3",
+            0.0,
+            3.0,
+        );
+        assert_eq!(setting(&im, "P1"), 30.0);
     }
 
     /// What EPA SWMM refuses, and what Inundate does not read yet, is refused by name.
@@ -1338,6 +1860,16 @@ AND SIMULATION DAYOFYEAR = 1\nTHEN PUMP P1 STATUS = ON",
                 "RULE A\nIF NODE W1 DEPTH > 1\nTHEN OUTLET R3 SETTING = CURVE NONE",
                 "unknown curve",
             ),
+            // Settings outside what Inundate's links take are refused when read, not when
+            // a run reaches them.
+            (
+                "RULE A\nIF NODE W1 DEPTH > 1\nTHEN OUTLET R3 SETTING = CURVE PC3",
+                "PC3 gives settings outside 0 to 1",
+            ),
+            (
+                "RULE A\nIF NODE W1 DEPTH > 1\nTHEN OUTLET R4 SETTING = TIMESERIES HYD",
+                "HYD gives settings outside 0 to 1",
+            ),
             // EPA SWMM acts on conduits, pumps, orifices, weirs and outlets, not on a LINK.
             (
                 "RULE A\nIF NODE W1 DEPTH > 1\nTHEN LINK P1 STATUS = ON",
@@ -1355,11 +1887,23 @@ AND SIMULATION DAYOFYEAR = 1\nTHEN PUMP P1 STATUS = ON",
                 "RULE A\nIF GAGE G1 INTENSITY > 1\nTHEN PUMP P1 STATUS = ON",
                 "rain gage",
             ),
+            // EPA SWMM refuses a variable named after an attribute, a variable or expression
+            // used before it is defined, and a malformed expression.
+            ("VARIABLE Depth = NODE W1 DEPTH", "named after an attribute"),
+            ("VARIABLE D1 = NODE W1", "too few items"),
+            ("EXPRESSION E = D1 + 1", "math expression"),
             (
-                "RULE A\nIF NODE W1 VOLUME > 1\nTHEN PUMP P1 STATUS = ON",
-                "not read yet",
+                "VARIABLE D1 = NODE W1 DEPTH\nEXPRESSION E = (D1)-1",
+                "math expression",
             ),
-            ("VARIABLE D = NODE W1 DEPTH", "VARIABLE"),
+            (
+                "RULE A\nIF E1 > 1\nTHEN PUMP P1 STATUS = ON\nEXPRESSION E1 = 2",
+                "unknown object",
+            ),
+            (
+                "RULE A\nIF PUMP P1 DEPTH > 1\nTHEN PUMP P1 STATUS = ON",
+                "not an attribute of PUMP",
+            ),
             (
                 "RULE A\nIF NODE W1 DEPTH > 1\nTHEN PUMP P1 STATUS = ON\nRULE A",
                 "duplicate",

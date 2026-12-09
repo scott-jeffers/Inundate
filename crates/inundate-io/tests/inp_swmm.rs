@@ -662,3 +662,164 @@ fn gate_rules_act_as_in_epa_swmm() {
             .all(|(_, q)| *q == 0.0)
     );
 }
+
+/// Probe `Rk` drains a 4000 ft storage `Pk` through `10 h^0.5` cfs times the setting that
+/// rule `Ak` gives it from curve `Kk` of its premise's left-hand side; the setting a run
+/// applied is the flow over `10 √h`.
+fn probe_setting(q: f64, h: f64) -> f64 {
+    q / (10.0 * h.sqrt())
+}
+
+/// `expressions.inp`'s probes and how closely each setting must match EPA SWMM's, with EPA
+/// SWMM's state as input. Where EPA SWMM's own critical depth, normal depth and circle area
+/// enter (conduit depth at a free-falling end, conduit velocity), Inundate's exact ones
+/// differ from them; `scripts/check_conduit_premises.py` reproduces EPA SWMM's values to
+/// 1e-5 ft with EPA SWMM's functions and gives these differences with the exact ones
+/// (`docs/results/inp-expressions.md`). A setting is 0.2 plus 0.8 of the premise's place in
+/// its curve's range.
+const PROBES: [(&str, &str, f64); 17] = [
+    ("1", "SQRT(SA volume)/10", 1e-6),
+    // C1's outlet end falls freely early on: exact critical and normal depths.
+    ("2", "C1 depth", 1e-3),
+    ("3", "C1 velocity", 5e-4),
+    // Area of a circle: EPA SWMM's 51-entry table against the exact area.
+    ("4", "C2 velocity", 1e-4),
+    ("5", "C1 full flow", 1e-6),
+    ("6", "C2 slope", 1e-6),
+    ("7", "J1 + O2 full depths", 1e-6),
+    ("8", "C1 length, C2 full depth and full flow", 1e-6),
+    ("9", "W1 depth", 1e-6),
+    ("10", "OR1 depth", 1e-6),
+    ("11", "RT depth", 1e-6),
+    ("12", "J1 volume + 0.5 STEP(T - 0.125)", 1e-6),
+    ("13", "ABS(SIN(...T))", 1e-6),
+    // C3 falls freely into O6 throughout.
+    ("14", "C3 depth", 0.03),
+    ("15", "C3 velocity", 4e-3),
+    ("16", "C2 depth", 1e-6),
+    ("17", "SB volume", 1e-6),
+];
+
+#[test]
+fn premises_read_epa_swmm_state_as_epa_swmm_does() {
+    // Each rule's premise is evaluated on EPA SWMM's own state: its depths at SA, SB and J1
+    // and flows in C1 to C5 at the end of the 5 s step before t, when EPA SWMM evaluates the
+    // rules for the step ending at t (`expressions.state.csv`, from a run reporting every
+    // 5 s). The setting Inundate's controls give each probe outlet must be the one EPA
+    // SWMM applied over that step, read from the probe's flow and depth at t. This checks
+    // the premises (node volume, conduit and structure depths, conduit velocity, named
+    // variables and expressions) apart from the two engines' different hydraulics.
+    use inundate_hydraulics::step::StructureKind;
+    use std::collections::BTreeMap;
+    let mut im = parse_inp(include_str!("swmm/expressions.inp"), None).expect("parses");
+    let mut rows: BTreeMap<u32, BTreeMap<String, f64>> = BTreeMap::new();
+    for l in include_str!("swmm/expressions.state.csv").lines().skip(1) {
+        let f: Vec<&str> = l.split(',').collect();
+        let col = if f[2] == "node" { 3 } else { 4 };
+        rows.entry(f[0].parse().expect("t"))
+            .or_default()
+            .insert(f[1].to_string(), f[col].parse().expect("value"));
+    }
+    let m = &im.model;
+    let node = |id: &str| m.node_ids.iter().position(|n| n == id).expect("node");
+    let link = |id: &str| m.link_ids.iter().position(|n| n == id).expect("link");
+    let nc = m.net.conduits.len();
+    let probe_links: Vec<usize> = PROBES
+        .iter()
+        .map(|(k, _, _)| link(&format!("R{k}")))
+        .collect();
+    let nodes: Vec<(&str, usize, f64)> = ["SA", "SB", "J1"]
+        .into_iter()
+        .map(|id| (id, node(id), m.node_inverts[node(id)]))
+        .collect();
+    let conduits: Vec<(&str, usize)> = ["C1", "C2", "C3", "C4", "C5"]
+        .into_iter()
+        .map(|id| (id, link(id)))
+        .collect();
+    let mut state = m.initial_state();
+    let g = im.options.g;
+    // Rule B sets W1, whose setting W1's depth depends on, from the start.
+    im.controls
+        .apply(&mut im.model, &state, 0.0, 5.0, &vec![0.0; state.eta.len()]);
+    let mut worst = [0.0_f64; 17];
+    let mut samples = 0;
+    for (t, now) in &rows {
+        // EPA SWMM's results at its end time (43 200 s) do not follow its last step's
+        // setting: run to 43 210 s, its 43 200 s results do, and those at 43 210 s do not.
+        if t % 600 != 0 || *t == 43_200 {
+            continue;
+        }
+        let before = &rows[&(t - 5)];
+        for &(id, i, invert) in &nodes {
+            state.eta[i] = invert + before[id] * 0.3048;
+        }
+        for &(id, j) in &conduits {
+            state.q[j] = before[id] * CFS;
+        }
+        im.model.update_outfalls(&state, g);
+        let inflow = vec![0.0; state.eta.len()];
+        im.controls
+            .apply(&mut im.model, &state, f64::from(t - 5), 5.0, &inflow);
+        for (k, (name, _, _)) in PROBES.iter().enumerate() {
+            let ours = match &im.model.net.structures[probe_links[k] - nc].kind {
+                StructureKind::Rating(r) => r.setting,
+                other => panic!("R{name} is {other:?}"),
+            };
+            let swmm = probe_setting(now[&format!("R{name}")], now[&format!("P{name}")]);
+            worst[k] = worst[k].max((ours - swmm).abs());
+        }
+        samples += 1;
+    }
+    assert_eq!(samples, 71);
+    for (k, (name, what, tol)) in PROBES.iter().enumerate() {
+        assert!(
+            worst[k] <= *tol,
+            "probe {name} ({what}): setting off by {}",
+            worst[k]
+        );
+    }
+}
+
+#[test]
+fn expressions_run_as_in_epa_swmm() {
+    // A full run of the deck. Premises that do not depend on the flow (full flow, slope,
+    // full depths and length through named variables and expressions; J1's volume, which
+    // is 0 in EPA SWMM as in Inundate, plus a STEP of the time; a sine of the time) give
+    // the same probe flows as EPA SWMM's at every report time but the last (see
+    // `premises_read_epa_swmm_state_as_epa_swmm_does`). The others follow the two
+    // engines' hydraulics, which differ here (docs/results/inp-expressions.md).
+    use inundate_io::inp::simulate_inp;
+    use std::collections::BTreeMap;
+    let mut im = parse_inp(include_str!("swmm/expressions.inp"), None).expect("parses");
+    let mut state = im.model.initial_state();
+    let (csv, sum) = simulate_inp(&mut im, &mut state, 5.0, 0.9).expect("runs");
+    // 270 000 m³ leaves the storages.
+    assert!(sum.mass_error < 1e-9 * sum.outflow, "{sum:?}");
+    let mut ours: BTreeMap<(String, u32), f64> = BTreeMap::new();
+    for l in csv.lines().skip(1) {
+        let f: Vec<&str> = l.split(',').collect();
+        if f[2] == "link" {
+            ours.insert(
+                (f[1].to_string(), f[0].parse().expect("t")),
+                f[4].parse().expect("Q"),
+            );
+        }
+    }
+    let mut checked = 0;
+    for l in include_str!("swmm/expressions.report.csv").lines().skip(1) {
+        let f: Vec<&str> = l.split(',').collect();
+        let t: u32 = f[0].parse().expect("t");
+        if !["R5", "R6", "R7", "R8", "R12", "R13"].contains(&f[1]) || t == 43_200 {
+            continue;
+        }
+        let swmm: f64 = f[4].parse().expect("Q");
+        let o = ours[&(f[1].to_string(), t)];
+        assert!(
+            (o - swmm).abs() < 5e-5,
+            "{} at {t} s: {o} cfs, EPA SWMM {swmm}",
+            f[1]
+        );
+        checked += 1;
+    }
+    assert_eq!(checked, 6 * 143);
+}

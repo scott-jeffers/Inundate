@@ -66,7 +66,7 @@ pub enum StructureKind {
         z_outlet: f64,
         /// Coefficient `c`, m^(3−b)/s.
         c: f64,
-        /// Exponent `b ∈ [0, 1]`.
+        /// Exponent `b ∈ [0, 3]` (spec 6.1).
         b: f64,
     },
     /// Head–flow pump curve: `(head rise, flow)` points, head ascending and flow not

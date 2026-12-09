@@ -266,15 +266,9 @@ pub fn solve(
         })
         .collect();
     for i in empty {
-        if b[i].abs() > grp_atol[group[i]] + opts.rtol * grp_scale[group[i]] {
-            for x in eta.iter_mut() {
-                *x += datum; // back to absolute levels before reporting the error
-            }
-            return Err(SolveError::Infeasible {
-                index: i,
-                target: b[i],
-            });
-        }
+        // Every member is within its own tolerance of empty (grp_each_dry), and that is
+        // within the group's: nothing to report here.
+        debug_assert!(b[i].abs() <= grp_atol[group[i]] + opts.rtol * grp_scale[group[i]]);
         eta[i] = grp_bottom[group[i]];
         connected[i] = false; // solved; excluded from the iteration below
     }

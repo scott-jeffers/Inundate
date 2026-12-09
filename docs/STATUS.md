@@ -2,17 +2,11 @@
 
 Where the engine stands, what is open, and what needs the owner. Numbers come from `docs/results/`; re-derive them with `scripts/score_benchmark1d2d.sh /path/to/benchmark1d2d`.
 
-## Pull requests (merge in order; each is stacked on the previous)
+## Pull requests
 
-| PR | Branch | Contents |
-| :--- | :--- | :--- |
-| #1 | `stage0-design-spec` | Design spec |
-| #2 | `stage1a-core` | Volume functions, nested Newton, time step, structures, first 2D model |
-| #3 | `stage2b-coupling` | 1D–2D coupling in one solve; A12-010/011/012 |
-| #4 | `stage1b-swmm-inp` | EPA SWMM `.inp` input, sections, flooding, conduit splitting; EXTRAN measured |
-| #5 | `stage2a-surface-boundaries` | 2D inflow and held-level edges; A2A-010 |
-| #6 | `stage2a-strips` | 1D cases as one-cell strips; A1F cases |
-| #7 | `stage2a-edge-hydrographs` | Hydrograph inflow over part of an edge; EA Test 4 |
+The staged pull requests #1 to #9 are merged, and CI (`.github/workflows/ci.yml`) is installed: every pull request runs the unit tests on Linux, Windows and macOS and the Benchmark1D2D gate below.
+
+The independent review of 2026-12-09 filed issues #10 to #19. Open pull requests and issues on GitHub are the current list; this file does not track them.
 
 Experiments, not for merge: `experiment/normal-flow-limit`, `experiment/stelling-duinmeijer`.
 
@@ -37,6 +31,4 @@ The gate is `scripts/check_scorecards.py`, run at the end of `scripts/score_benc
 
 ## Owner actions
 
-- Install `ci/github-workflow-ci.yml` (the app cannot write workflow files).
-- Review and merge #1 → #6.
 - Decide the three questions above.

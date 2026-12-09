@@ -642,3 +642,64 @@ fn backflow_fills_a_nearly_dry_storage() {
     assert!(highest >= head, "highest storage level {highest}");
     assert!((s.eta[0] - head).abs() < 0.05, "storage level {}", s.eta[0]);
 }
+
+/// EPA SWMM's normal flow limit (spec 8, SWMM 5 compatibility mode). A steep pipe between two
+/// large tanks, carrying twice its normal flow at the upstream depth, carries that normal flow
+/// after one step when a test of the rule applies, and keeps more otherwise (dwflow.c,
+/// checkNormalFlow).
+#[test]
+fn normal_flow_limit_caps_a_steep_pipe_at_its_upstream_normal_flow() {
+    use inundate_hydraulics::step::NormalFlowLimit::{Both, Froude, Slope};
+    let d = 0.6;
+    let (n, len, drop, g): (f64, f64, f64, f64) = (0.013, 100.0, 2.0, 9.80665);
+    let section = Section::circular(d);
+    let h1 = 0.2;
+    let a = section.area(h1);
+    let q_norm = (drop / len).sqrt() / n * a * (a / section.perimeter(h1)).powf(2.0 / 3.0);
+    let q0 = 2.0 * q_norm;
+    // At twice the normal flow the upstream end is supercritical, so the Froude test applies.
+    let froude = (q0 / a) / (g * a / section.top_width(h1)).sqrt();
+    assert!(froude > 1.0, "Froude {froude}");
+    let run = |h2: f64, rule| {
+        let net = Network {
+            volumes: vec![
+                VolumeFn::Prismatic(Prismatic::new(0.0, 1.0e6)),
+                VolumeFn::Prismatic(Prismatic::new(-drop, 1.0e6)),
+            ],
+            conduits: vec![Conduit {
+                from: End::Volume(0),
+                to: End::Volume(1),
+                section,
+                length: len,
+                n,
+                z_from: 0.0,
+                z_to: -drop,
+                flap_gate: false,
+            }],
+            structures: Vec::new(),
+            faces: Vec::new(),
+        };
+        let mut s = State {
+            eta: vec![h1, -drop + h2],
+            q: vec![q0],
+            face_area: Vec::new(),
+        };
+        let opts = StepOptions {
+            normal_flow_limit: rule,
+            ..StepOptions::default()
+        };
+        step(&net, &mut s, &[0.0, 0.0], 0.1, &opts).expect("step");
+        s.q[0]
+    };
+    let capped = |q: f64| (q - q_norm).abs() < 1e-6 * q_norm;
+    // Downstream deeper than upstream: the slope test applies.
+    for rule in [Slope, Both] {
+        assert!(capped(run(0.4, Some(rule))), "{rule:?}");
+    }
+    // Downstream shallower: only the Froude test applies.
+    for rule in [Froude, Both] {
+        assert!(capped(run(0.1, Some(rule))), "{rule:?}");
+    }
+    assert!(!capped(run(0.1, Some(Slope))));
+    assert!(run(0.4, None) > 1.5 * q_norm);
+}

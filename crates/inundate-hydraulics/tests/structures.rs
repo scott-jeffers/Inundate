@@ -4,7 +4,8 @@
 
 use inundate_geom::{Prismatic, Section, VolumeFn};
 use inundate_hydraulics::step::{
-    Conduit, End, Network, State, StepOptions, Structure, StructureKind, Weir, step,
+    Conduit, End, Network, Rating, RatingCurve, State, StepOptions, Structure, StructureKind, Weir,
+    step,
 };
 use inundate_testkit::Rng;
 
@@ -560,16 +561,18 @@ fn structures_keep_to_their_law_and_never_push_water_uphill() {
         let (bed_0, bed_1) = (rng.range(-3.0, 1.0), rng.range(-3.0, 1.0));
         let control = rng.range(-1.0, 1.0);
         let pick = rng.unit();
-        let kind = if pick < 0.35 {
+        let kind = if pick < 0.3 {
             StructureKind::Outlet {
                 z_outlet: bed_0.max(control),
                 c: rng.range(0.05, 5.0),
                 b: rng.range(0.0, 2.5),
             }
-        } else if pick < 0.55 {
+        } else if pick < 0.45 {
             random_orifice(&mut rng, bed_0.max(control))
-        } else if pick < 0.75 {
+        } else if pick < 0.6 {
             StructureKind::Weir(random_weir(&mut rng, bed_0.max(control)))
+        } else if pick < 0.8 {
+            StructureKind::Rating(random_rating(&mut rng, bed_0.max(control)))
         } else {
             let crest = bed_1.max(control);
             StructureKind::Exchange {
@@ -600,8 +603,13 @@ fn structures_keep_to_their_law_and_never_push_water_uphill() {
             q: vec![0.0],
             face_area: Vec::new(),
         };
-        let r = step(&net, &mut s, &[0.0, 0.0], dt, &StepOptions::default())
-            .unwrap_or_else(|e| panic!("case {case}: {e}"));
+        let r = step(&net, &mut s, &[0.0, 0.0], dt, &StepOptions::default()).unwrap_or_else(|e| {
+            panic!(
+                "case {case}: {e} at {eta0:?}, dt {dt}, beds {bed_0} {bed_1}, areas {area_0} \
+{area_1}: {:?}",
+                net.structures[0].kind
+            )
+        });
         let v_before = net.volumes[0].volume(eta0[0]);
         let moved = v_before - net.volumes[0].volume(s.eta[0]);
         let tol = 1e-9 * (1.0 + v_before + net.volumes[1].volume(eta0[1]));
@@ -612,7 +620,9 @@ fn structures_keep_to_their_law_and_never_push_water_uphill() {
         );
         assert!(
             moved.abs() <= dt * q_law.abs() + tol && moved * q_law >= -tol,
-            "case {case}: moved {moved} m³ in {dt} s, law {q_law} m³/s at {eta0:?}"
+            "case {case}: moved {moved} m³ in {dt} s, law {q_law} m³/s at {eta0:?}, to {:?}, beds {bed_0} {bed_1}, areas {area_0} {area_1}: {:?}",
+            s.eta,
+            net.structures[0].kind
         );
         let (d0, d1) = (eta0[0] - eta0[1], s.eta[0] - s.eta[1]);
         if q_law != 0.0 {
@@ -1021,5 +1031,202 @@ fn weir_equalizes_two_tanks_both_ways() {
             "{w:?}: levels {:?}",
             s.eta
         );
+    }
+}
+
+/// A random EPA SWMM outlet: a power law or a table (possibly flat at either end), on the
+/// depth or the head, gated or not, with its crest at `crest`.
+fn random_rating(rng: &mut Rng, crest: f64) -> Rating {
+    let curve = if rng.unit() < 0.5 {
+        RatingCurve::Power {
+            c: rng.range(0.05, 5.0),
+            b: rng.range(0.0, 2.5),
+        }
+    } else {
+        let mut h = if rng.unit() < 0.3 {
+            0.0
+        } else {
+            rng.range(0.0, 0.3)
+        };
+        let mut q = if rng.unit() < 0.3 {
+            0.0
+        } else {
+            rng.range(0.0, 0.5)
+        };
+        let mut t = vec![(h, q)];
+        for _ in 0..rng.index(5) + 1 {
+            h += rng.range(0.05, 1.0);
+            if rng.unit() < 0.8 {
+                q += rng.range(0.0, 3.0);
+            }
+            t.push((h, q));
+        }
+        if t[t.len() - 1].1 == 0.0 {
+            t.last_mut().expect("points").1 = 1.0;
+        }
+        RatingCurve::Table(t)
+    };
+    Rating {
+        crest,
+        curve,
+        head: rng.unit() < 0.5,
+        gated: rng.unit() < 0.3,
+    }
+}
+
+/// The outlet law (spec 6.1) against EPA SWMM 5.2.4's (`outlet_getInflow`, `outlet_getFlow`,
+/// `table_lookup`), and its shape: zero with both levels at or below the crest, non-decreasing
+/// in the higher level and non-increasing in the lower, continuous, antisymmetric unless
+/// gated, zero backwards when gated, with a tangent that matches finite differences away from
+/// kinks.
+#[test]
+fn rating_law_follows_epa_swmm_and_is_monotone() {
+    let q = |r: &Rating, a: f64, b: f64| {
+        let st = Structure {
+            from: End::Head(a),
+            to: End::Head(b),
+            kind: StructureKind::Rating(r.clone()),
+        };
+        let (c0, k) = st.linearize(a, b);
+        c0 + k * (a - b)
+    };
+    let close = |x: f64, y: f64| (x - y).abs() <= 1e-12 * (1.0 + y.abs());
+    let depth = Rating {
+        crest: 1.0,
+        curve: RatingCurve::Power { c: 2.0, b: 0.5 },
+        head: false,
+        gated: false,
+    };
+    // A depth rating: c (up − crest)^b, whatever the lower level, reversing with the levels.
+    assert!(close(q(&depth, 1.5, 0.0), 2.0 * 0.5f64.sqrt()));
+    assert!(close(q(&depth, 1.5, 1.2), 2.0 * 0.5f64.sqrt()));
+    assert!(close(q(&depth, 1.2, 1.5), -2.0 * 0.5f64.sqrt()));
+    // A head rating: c (up − max(crest, down))^b.
+    let head = Rating {
+        head: true,
+        ..depth.clone()
+    };
+    assert!(close(q(&head, 1.5, 0.0), 2.0 * 0.5f64.sqrt()));
+    assert!(close(q(&head, 1.5, 1.2), 2.0 * 0.3f64.sqrt()));
+    // Gated: no flow backwards.
+    let gated = Rating {
+        gated: true,
+        ..depth.clone()
+    };
+    assert_eq!(q(&gated, 1.2, 1.5), 0.0);
+    assert!(close(q(&gated, 1.5, 1.2), 2.0 * 0.5f64.sqrt()));
+    // A table: interpolated, and held at its last flow beyond it.
+    let table = Rating {
+        curve: RatingCurve::Table(vec![(0.0, 0.0), (0.4, 1.0), (1.0, 4.0)]),
+        ..depth.clone()
+    };
+    assert!(close(q(&table, 1.2, 0.0), 0.5));
+    assert!(close(q(&table, 1.7, 0.0), 1.0 + 3.0 * 0.3 / 0.6));
+    assert!(close(q(&table, 3.0, 0.0), 4.0));
+    // Within 1 mm of equal levels above the crest, the depth rating is scaled to zero.
+    assert!(close(q(&depth, 1.5, 1.4995), 2.0 * 0.5f64.sqrt() * 0.5));
+
+    let mut rng = Rng::new(71);
+    for _ in 0..40_000 {
+        let r = random_rating(&mut rng, 1.0);
+        let a = rng.range(0.5, 4.0);
+        let b = rng.range(0.5, 4.0);
+        if r.gated {
+            assert_eq!(q(&r, a.min(b), a.max(b)), 0.0, "{r:?}");
+        } else {
+            assert!(
+                close(q(&r, a, b), -q(&r, b, a)),
+                "antisymmetric at {a} {b}: {r:?}"
+            );
+        }
+        if a <= 1.0 && b <= 1.0 {
+            assert_eq!(q(&r, a, b), 0.0);
+        }
+        let (up, down) = (a.max(b), a.min(b));
+        let d = 1e-7;
+        let q0 = q(&r, up, down);
+        let tol = 1e-12 * (1.0 + q0.abs());
+        assert!(q(&r, up + d, down) >= q0 - tol, "rises in up: {r:?}");
+        if down + d < up {
+            assert!(q(&r, up, down + d) <= q0 + tol, "falls in down: {r:?}");
+        }
+        // Continuous: Lipschitz, with the steepest slope that of the 1 mm regularization.
+        assert!(
+            (q(&r, up + d, down) - q0).abs() <= d * 2e3 * (1.0 + q(&r, up, up - 1e-3).abs()),
+            "continuous at {up} {down}: {r:?}"
+        );
+        let st = Structure {
+            from: End::Head(up),
+            to: End::Head(down),
+            kind: StructureKind::Rating(r.clone()),
+        };
+        let (_, k) = st.linearize(up, down);
+        let e = 1e-8;
+        let one_sided = |f: &dyn Fn(f64) -> f64| ((f(e) - f(0.0)) / e, (f(0.0) - f(-e)) / e);
+        let (up_r, up_l) = one_sided(&|x| q(&r, up + x, down));
+        let (dn_r, dn_l) = one_sided(&|x| q(&r, up, down + x));
+        let smooth = |a: f64, b: f64| (a - b).abs() <= 1e-4 * (1.0 + a.abs().max(b.abs()));
+        if smooth(up_r, up_l) && smooth(dn_r, dn_l) && down + 2e-3 < up {
+            let (du, dd) = (0.5 * (up_r + up_l), 0.5 * (dn_r + dn_l));
+            let fd = if down <= 1.0 { du } else { 0.5 * (du - dd) };
+            assert!(
+                (fd - k).abs() <= 1e-4 * k.max(1.0),
+                "{r:?}: tangent {k} vs {fd} at {up} {down}"
+            );
+        }
+    }
+}
+
+/// Two tanks joined by an outlet of each kind settle towards a common level in either
+/// direction without crossing it, unless gated, when water only ever moves forwards; mass is
+/// conserved to round-off. A head rating convex in its head closes the gap only algebraically
+/// (`h^b`, `b > 1`), so settled means equal within 1 mm or a flow below 10⁻⁴ m³/s.
+#[test]
+fn rating_equalizes_two_tanks_both_ways() {
+    let mut rng = Rng::new(72);
+    for case in 0..60 {
+        let r = random_rating(&mut rng, 1.0);
+        let (h0, h1) = if case % 2 == 0 {
+            (3.0, 1.4)
+        } else {
+            (1.3, 2.8)
+        };
+        let net = Network {
+            volumes: vec![
+                VolumeFn::Prismatic(Prismatic::new(0.0, 40.0)),
+                VolumeFn::Prismatic(Prismatic::new(0.0, 90.0)),
+            ],
+            conduits: Vec::new(),
+            structures: vec![Structure {
+                from: End::Volume(0),
+                to: End::Volume(1),
+                kind: StructureKind::Rating(r.clone()),
+            }],
+            faces: Vec::new(),
+        };
+        let mut s = State {
+            eta: vec![h0, h1],
+            q: vec![0.0],
+            face_area: Vec::new(),
+        };
+        let v0 = 40.0 * h0 + 90.0 * h1;
+        for _ in 0..4000 {
+            step(&net, &mut s, &[0.0, 0.0], 5.0, &StepOptions::default()).expect("steps");
+        }
+        let v = 40.0 * s.eta[0] + 90.0 * s.eta[1];
+        assert!((v - v0).abs() < 1e-9 * v0, "mass {v} vs {v0}");
+        let gap = s.eta[0] - s.eta[1];
+        if r.gated && h1 > h0 {
+            assert_eq!(s.eta, vec![h0, h1], "{r:?}");
+        } else {
+            let st = &net.structures[0];
+            let (a, k) = st.linearize(s.eta[0], s.eta[1]);
+            let q = a + k * gap;
+            assert!(
+                (gap.abs() < 1e-3 || q.abs() < 1e-4) && gap * (h0 - h1).signum() >= -1e-12,
+                "{r:?}: levels {:?}, flow {q}",
+                s.eta
+            );
+        }
     }
 }

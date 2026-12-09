@@ -10,7 +10,7 @@
 //! that end's invert). Advection is `Δt (Q²/A_to − Q²/A_from) / L` with the end areas, at time
 //! `n`. These choices were measured on Benchmark1D2D A1D-005; see spec 4.3.
 
-use crate::newton::{Edge, NewtonOptions, NewtonStats, SolveError, solve};
+use crate::newton::{ATOL_FLOOR, Edge, NewtonOptions, NewtonStats, SolveError, solve};
 use crate::section::critical_depth;
 use inundate_geom::{Pixels, Prismatic, Section, VolumeFn};
 
@@ -113,6 +113,108 @@ pub enum StructureKind {
     },
     /// EPA SWMM weir (spec 6.1): transverse, side-flow, V-notch or trapezoidal; two-way.
     Weir(Weir),
+    /// EPA SWMM outlet (spec 6.1): a rating curve on the depth or the head over a crest;
+    /// two-way unless gated.
+    Rating(Rating),
+}
+
+/// An EPA SWMM outlet's rating `Q = R(h)` (spec 6.1): a power law or a table, in SI.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RatingCurve {
+    /// `R(h) = c h^b`.
+    Power {
+        /// Coefficient, m^(3−b)/s.
+        c: f64,
+        /// Exponent, `0 ≤ b ≤ 3`.
+        b: f64,
+    },
+    /// `(h, Q)` points, `h` increasing and `Q` non-decreasing, interpolated linearly and held
+    /// at the first and last flows beyond them (EPA SWMM 5.2.4 `table.c`, `table_lookup`).
+    Table(Vec<(f64, f64)>),
+}
+
+impl RatingCurve {
+    /// `R(h)` and its slope for `h > 0`, without regularization. A table's slope at a point
+    /// is that of the segment below it.
+    fn eval(&self, h: f64) -> (f64, f64) {
+        match self {
+            Self::Power { c, b } => (c * h.powf(*b), c * b * h.powf(b - 1.0)),
+            Self::Table(t) => {
+                let (first, last) = (t[0], t[t.len() - 1]);
+                if h <= first.0 {
+                    return (first.1, 0.0);
+                }
+                if h > last.0 {
+                    return (last.1, 0.0);
+                }
+                let i = t.partition_point(|&(x, _)| x < h) - 1;
+                let ((x0, y0), (x1, y1)) = (t[i], t[i + 1]);
+                let s = (y1 - y0) / (x1 - x0);
+                (y0 + s * (h - x0), s)
+            }
+        }
+    }
+
+    /// `R(h)` regularized below `OUTLET_H_REG` by the line through zero and
+    /// `(h_r, R(h_r))`, and zero for `h ≤ 0`, with its slope: continuous at zero head however
+    /// the curve starts, and with a bounded slope.
+    fn regularized(&self, h: f64) -> (f64, f64) {
+        if h <= 0.0 {
+            (0.0, 0.0)
+        } else if h >= OUTLET_H_REG {
+            self.eval(h)
+        } else {
+            let k = self.eval(OUTLET_H_REG).0 / OUTLET_H_REG;
+            (k * h, k)
+        }
+    }
+}
+
+/// An EPA SWMM outlet (spec 6.1; EPA SWMM 5.2.4 `link.c`, `outlet_getInflow` and
+/// `outlet_getFlow`), in SI. With `up` and `down` the higher and lower levels, the flow runs
+/// from `up` and is `R(h)`, with `h = up − crest` for a depth rating, or
+/// `h = up − max(crest, down)` for a head rating.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Rating {
+    /// Crest level, m.
+    pub crest: f64,
+    /// The rating.
+    pub curve: RatingCurve,
+    /// A head rating (`/HEAD`); otherwise a depth rating (`/DEPTH`).
+    pub head: bool,
+    /// A flap gate: no flow from `to` to `from`.
+    pub gated: bool,
+}
+
+impl Rating {
+    /// The law without the regularization near equal levels: `(Q, ∂Q/∂up, ∂Q/∂down)`.
+    fn raw(&self, up: f64, down: f64) -> (f64, f64, f64) {
+        if self.head && down > self.crest {
+            let (q, dq) = self.curve.regularized(up - down);
+            (q, dq, -dq)
+        } else {
+            let (q, dq) = self.curve.regularized(up - self.crest);
+            (q, dq, 0.0)
+        }
+    }
+
+    /// The law with the regularization of spec 6.1 near equal levels: `(Q, ∂Q/∂up,
+    /// ∂Q/∂down)` for flow from `up` to `down`, `forward` when that is `from` to `to`. A depth
+    /// rating depends on `up` alone, so EPA SWMM's flow reverses with a jump when the two
+    /// levels cross above the crest; within 1 mm of equal levels the flow is the law at 1 mm
+    /// of difference scaled linearly to zero, as for weirs.
+    fn law(&self, up: f64, down: f64, forward: bool) -> (f64, f64, f64) {
+        if self.gated && !forward {
+            return (0.0, 0.0, 0.0);
+        }
+        let diff = up - down;
+        if down > self.crest && diff < OUTLET_H_REG {
+            let (q, du, dd) = self.raw(up, up - OUTLET_H_REG);
+            let r = diff / OUTLET_H_REG;
+            return (q * r, (du + dd) * r + q / OUTLET_H_REG, -q / OUTLET_H_REG);
+        }
+        self.raw(up, down)
+    }
 }
 
 /// An EPA SWMM weir's law (spec 6.1; EPA SWMM 5.2.4 `link.c`, `weir_getInflow`,
@@ -263,10 +365,11 @@ impl StructureKind {
     /// two-way.
     #[must_use]
     pub fn one_way(&self) -> bool {
-        !matches!(
-            self,
-            Self::Exchange { .. } | Self::Orifice { .. } | Self::Weir(_)
-        )
+        match self {
+            Self::Exchange { .. } | Self::Orifice { .. } | Self::Weir(_) => false,
+            Self::Rating(r) => r.gated,
+            Self::Outlet { .. } | Self::Pump { .. } => true,
+        }
     }
 }
 
@@ -448,6 +551,26 @@ coefficients with some flow, and a Villemonte exponent of 3/2, 5/3 or 5/2: {self
                     ));
                 }
             }
+            StructureKind::Rating(r) => {
+                let ok = match &r.curve {
+                    RatingCurve::Power { c, b } => {
+                        c.is_finite() && *c > 0.0 && (0.0..=3.0).contains(b)
+                    }
+                    RatingCurve::Table(t) => {
+                        !t.is_empty()
+                            && t.iter()
+                                .all(|(h, q)| h.is_finite() && q.is_finite() && *q >= 0.0)
+                            && t.windows(2).all(|w| w[1].0 > w[0].0 && w[1].1 >= w[0].1)
+                            && t[t.len() - 1].1 > 0.0
+                    }
+                };
+                if !(r.crest.is_finite() && ok) {
+                    return Err(format!(
+                        "rating needs a finite crest and a power law with c > 0 and 0 ≤ b ≤ 3, \
+or a table with increasing heads, non-decreasing non-negative flows and some flow: {self:?}"
+                    ));
+                }
+            }
             StructureKind::Pump { curve } => {
                 if curve.is_empty() {
                     return Err("pump curve is empty".into());
@@ -482,6 +605,7 @@ coefficients with some flow, and a Villemonte exponent of 3/2, 5/3 or 5/2: {self
                 Some(crest)
             }
             StructureKind::Weir(w) => Some(w.crest),
+            StructureKind::Rating(Rating { crest, .. }) => Some(crest),
             StructureKind::Pump { .. } => None,
         }
     }
@@ -497,6 +621,9 @@ coefficients with some flow, and a Villemonte exponent of 3/2, 5/3 or 5/2: {self
         }
         if let StructureKind::Weir(w) = self.kind {
             return w.law(up, w.crest, forward).0;
+        }
+        if let StructureKind::Rating(r) = &self.kind {
+            return r.law(up, r.crest, forward).0;
         }
         if let StructureKind::Orifice {
             crest,
@@ -535,6 +662,9 @@ coefficients with some flow, and a Villemonte exponent of 3/2, 5/3 or 5/2: {self
         }
         if let StructureKind::Weir(w) = self.kind {
             return w.law(up, w.crest, forward).1;
+        }
+        if let StructureKind::Rating(r) = &self.kind {
+            return r.law(up, r.crest, forward).1;
         }
         if let StructureKind::Orifice {
             crest,
@@ -636,6 +766,14 @@ coefficients with some flow, and a Villemonte exponent of 3/2, 5/3 or 5/2: {self
                 let sign = if forward { 1.0 } else { -1.0 };
                 let (q, du, dd) = w.law(up, down, forward);
                 let k = if down <= w.crest { du } else { 0.5 * (du - dd) };
+                (sign * q - k * (eta_from - eta_to), k)
+            }
+            StructureKind::Rating(r) => {
+                let forward = eta_from >= eta_to;
+                let (up, down) = (eta_from.max(eta_to), eta_from.min(eta_to));
+                let sign = if forward { 1.0 } else { -1.0 };
+                let (q, du, dd) = r.law(up, down, forward);
+                let k = if down <= r.crest { du } else { 0.5 * (du - dd) };
                 (sign * q - k * (eta_from - eta_to), k)
             }
             StructureKind::Pump { curve } => {
@@ -1394,9 +1532,23 @@ fn solve_links(
             let implicit_part = if clipped[j] { 0.0 } else { th[j] * dt * g[j] };
             implicit_part + (1.0 - th[j]) * dt * q[j]
         };
+        // A structure in its tangent regime is G + k (η_from − η_to) with
+        // G = Q^n − k (η_from^n − η_to^n): G alone may be far larger than the flow and of the
+        // other sign (a law convex in its head). Its explicit outflow is Q^n, which the limiter
+        // scales, keeping the restoring part k Δ(η_from − η_to) (spec 6.1).
+        let tangent_structure = |j: usize| {
+            (nc..nc + ns).contains(&j) && matches!(regime[j], Regime::Tangent) && !clipped[j]
+        };
+        let outflow_of = |j: usize, g: &[f64], q: &[f64]| {
+            if tangent_structure(j) {
+                dt * q[j]
+            } else {
+                explicit_of(j, g, q)
+            }
+        };
         let mut out = vec![0.0; nv];
         for (j, &(from, to)) in ends.iter().enumerate() {
-            let e = explicit_of(j, &big_g, &q_old);
+            let e = outflow_of(j, &big_g, &q_old);
             match (from, to) {
                 (End::Volume(a), _) if e > 0.0 => out[a] += e,
                 (_, End::Volume(bb)) if e < 0.0 => out[bb] -= e,
@@ -1411,14 +1563,16 @@ fn solve_links(
             .collect();
         let mut limited = 0;
         for (j, &(from, to)) in ends.iter().enumerate() {
-            let e = explicit_of(j, &big_g, &q_old);
+            let e = outflow_of(j, &big_g, &q_old);
             let f = match (from, to) {
                 (End::Volume(a), _) if e > 0.0 => factor[a],
                 (_, End::Volume(bb)) if e < 0.0 => factor[bb],
                 _ => 1.0,
             };
             if f < 1.0 {
-                if !clipped[j] {
+                if tangent_structure(j) {
+                    big_g[j] -= (1.0 - f) * q_old[j];
+                } else if !clipped[j] {
                     big_g[j] *= f;
                 }
                 q_old[j] *= f;
@@ -1636,17 +1790,42 @@ fn solve_links(
             continue;
         }
         if transfers.is_none() && regime.iter().any(|r| matches!(r, Regime::Free { .. })) {
-            transfers = Some(
-                (0..nl)
-                    .filter_map(|j| {
-                        let Regime::Free { from_up, .. } = regime[j] else {
-                            return None;
-                        };
-                        let moved = dt * (th[j] * q_new[j] + (1.0 - th[j]) * q_old[j]);
-                        Some((j, moved, if from_up { q_new[j] } else { -q_new[j] }))
-                    })
-                    .collect(),
-            );
+            let mut t: Vec<(usize, f64, f64)> = (0..nl)
+                .filter_map(|j| {
+                    let Regime::Free { from_up, .. } = regime[j] else {
+                        return None;
+                    };
+                    let moved = dt * (th[j] * q_new[j] + (1.0 - th[j]) * q_old[j]);
+                    Some((j, moved, if from_up { q_new[j] } else { -q_new[j] }))
+                })
+                .collect();
+            // Pass A drains a volume only to within its solver tolerance, so what it moved can
+            // exceed what the volume held at time n plus its own inflow by that much, which
+            // pass B could not take from it. Such an excess, within twice the tolerance, is
+            // removed; a larger one is water the volume received from other links.
+            let upstream = |j: usize| {
+                let (f, to) = vol_ends(j).expect("free");
+                match regime[j] {
+                    Regime::Free { from_up: true, .. } => f,
+                    _ => to,
+                }
+            };
+            let mut sent = vec![0.0; nv];
+            for &(j, moved, _) in &t {
+                sent[upstream(j)] += moved;
+            }
+            for (j, moved, _) in &mut t {
+                let u = upstream(*j);
+                let avail = net.volumes[u].volume(state.eta[u]) + dt * sources[u].max(0.0);
+                let n_opts = &opts.newton;
+                let tol = n_opts.atol_level * net.volumes[u].full_area()
+                    + n_opts.rtol * (avail + sent[u])
+                    + ATOL_FLOOR;
+                if sent[u] > avail && sent[u] <= avail + 2.0 * tol {
+                    *moved *= avail / sent[u];
+                }
+            }
+            transfers = Some(t);
             continue;
         }
         for &(j, _, q) in transfers.iter().flatten() {
@@ -1695,6 +1874,17 @@ fn free_regime(st: &Structure, l_from: f64, l_to: f64) -> Option<(bool, f64, f64
                 (false, l_to, l_from)
             };
             if !(down < crest && up > crest) {
+                return None;
+            }
+            (from_up, up)
+        }
+        StructureKind::Rating(Rating { crest, gated, .. }) => {
+            let (from_up, up, down) = if l_from >= l_to {
+                (true, l_from, l_to)
+            } else {
+                (false, l_to, l_from)
+            };
+            if !(down < crest && up > crest) || (gated && !from_up) {
                 return None;
             }
             (from_up, up)

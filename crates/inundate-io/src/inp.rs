@@ -2,8 +2,8 @@
 //!
 //! Reads the sections and options that define a dynamic-wave drainage network: junctions,
 //! outfalls, storage units with their area curves, conduits with every closed and tabulated
-//! EPA SWMM section, external flow inflows with time series (relative or dated entries), and
-//! the routing and reporting times. Everything is converted to SI on input; results are
+//! EPA SWMM section, orifices, weirs and outlets, external flow inflows with time series
+//! (relative or dated entries), and the routing and reporting times. Everything is converted to SI on input; results are
 //! written back in the file's own units.
 //!
 //! Nothing is ignored silently. Sections that carry no hydraulics (map, tags, labels, report
@@ -17,11 +17,11 @@
 
 use super::{
     Model, ModelError, Outside, RawConduit, RawInflow, RawJunction, RawNetwork, RawOrifice,
-    RawOutfall, RawStorage, RawWeir, SEGMENT_MARK, build_model,
+    RawOutfall, RawRating, RawStorage, RawWeir, SEGMENT_MARK, build_model,
 };
 use inundate_geom::{AreaCurve, Section, Shape, ShapeKind};
 use inundate_hydraulics::step::{
-    End, State, StepOptions, Structure, StructureKind, Weir, stable_dt, step,
+    End, Rating, RatingCurve, State, StepOptions, Structure, StructureKind, Weir, stable_dt, step,
 };
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -263,6 +263,7 @@ pub fn parse_inp(text: &str, max_segment: Option<f64>) -> Result<InpModel, Model
                 "CONDUITS",
                 "ORIFICES",
                 "WEIRS",
+                "OUTLETS",
                 "XSECTIONS",
                 "INFLOWS",
                 "TIMESERIES",
@@ -949,9 +950,123 @@ rule)"
         });
     }
 
+    // Outlets (spec 6.1; EPA SWMM 5.2.4 link.c, outlet_readParams, outlet_getInflow and
+    // outlet_getFlow): Name From To Offset FUNCTIONAL[/DEPTH|/HEAD] C b [Gated], or
+    // Name From To Offset TABULAR[/DEPTH|/HEAD] Curve [Gated]. EPA SWMM evaluates the rating
+    // in the file's units: a power law's coefficient converts as C · (flow unit) /
+    // (length unit)^b, and a table's points as (h · length unit, Q · flow unit).
+    let mut ratings = Vec::new();
+    for r in rows("OUTLETS", 6)? {
+        let id = r[0].clone();
+        let offset = if r[3] == "*" && !offsets_are_depths {
+            0.0
+        } else {
+            let v = num(&r, 3, "outlet offset")? * len;
+            if offsets_are_depths {
+                v
+            } else {
+                v - invert_of
+                    .get(&r[1])
+                    .ok_or_else(|| bad(format!("outlet {id} names unknown node {}", r[1])))?
+            }
+        };
+        let kind = r[4].to_ascii_uppercase();
+        let (relation, qualifier) = kind.split_once('/').unwrap_or((kind.as_str(), "DEPTH"));
+        let head = match qualifier {
+            "DEPTH" => false,
+            "HEAD" => true,
+            q => {
+                return Err(parse(format!(
+                    "outlet {id}: rating {q} is not DEPTH or HEAD"
+                )));
+            }
+        };
+        let (curve, next) = match relation {
+            "FUNCTIONAL" => {
+                if r.len() < 7 {
+                    return Err(parse(format!(
+                        "outlet {id}: a functional rating needs C and b"
+                    )));
+                }
+                let c = num(&r, 5, "outlet coefficient")?;
+                let b = num(&r, 6, "outlet exponent")?;
+                if !(c > 0.0 && (0.0..=3.0).contains(&b)) {
+                    return Err(bad(format!(
+                        "outlet {id}: only C > 0 and 0 ≤ b ≤ 3 are supported (C {c}, b {b})"
+                    )));
+                }
+                (
+                    RatingCurve::Power {
+                        c: c * flow / len.powf(b),
+                        b,
+                    },
+                    7,
+                )
+            }
+            "TABULAR" => {
+                let (_, pts) = curves
+                    .get(&r[5])
+                    .ok_or_else(|| parse(format!("outlet {id} names unknown curve {}", r[5])))?;
+                if let Some(w) = pts.windows(2).find(|w| w[1].1 < w[0].1) {
+                    return Err(bad(format!(
+                        "outlet {id}: rating curve {} falls ({} then {}); only non-decreasing \
+ratings are supported",
+                        r[5], w[0].1, w[1].1
+                    )));
+                }
+                if pts.iter().any(|p| p.1 < 0.0) || pts.last().is_none_or(|p| p.1 <= 0.0) {
+                    return Err(bad(format!(
+                        "outlet {id}: rating curve {} needs non-negative flows and some flow",
+                        r[5]
+                    )));
+                }
+                (
+                    RatingCurve::Table(pts.iter().map(|&(h, q)| (h * len, q * flow)).collect()),
+                    6,
+                )
+            }
+            t => {
+                return Err(parse(format!(
+                    "outlet {id}: type {t} is not FUNCTIONAL or TABULAR"
+                )));
+            }
+        };
+        let gated = match r.get(next).map(|g| g.to_ascii_uppercase()) {
+            None => false,
+            Some(g) if g == "NO" => false,
+            Some(g) if g == "YES" => true,
+            Some(g) => {
+                return Err(parse(format!(
+                    "outlet {id}: flap gate {g} is not YES or NO"
+                )));
+            }
+        };
+        if r.len() > next + 1 {
+            return Err(parse(format!(
+                "outlet {id}: too many fields: {}",
+                r.join(" ")
+            )));
+        }
+        ratings.push(RawRating {
+            id,
+            from: r[1].clone(),
+            to: r[2].clone(),
+            // EPA SWMM (outlet_readParams, link_getOffsetHeight) sets a negative offset to
+            // zero.
+            offset: offset.max(0.0),
+            rating: Rating {
+                crest: 0.0,
+                curve,
+                head,
+                gated,
+            },
+        });
+    }
+
     // A junction's full depth is at least the highest crown of its links (EPA SWMM 5.2.4,
     // link.c, link_validate): conduits at either end, side orifices and weirs at their
-    // upstream end, at the crest EPA SWMM raises to the downstream invert.
+    // upstream end, at the crest EPA SWMM raises to the downstream invert, and outlets, whose
+    // crown is their crest.
     let crown = |id: &str| -> f64 {
         let conduit_crowns = conduits.iter().filter_map(|c| {
             if c.from == id {
@@ -979,9 +1094,17 @@ rule)"
             };
             w.offset.max(lift) + w.weir.height
         });
+        let outlet_crowns = ratings.iter().filter(|o| o.from == id).map(|o| {
+            let lift = match (invert_of.get(&o.from), invert_of.get(&o.to)) {
+                (Some(a), Some(b)) => b - a,
+                _ => 0.0,
+            };
+            o.offset.max(lift)
+        });
         conduit_crowns
             .chain(orifice_crowns)
             .chain(weir_crowns)
+            .chain(outlet_crowns)
             .fold(0.0, f64::max)
     };
     // A storage unit floods above its maximum depth: EPA SWMM (link.c, link_validate) does
@@ -1018,6 +1141,7 @@ rule)"
         outlets: Vec::new(),
         orifices,
         weirs,
+        ratings,
         pumps: Vec::new(),
         duration_s: Some(duration_s),
         report_step_s: Some(report_step_s),
@@ -1920,6 +2044,127 @@ J1 0 0
             assert!(
                 matches!(parse_inp(&deck(line, xs), None), Err(ModelError::Parse(_))),
                 "{line} {xs} should be a parse error"
+            );
+        }
+    }
+
+    /// Outlets (EPA SWMM 5.2.4 link.c, outlet_readParams and outlet_getFlow) in place of the
+    /// second conduit: the rating in SI, the crest and full-depth rules, and refusals.
+    #[test]
+    fn reads_outlets() {
+        use inundate_hydraulics::step::{Rating, RatingCurve, StructureKind};
+        let deck = |line: &str| {
+            TWO_PIPES
+                .replace("C2 J2 O1 500 0.015 0 0 0 0\n", "")
+                .replace("C2 TRAPEZOIDAL 3 4 1 1 1\n", "")
+                .replace(
+                    "[XSECTIONS]",
+                    &format!("[CURVES]\nRC RATING 0 0 1 2\nRC 3 5\n[OUTLETS]\n{line}\n[XSECTIONS]"),
+                )
+        };
+        for (line, want) in [
+            (
+                "OUT J2 O1 0.5 FUNCTIONAL/DEPTH 2 0.5",
+                Rating {
+                    crest: 99.5 * FT,
+                    curve: RatingCurve::Power {
+                        c: 2.0 * CFS / FT.sqrt(),
+                        b: 0.5,
+                    },
+                    head: false,
+                    gated: false,
+                },
+            ),
+            (
+                "OUT J2 O1 0.5 FUNCTIONAL/HEAD 2 1.5 YES",
+                Rating {
+                    crest: 99.5 * FT,
+                    curve: RatingCurve::Power {
+                        c: 2.0 * CFS / FT.powf(1.5),
+                        b: 1.5,
+                    },
+                    head: true,
+                    gated: true,
+                },
+            ),
+            // A negative offset is zero; a crest below the outfall's invert is raised to it.
+            (
+                "OUT J2 O1 -3 TABULAR RC NO",
+                Rating {
+                    crest: 99.0 * FT,
+                    curve: RatingCurve::Table(vec![
+                        (0.0, 0.0),
+                        (FT, 2.0 * CFS),
+                        (3.0 * FT, 5.0 * CFS),
+                    ]),
+                    head: false,
+                    gated: false,
+                },
+            ),
+        ] {
+            let text = deck(line);
+            let mut im = parse_inp(&text, None).unwrap_or_else(|e| panic!("{line}: {e:?}"));
+            let got = im
+                .model
+                .net
+                .structures
+                .iter()
+                .find_map(|s| match &s.kind {
+                    StructureKind::Rating(r) => Some(r.clone()),
+                    _ => None,
+                })
+                .expect("outlet");
+            let close = |a: f64, b: f64| (a - b).abs() <= 1e-12 * (1.0 + b.abs());
+            let same_curve = match (&got.curve, &want.curve) {
+                (RatingCurve::Power { c, b }, RatingCurve::Power { c: c2, b: b2 }) => {
+                    close(*c, *c2) && b == b2
+                }
+                (RatingCurve::Table(t), RatingCurve::Table(t2)) => {
+                    t.len() == t2.len()
+                        && t.iter()
+                            .zip(t2)
+                            .all(|(p, q)| close(p.0, q.0) && close(p.1, q.1))
+                }
+                _ => false,
+            };
+            assert!(
+                close(got.crest, want.crest)
+                    && same_curve
+                    && got.head == want.head
+                    && got.gated == want.gated,
+                "{line}: {got:?} vs {want:?}"
+            );
+            assert!(im.model.link_ids.iter().any(|l| l == "OUT"));
+            let mut s = im.model.initial_state();
+            let (_, sum) = simulate_inp(&mut im, &mut s, 20.0, 0.9).expect("runs");
+            assert!(sum.mass_error < 1e-6, "{line}: {sum:?}");
+        }
+        for line in [
+            "OUT J2 O1 0.5 FUNCTIONAL 0 0.5",
+            "OUT J2 O1 0.5 FUNCTIONAL 2 -1",
+            "OUT J2 O1 0.5 FUNCTIONAL 2 4",
+        ] {
+            assert!(
+                matches!(parse_inp(&deck(line), None), Err(ModelError::Unsupported(m)) if m.contains("OUT")),
+                "{line} should be refused"
+            );
+        }
+        let falling = deck("OUT J2 O1 0.5 TABULAR RC").replace("RC 3 5", "RC 3 1");
+        assert!(matches!(
+            parse_inp(&falling, None),
+            Err(ModelError::Unsupported(m)) if m.contains("falls")
+        ));
+        for line in [
+            "OUT J2 O1 0.5 RATED 2 0.5",
+            "OUT J2 O1 0.5 FUNCTIONAL/LEVEL 2 0.5",
+            "OUT J2 O1 0.5 FUNCTIONAL 2",
+            "OUT J2 O1 0.5 FUNCTIONAL 2 0.5 MAYBE",
+            "OUT J2 O1 0.5 FUNCTIONAL 2 0.5 NO 1",
+            "OUT J2 O1 0.5 TABULAR NONE",
+        ] {
+            assert!(
+                matches!(parse_inp(&deck(line), None), Err(ModelError::Parse(_))),
+                "{line} should be a parse error"
             );
         }
     }

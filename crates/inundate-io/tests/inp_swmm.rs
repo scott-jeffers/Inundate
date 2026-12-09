@@ -329,3 +329,82 @@ fn weirs_discharge_as_epa_swmm_does() {
         }
     }
 }
+
+/// EPA SWMM outlets of every kind, against EPA SWMM 5.2.4 (`docs/results/inp-outlets.md`):
+/// every depth within 0.03 ft and every outlet flow within 3 % of its peak, except R3 while
+/// the two tanks it joins are level: its depth rating then reverses with a jump, and EPA SWMM's
+/// flow alternates between large values of either sign from one report time to the next.
+#[test]
+fn outlets_discharge_as_epa_swmm_does() {
+    use inundate_io::inp::simulate_inp;
+    use std::collections::BTreeMap;
+    let mut im = parse_inp(include_str!("swmm/outlets.inp"), None).expect("parses");
+    let mut state = im.model.initial_state();
+    let (csv, sum) = simulate_inp(&mut im, &mut state, 5.0, 0.9).expect("runs");
+    assert!(sum.mass_error < 1e-5, "{sum:?}");
+    let series = |text: &str| -> BTreeMap<(String, String), f64> {
+        let mut m = BTreeMap::new();
+        for l in text.lines().skip(1) {
+            let f: Vec<&str> = l.split(',').collect();
+            let col = if f[2] == "node" { 3 } else { 4 };
+            m.insert(
+                (f[1].to_string(), f[0].to_string()),
+                f[col].parse().expect("value"),
+            );
+        }
+        m
+    };
+    let ours = series(&csv);
+    let swmm = series(include_str!("swmm/outlets.report.csv"));
+    let at = |m: &BTreeMap<(String, String), f64>, id: &str, t: &str| {
+        m[&(id.to_string(), t.to_string())]
+    };
+    let mut worst: BTreeMap<&str, (f64, f64)> = BTreeMap::new();
+    // T3 and B3 are level at the first report time and from 4 to 7.08 h.
+    let level = |t: u32| t <= 300 || (14_400..=25_500).contains(&t);
+    for ((id, t), v) in &swmm {
+        let Some(o) = ours.get(&(id.clone(), t.clone())) else {
+            continue;
+        };
+        if id == "R3" && level(t.parse().expect("time")) {
+            continue;
+        }
+        let w = worst.entry(id).or_insert((0.0, 0.0));
+        *w = (w.0.max((o - v).abs()), w.1.max(v.abs()));
+    }
+    for (id, (diff, peak)) in &worst {
+        match *id {
+            "O1" | "O2" | "O3" | "O4" => {}
+            id if id.starts_with('R') => {
+                assert!(*diff <= 0.03 * peak, "{id}: {diff} cfs of {peak}");
+            }
+            id if id.starts_with('C') => {}
+            id => assert!(*diff <= 0.03, "{id}: {diff} ft"),
+        }
+    }
+    assert_eq!(worst.keys().filter(|k| k.starts_with('R')).count(), 5);
+    // There EPA SWMM's R3 alternates between −16.9 and 11.3 cfs, while Inundate's follows the
+    // tanks: T3 fills from B3 at under 3 cfs.
+    let (lo, hi) = swmm
+        .iter()
+        .filter(|((id, t), _)| {
+            id == "R3" && (14_400..=25_500).contains(&t.parse::<u32>().expect("t"))
+        })
+        .fold((f64::MAX, f64::MIN), |(lo, hi), (_, &v)| {
+            (lo.min(v), hi.max(v))
+        });
+    assert!(lo < -16.0 && hi > 11.0, "{lo} {hi}");
+    assert!(
+        ours.iter()
+            .filter(|((id, t), _)| id == "R3"
+                && (14_400..=25_500).contains(&t.parse::<u32>().expect("t")))
+            .all(|(_, v)| v.abs() < 3.0)
+    );
+    // R2 is gated: T2 settles at the outfall's 1.5 ft and nothing flows back.
+    assert!((at(&ours, "T2", "43200") - 1.5).abs() < 1e-3);
+    assert!(
+        ours.iter()
+            .filter(|((id, _), _)| id == "R2")
+            .all(|(_, &v)| v >= 0.0)
+    );
+}

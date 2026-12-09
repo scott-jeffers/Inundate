@@ -15,7 +15,8 @@ use inundate_geom::{AreaCurve, Prismatic, Section, StorageVolume, VolumeFn};
 use inundate_hydraulics::newton::SolveError;
 use inundate_hydraulics::section::{critical_depth, normal_depth};
 use inundate_hydraulics::step::{
-    Conduit, End, Network, State, StepOptions, Structure, StructureKind, Weir, stable_dt, step,
+    Conduit, End, Network, Rating, State, StepOptions, Structure, StructureKind, Weir, stable_dt,
+    step,
 };
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -53,6 +54,9 @@ struct RawNetwork {
     /// EPA SWMM weirs, from the `.inp` reader (spec 6.1).
     #[serde(skip)]
     weirs: Vec<RawWeir>,
+    /// EPA SWMM outlets, from the `.inp` reader (spec 6.1).
+    #[serde(skip)]
+    ratings: Vec<RawRating>,
     #[serde(default)]
     pumps: Vec<RawPump>,
     duration_s: Option<f64>,
@@ -153,6 +157,18 @@ struct RawWeir {
     offset: f64,
     /// The law; its crest is set when the model is built.
     weir: Weir,
+}
+
+/// An EPA SWMM outlet (spec 6.1), in SI.
+#[derive(Debug)]
+struct RawRating {
+    id: String,
+    from: String,
+    to: String,
+    /// Crest height above the `from` node's invert, m (≥ 0).
+    offset: f64,
+    /// The law; its crest is set when the model is built.
+    rating: Rating,
 }
 
 #[derive(Debug, Deserialize)]
@@ -554,6 +570,26 @@ fn build_model(mut raw: RawNetwork) -> Result<Model, ModelError> {
         structures.push(st);
         link_ids.push(w.id.clone());
         link_ends.push((w.from.clone(), w.to.clone()));
+    }
+    for o in &raw.ratings {
+        let (Some(z_from), Some(z_to)) = (invert_of(&o.from), invert_of(&o.to)) else {
+            return bad(format!("outlet {} names an unknown node", o.id));
+        };
+        // EPA SWMM (link.c, link_validate) raises a crest below the downstream invert to it.
+        let crest = (z_from + o.offset).max(z_to);
+        let st = Structure {
+            from: end(&o.from, &o.id)?,
+            to: end(&o.to, &o.id)?,
+            kind: StructureKind::Rating(Rating {
+                crest,
+                ..o.rating.clone()
+            }),
+        };
+        st.validate()
+            .map_err(|e| ModelError::Unsupported(format!("outlet {}: {e}", o.id)))?;
+        structures.push(st);
+        link_ids.push(o.id.clone());
+        link_ends.push((o.from.clone(), o.to.clone()));
     }
     for p in &raw.pumps {
         let mut curve: Vec<(f64, f64)> = p.curve.iter().map(|&[h, q]| (h, q)).collect();

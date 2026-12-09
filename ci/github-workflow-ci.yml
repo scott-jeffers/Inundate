@@ -23,3 +23,21 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
       - run: cargo test --workspace --release
+  benchmark1d2d:
+    # Scores Inundate on the Benchmark1D2D cases it supports with Benchmark1D2D's own scorer.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: scott-jeffers/benchmark1d2d
+          path: benchmark1d2d
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.97"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -e ./benchmark1d2d
+      - run: scripts/score_benchmark1d2d.sh benchmark1d2d target/benchmark1d2d | tee score.log
+      - run: "! grep -q FAIL score.log"

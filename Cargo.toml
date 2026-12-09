@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/inundate-testkit", "crates/inundate-geom", "crates/inundate-linalg", "crates/inundate-hydraulics"]
+members = ["crates/inundate-testkit", "crates/inundate-geom", "crates/inundate-linalg", "crates/inundate-hydraulics", "crates/inundate-io", "crates/inundate-cli"]
 
 [workspace.package]
 version = "0.0.1"

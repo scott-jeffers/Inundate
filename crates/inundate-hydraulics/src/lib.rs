@@ -7,4 +7,5 @@
 #![forbid(unsafe_code)]
 
 pub mod newton;
+pub mod section;
 pub mod step;

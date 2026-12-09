@@ -51,3 +51,61 @@ fn dated_time_series_match_epa_swmm() {
     }
     eprintln!("worst difference from EPA SWMM 5.2.4: {worst:e} cfs");
 }
+
+/// One 500 ft conduit of each shape, free outfall, 4 cfs steady inflow (spec 3.3, 8). After
+/// four hours both engines carry 4 cfs in every conduit. The upstream depths differ by the
+/// methods' treatment of a short conduit draining freely, not by the shapes: the circle,
+/// closed rectangle and trapezoid that Inundate read before sit in the same band (−4.6 %,
+/// −8.1 %, −6.3 %; `docs/results/inp-shapes.md`). Each shape stays within 13 % of EPA SWMM,
+/// except `FILLED_CIRCULAR`, where EPA SWMM's perimeter counts the sediment surface at the
+/// wrong depth (`inundate-geom` tests) and its depth is twice Inundate's.
+#[test]
+fn every_shape_carries_steady_flow_as_epa_swmm_does() {
+    use inundate_io::inp::simulate_inp;
+    let mut im = parse_inp(include_str!("swmm/shapes_steady.inp"), None).expect("parses");
+    let mut state = im.model.initial_state();
+    let (csv, sum) = simulate_inp(&mut im, &mut state, 20.0, 0.9).expect("runs");
+    assert!(sum.mass_error < 1e-5, "{sum:?}");
+    let at_end = |text: &str| -> Vec<(String, f64, f64)> {
+        text.lines()
+            .skip(1)
+            .filter(|l| l.starts_with("14400"))
+            .map(|l| {
+                let f: Vec<&str> = l.split(',').collect();
+                (
+                    f[1].to_string(),
+                    f[3].parse().unwrap_or(f64::NAN),
+                    f[4].parse().unwrap_or(f64::NAN),
+                )
+            })
+            .collect()
+    };
+    let ours = at_end(&csv);
+    let swmm = at_end(include_str!("swmm/shapes_steady.report.csv"));
+    let mut seen = 0;
+    for (id, h, q) in &swmm {
+        let Some(o) = ours.iter().find(|o| o.0 == *id) else {
+            continue;
+        };
+        if id.starts_with('C') {
+            assert!(
+                (o.2 - 4.0).abs() < 1e-3 && (q - 4.0).abs() < 1e-3,
+                "{id}: {} vs {q}",
+                o.2
+            );
+            seen += 1;
+        } else if id.starts_with('J') {
+            let rel = (o.1 - h) / h;
+            if id == "JFC" {
+                assert!(rel < -0.4, "{id}: {rel}");
+            } else {
+                assert!(
+                    rel.abs() < 0.13,
+                    "{id}: Inundate {} ft, EPA SWMM {h} ft",
+                    o.1
+                );
+            }
+        }
+    }
+    assert_eq!(seen, 21);
+}

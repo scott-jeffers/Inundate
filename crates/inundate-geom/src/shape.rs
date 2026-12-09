@@ -1,0 +1,1027 @@
+//! EPA SWMM 5 cross-section shapes other than the circle and the trapezoid (design spec 3.3).
+//!
+//! Each shape is defined, as in EPA SWMM 5.2.4 (`xsect.c`, public domain), by its flow area,
+//! hydraulic radius and top width against depth:
+//! - **Closed-form shapes** (rectangular-triangular, rectangular-round, modified basket-handle,
+//!   filled circular, parabolic, power-law) use exact geometry: the same areas as EPA SWMM,
+//!   exact circular segments where EPA SWMM interpolates its circle tables, exact wetted
+//!   perimeters, and the lid counted only when full, as for Inundate's closed rectangle.
+//! - **Tabulated shapes** (egg, horseshoe, gothic, catenary, semi-elliptical, basket-handle,
+//!   semi-circular, horizontal and vertical ellipse, arch) have no closed form: they *are* EPA
+//!   SWMM's tables (`xsect.dat`), interpolated exactly as EPA SWMM's `lookup` and `invLookup`
+//!   do, so their areas and hydraulic radii are EPA SWMM's own.
+//!
+//! Two widths are kept apart. [`Shape::width`] is the exact derivative of the area,
+//! `dA/dh` (a right derivative), so a conduit's volume `L A(h)` and its surface area agree:
+//! the volume function uses it. [`Shape::top_width`] is the free-surface width for the Froude
+//! number and critical depth: for the tabulated shapes EPA SWMM's own width tables, which are
+//! pointwise values where `dA/dh` of a 26- or 51-entry area table is only a mean over each
+//! interval; for the others the same as `width`.
+//!
+//! Depths are split into **pieces** on which the width is monotone (and smooth), the knots of
+//! [`ShapedVolume`]'s convex split.
+
+use crate::swmm_tables as t;
+use crate::{VolumeFn, circle_area, circle_perimeter};
+
+/// The kind of a [`Shape`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShapeKind {
+    /// `RECT_TRIANGULAR`: a rectangle over a triangular bottom.
+    RectTriangular,
+    /// `RECT_ROUND`: a rectangle over a circular-arc bottom.
+    RectRound,
+    /// `MODBASKETHANDLE`: a rectangle under a circular-arc top.
+    ModBasket,
+    /// `FILLED_CIRCULAR`: a circle with its bottom filled with sediment.
+    FilledCircular,
+    /// `PARABOLIC`: an open parabolic channel.
+    Parabolic,
+    /// `POWER`: an open channel whose width grows as a power of depth.
+    Power,
+    /// `EGG` (tabulated).
+    Egg,
+    /// `HORSESHOE` (tabulated).
+    Horseshoe,
+    /// `GOTHIC` (tabulated).
+    Gothic,
+    /// `CATENARY` (tabulated).
+    Catenary,
+    /// `SEMIELLIPTICAL` (tabulated).
+    SemiElliptical,
+    /// `BASKETHANDLE` (tabulated).
+    BasketHandle,
+    /// `SEMICIRCULAR` (tabulated).
+    SemiCircular,
+    /// `HORIZ_ELLIPSE` (tabulated).
+    HorizEllipse,
+    /// `VERT_ELLIPSE` (tabulated).
+    VertEllipse,
+    /// `ARCH` (tabulated).
+    Arch,
+}
+
+/// How a tabulated shape's area and hydraulic radius are read from EPA SWMM's tables.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Table {
+    /// `A/A_full` and `R/R_full` against `h/h_full` (`xsect.c`, `lookup`).
+    Direct {
+        a: &'static [f64],
+        r: &'static [f64],
+    },
+    /// `h/h_full` against `A/A_full` (`invLookup`), and the section factor `S/S_full`
+    /// against `A/A_full`, with `R = (S/A)^(3/2)` (`xsect_getRofA`).
+    Inverse {
+        y: &'static [f64],
+        s: &'static [f64],
+    },
+}
+
+const FT: f64 = 0.3048;
+
+/// A cross-section shape (see the module docs). Dimensions are in metres.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Shape {
+    kind: ShapeKind,
+    /// Full depth.
+    y_full: f64,
+    /// Top width (open shapes), the rectangle's width, or the widest width (tabulated).
+    w: f64,
+    /// Full area.
+    a_full: f64,
+    /// Full hydraulic radius (tabulated shapes).
+    r_full: f64,
+    /// Bottom part's depth: triangle (`RectTriangular`), arc (`RectRound`), top arc
+    /// (`ModBasket`), sediment (`FilledCircular`).
+    y_bot: f64,
+    /// Arc radius (`RectRound`, `ModBasket`), diameter (`FilledCircular`), width exponent
+    /// (`Power`), half-width coefficient (`Parabolic`), side slope (`RectTriangular`).
+    aux: f64,
+}
+
+/// Positive and finite.
+fn pos(v: f64) -> bool {
+    v.is_finite() && v > 0.0
+}
+
+impl Shape {
+    /// The kind of shape.
+    #[must_use]
+    pub fn kind(&self) -> ShapeKind {
+        self.kind
+    }
+
+    /// Full depth, m.
+    #[must_use]
+    pub fn depth(&self) -> f64 {
+        self.y_full
+    }
+
+    /// Full area, m².
+    #[must_use]
+    pub fn full_area(&self) -> f64 {
+        self.a_full
+    }
+
+    /// Whether the shape is an open channel (no lid; closed at full depth as every
+    /// Inundate section is).
+    #[must_use]
+    pub fn is_open(&self) -> bool {
+        matches!(self.kind, ShapeKind::Parabolic | ShapeKind::Power)
+    }
+
+    /// `RECT_TRIANGULAR`: full `height`, `width`, and the bottom triangle's height.
+    ///
+    /// # Errors
+    ///
+    /// If a dimension is not positive or the triangle is taller than the section.
+    pub fn rect_triangular(height: f64, width: f64, tri: f64) -> Result<Self, String> {
+        if !(pos(height) && pos(width) && pos(tri) && tri <= height) {
+            return Err("RECT_TRIANGULAR needs 0 < triangle height ≤ height and width > 0".into());
+        }
+        let s = width / (2.0 * tri);
+        Ok(Self {
+            kind: ShapeKind::RectTriangular,
+            y_full: height,
+            w: width,
+            a_full: s * tri * tri + width * (height - tri),
+            r_full: 0.0,
+            y_bot: tri,
+            aux: s,
+        })
+    }
+
+    /// `RECT_ROUND`: full `height`, `width`, and the bottom arc's radius (at least half the
+    /// width, as EPA SWMM sets it).
+    ///
+    /// # Errors
+    ///
+    /// If a dimension is not positive or the arc is deeper than the section.
+    pub fn rect_round(height: f64, width: f64, radius: f64) -> Result<Self, String> {
+        if !(pos(height) && pos(width) && radius.is_finite()) {
+            return Err("RECT_ROUND needs a positive height and width".into());
+        }
+        let r = radius.max(0.5 * width);
+        let y_bot = arc_rise(r, width);
+        if y_bot > height {
+            return Err("RECT_ROUND: the bottom arc is deeper than the section".into());
+        }
+        Ok(Self {
+            kind: ShapeKind::RectRound,
+            y_full: height,
+            w: width,
+            a_full: circle_area(2.0 * r, y_bot) + width * (height - y_bot),
+            r_full: 0.0,
+            y_bot,
+            aux: r,
+        })
+    }
+
+    /// `MODBASKETHANDLE`: full `height`, bottom `width`, and the top arc's radius (at least
+    /// half the width, as EPA SWMM sets it; zero means half the width).
+    ///
+    /// # Errors
+    ///
+    /// If a dimension is not positive or the arc is deeper than the section.
+    pub fn mod_basket(height: f64, width: f64, radius: f64) -> Result<Self, String> {
+        if !(pos(height) && pos(width) && radius.is_finite()) {
+            return Err("MODBASKETHANDLE needs a positive height and width".into());
+        }
+        let r = radius.max(0.5 * width);
+        let y_bot = arc_rise(r, width);
+        if y_bot > height {
+            return Err("MODBASKETHANDLE: the top arc is deeper than the section".into());
+        }
+        Ok(Self {
+            kind: ShapeKind::ModBasket,
+            y_full: height,
+            w: width,
+            a_full: circle_area(2.0 * r, y_bot) + width * (height - y_bot),
+            r_full: 0.0,
+            y_bot,
+            aux: r,
+        })
+    }
+
+    /// `FILLED_CIRCULAR`: a circle of diameter `d` filled to depth `fill`.
+    ///
+    /// # Errors
+    ///
+    /// Unless `0 ≤ fill < d`.
+    pub fn filled_circular(d: f64, fill: f64) -> Result<Self, String> {
+        if !(pos(d) && fill.is_finite() && fill >= 0.0 && fill < d) {
+            return Err(
+                "FILLED_CIRCULAR needs a diameter > 0 and 0 ≤ filled depth < diameter".into(),
+            );
+        }
+        Ok(Self {
+            kind: ShapeKind::FilledCircular,
+            y_full: d - fill,
+            w: d,
+            a_full: circle_area(d, d) - circle_area(d, fill),
+            r_full: 0.0,
+            y_bot: fill,
+            aux: d,
+        })
+    }
+
+    /// `PARABOLIC`: full `height` and top `width`.
+    ///
+    /// # Errors
+    ///
+    /// If a dimension is not positive.
+    pub fn parabolic(height: f64, width: f64) -> Result<Self, String> {
+        if !(pos(height) && pos(width)) {
+            return Err("PARABOLIC needs a positive height and width".into());
+        }
+        let c = 0.5 * width / height.sqrt();
+        Ok(Self {
+            kind: ShapeKind::Parabolic,
+            y_full: height,
+            w: width,
+            a_full: 4.0 / 3.0 * c * height.powf(1.5),
+            r_full: 0.0,
+            y_bot: 0.0,
+            aux: c,
+        })
+    }
+
+    /// `POWER`: full `height`, top `width`, and EPA SWMM's exponent `e`, the width growing as
+    /// `h^(1/e)`.
+    ///
+    /// # Errors
+    ///
+    /// If a value is not positive.
+    pub fn power(height: f64, width: f64, e: f64) -> Result<Self, String> {
+        if !(pos(height) && pos(width) && pos(e)) {
+            return Err("POWER needs a positive height, width and exponent".into());
+        }
+        let m = 1.0 / e;
+        Ok(Self {
+            kind: ShapeKind::Power,
+            y_full: height,
+            w: width,
+            a_full: width * height / (m + 1.0),
+            r_full: 0.0,
+            y_bot: 0.0,
+            aux: m,
+        })
+    }
+
+    /// A tabulated shape given by its full `height` (egg, horseshoe, gothic, catenary,
+    /// semi-elliptical, basket-handle, semi-circular), with EPA SWMM's full area and hydraulic
+    /// radius (`xsect_setParams`).
+    ///
+    /// # Errors
+    ///
+    /// If the height is not positive, or `kind` is not one of these shapes.
+    pub fn tabulated(kind: ShapeKind, height: f64) -> Result<Self, String> {
+        if !pos(height) {
+            return Err(format!("{kind:?} needs a positive height"));
+        }
+        // (A_full / y², R_full / y, W_max / y), xsect.c, xsect_setParams.
+        let (a, r, w) = match kind {
+            ShapeKind::Egg => (0.5105, 0.1931, 2.0 / 3.0),
+            ShapeKind::Horseshoe => (0.8293, 0.2538, 1.0),
+            ShapeKind::Gothic => (0.6554, 0.2269, 0.84),
+            ShapeKind::Catenary => (0.70277, 0.23172, 0.9),
+            ShapeKind::SemiElliptical => (0.785, 0.242, 1.0),
+            ShapeKind::BasketHandle => (0.7862, 0.2464, 0.944),
+            ShapeKind::SemiCircular => (1.2697, 0.2946, 1.64),
+            k => return Err(format!("{k:?} is not given by its height alone")),
+        };
+        Ok(Self::table_shape(
+            kind,
+            height,
+            w * height,
+            a * height * height,
+            r * height,
+        ))
+    }
+
+    /// A horizontal or vertical ellipse or an arch of custom `height` and `width`, with EPA
+    /// SWMM's full area and hydraulic radius for it (`xsect_setParams`). EPA SWMM computes
+    /// them from one dimension: the height for the horizontal ellipse, the width for the
+    /// vertical ellipse, both for the arch.
+    ///
+    /// # Errors
+    ///
+    /// If a dimension is not positive, or `kind` is not one of these shapes.
+    pub fn ellipse_or_arch(kind: ShapeKind, height: f64, width: f64) -> Result<Self, String> {
+        if !(pos(height) && pos(width)) {
+            return Err(format!("{kind:?} needs a positive height and width"));
+        }
+        let (a, r) = match kind {
+            ShapeKind::HorizEllipse => (1.2692 * height * height, 0.3061 * height),
+            ShapeKind::VertEllipse => (1.2692 * width * width, 0.3061 * width),
+            ShapeKind::Arch => (0.7879 * height * width, 0.2991 * height),
+            k => return Err(format!("{k:?} is not an ellipse or arch")),
+        };
+        Ok(Self::table_shape(kind, height, width, a, r))
+    }
+
+    /// A standard elliptical or arch pipe by EPA SWMM's size code (1-based; `xsect.dat`).
+    ///
+    /// # Errors
+    ///
+    /// If the code is out of range, or `kind` is not one of these shapes.
+    pub fn standard_size(kind: ShapeKind, code: usize) -> Result<Self, String> {
+        let i = code.wrapping_sub(1);
+        let inch = FT / 12.0;
+        let (y, w, a, r) = match kind {
+            ShapeKind::HorizEllipse | ShapeKind::VertEllipse if i < t::MINOR_AXIS_ELLIPSE.len() => {
+                let (minor, major) = (t::MINOR_AXIS_ELLIPSE[i], t::MAJOR_AXIS_ELLIPSE[i]);
+                let (y, w) = if kind == ShapeKind::HorizEllipse {
+                    (minor, major)
+                } else {
+                    (major, minor)
+                };
+                (y, w, t::AFULL_ELLIPSE[i], t::RFULL_ELLIPSE[i])
+            }
+            ShapeKind::Arch if i < t::YFULL_ARCH.len() => (
+                t::YFULL_ARCH[i],
+                t::WMAX_ARCH[i],
+                t::AFULL_ARCH[i],
+                t::RFULL_ARCH[i],
+            ),
+            k => return Err(format!("{k:?}: no standard size {code}")),
+        };
+        Ok(Self::table_shape(
+            kind,
+            y * inch,
+            w * inch,
+            a * FT * FT,
+            r * FT,
+        ))
+    }
+
+    fn table_shape(kind: ShapeKind, y_full: f64, w: f64, a_full: f64, r_full: f64) -> Self {
+        Self {
+            kind,
+            y_full,
+            w,
+            a_full,
+            r_full,
+            y_bot: 0.0,
+            aux: 0.0,
+        }
+    }
+
+    fn table(&self) -> Option<Table> {
+        Some(match self.kind {
+            ShapeKind::Egg => Table::Direct {
+                a: &t::A_EGG,
+                r: &t::R_EGG,
+            },
+            ShapeKind::Horseshoe => Table::Direct {
+                a: &t::A_HORSESHOE,
+                r: &t::R_HORSESHOE,
+            },
+            ShapeKind::BasketHandle => Table::Direct {
+                a: &t::A_BASKETHANDLE,
+                r: &t::R_BASKETHANDLE,
+            },
+            ShapeKind::HorizEllipse => Table::Direct {
+                a: &t::A_HORIZ_ELLIPSE,
+                r: &t::R_HORIZ_ELLIPSE,
+            },
+            ShapeKind::VertEllipse => Table::Direct {
+                a: &t::A_VERT_ELLIPSE,
+                r: &t::R_VERT_ELLIPSE,
+            },
+            ShapeKind::Arch => Table::Direct {
+                a: &t::A_ARCH,
+                r: &t::R_ARCH,
+            },
+            ShapeKind::Gothic => Table::Inverse {
+                y: &t::Y_GOTHIC,
+                s: &t::S_GOTHIC,
+            },
+            ShapeKind::Catenary => Table::Inverse {
+                y: &t::Y_CATENARY,
+                s: &t::S_CATENARY,
+            },
+            ShapeKind::SemiElliptical => Table::Inverse {
+                y: &t::Y_SEMI_ELLIP,
+                s: &t::S_SEMI_ELLIP,
+            },
+            ShapeKind::SemiCircular => Table::Inverse {
+                y: &t::Y_SEMI_CIRC,
+                s: &t::S_SEMI_CIRC,
+            },
+            _ => return None,
+        })
+    }
+
+    /// The knots `0 = h_0 < h_1 < … < h_n = depth` between which the top width is monotone
+    /// and smooth.
+    #[must_use]
+    pub fn knots(&self) -> Vec<f64> {
+        let yf = self.y_full;
+        let mut k = vec![0.0];
+        match self.table() {
+            Some(Table::Direct { a, .. }) => {
+                let n = a.len() - 1;
+                #[allow(clippy::cast_precision_loss)]
+                k.extend((1..n).map(|i| yf * i as f64 / n as f64));
+            }
+            Some(Table::Inverse { y, .. }) => {
+                k.extend(y[1..y.len() - 1].iter().map(|&v| yf * v));
+            }
+            None => match self.kind {
+                ShapeKind::RectTriangular | ShapeKind::RectRound => k.push(self.y_bot),
+                ShapeKind::ModBasket => k.push(yf - self.y_bot),
+                ShapeKind::FilledCircular => k.push(0.5 * self.aux - self.y_bot),
+                _ => {}
+            },
+        }
+        k.push(yf);
+        k.retain(|&h| (0.0..=yf).contains(&h));
+        k.dedup_by(|b, a| *b <= *a);
+        k
+    }
+
+    /// Flow area at depth `h`, m², clamped to `[0, full]`.
+    #[must_use]
+    pub fn area(&self, h: f64) -> f64 {
+        if h <= 0.0 {
+            return 0.0;
+        }
+        if h >= self.y_full {
+            return self.a_full;
+        }
+        let (yf, w, yb, x) = (self.y_full, self.w, self.y_bot, self.aux);
+        if let Some(tab) = self.table() {
+            return self.a_full
+                * match tab {
+                    Table::Direct { a, .. } => lookup(h / yf, a),
+                    Table::Inverse { y, .. } => inv_lookup(h / yf, y),
+                };
+        }
+        match self.kind {
+            ShapeKind::RectTriangular => {
+                if h <= yb {
+                    x * h * h
+                } else {
+                    x * yb * yb + w * (h - yb)
+                }
+            }
+            ShapeKind::RectRound => {
+                if h <= yb {
+                    circle_area(2.0 * x, h)
+                } else {
+                    circle_area(2.0 * x, yb) + w * (h - yb)
+                }
+            }
+            ShapeKind::ModBasket => {
+                if h <= yf - yb {
+                    w * h
+                } else {
+                    self.a_full - circle_area(2.0 * x, yf - h)
+                }
+            }
+            ShapeKind::FilledCircular => circle_area(x, h + yb) - circle_area(x, yb),
+            ShapeKind::Parabolic => 4.0 / 3.0 * x * h * h.sqrt(),
+            ShapeKind::Power => self.a_full * (h / yf).powf(x + 1.0),
+            _ => unreachable!("tabulated shapes handled above"),
+        }
+    }
+
+    /// Free-surface width at depth `h`, m, for the Froude number and critical depth: EPA
+    /// SWMM's width table for a tabulated shape (`xsect_getWofY`), [`Shape::width`] otherwise.
+    /// Zero below the invert and at or above full.
+    #[must_use]
+    pub fn top_width(&self, h: f64) -> f64 {
+        if h < 0.0 || h >= self.y_full {
+            return 0.0;
+        }
+        let table: &[f64] = match self.kind {
+            ShapeKind::Egg => &t::W_EGG,
+            ShapeKind::Horseshoe => &t::W_HORSESHOE,
+            ShapeKind::Gothic => &t::W_GOTHIC,
+            ShapeKind::Catenary => &t::W_CATENARY,
+            ShapeKind::SemiElliptical => &t::W_SEMI_ELLIP,
+            ShapeKind::BasketHandle => &t::W_BASKET_HANDLE,
+            ShapeKind::SemiCircular => &t::W_SEMI_CIRC,
+            ShapeKind::HorizEllipse => &t::W_HORIZ_ELLIPSE,
+            ShapeKind::VertEllipse => &t::W_VERT_ELLIPSE,
+            ShapeKind::Arch => &t::W_ARCH,
+            _ => return self.width(h),
+        };
+        self.w * lookup(h / self.y_full, table)
+    }
+
+    /// The piece (index into [`Shape::knots`]) holding depth `h` in `[0, full)`.
+    fn piece_of(&self, h: f64) -> usize {
+        let yf = self.y_full;
+        match self.table() {
+            Some(Table::Direct { a, .. }) => {
+                #[allow(clippy::cast_precision_loss)]
+                let n = (a.len() - 1) as f64;
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let i = (h / yf * n) as usize;
+                i.min(a.len() - 2)
+            }
+            Some(Table::Inverse { y, .. }) => y
+                .partition_point(|&v| v * yf <= h)
+                .saturating_sub(1)
+                .min(y.len() - 2),
+            None => {
+                let k = self.knots();
+                k.partition_point(|&v| v <= h)
+                    .saturating_sub(1)
+                    .min(k.len() - 2)
+            }
+        }
+    }
+
+    /// Top width at depth `h`, m: the right derivative of [`Shape::area`]; zero below the
+    /// invert and at or above full.
+    #[must_use]
+    pub fn width(&self, h: f64) -> f64 {
+        if h < 0.0 || h >= self.y_full {
+            return 0.0;
+        }
+        self.width_on(self.piece_of(h), h)
+    }
+
+    /// The top width on piece `k` (between knots `k` and `k + 1`), evaluated at `h`, which may
+    /// be either end: the piece's own formula, so a knot gives the limit from inside the piece.
+    pub(crate) fn width_on(&self, k: usize, h: f64) -> f64 {
+        let (yf, w, yb, x) = (self.y_full, self.w, self.y_bot, self.aux);
+        match self.table() {
+            Some(Table::Direct { a, .. }) => {
+                // lookup(): linear on segment i, quadratic on the first two (when positive,
+                // which it is throughout for every table, checked in the tests).
+                #[allow(clippy::cast_precision_loss)]
+                let dl = 1.0 / (a.len() - 1) as f64;
+                let i = k;
+                let lin = (a[i + 1] - a[i]) / dl;
+                let d = if i < 2 {
+                    #[allow(clippy::cast_precision_loss)]
+                    let (x0, x1) = (i as f64 * dl, (i + 1) as f64 * dl);
+                    let c = 0.5 * a[i] - a[i + 1] + 0.5 * a[i + 2];
+                    lin + c * (2.0 * (h / yf) - x0 - x1) / (dl * dl)
+                } else {
+                    lin
+                };
+                self.a_full * d / yf
+            }
+            Some(Table::Inverse { y, .. }) => {
+                // invLookup(): the area is linear in depth between table entries.
+                #[allow(clippy::cast_precision_loss)]
+                let da = self.a_full / (y.len() - 1) as f64;
+                da / (yf * (y[k + 1] - y[k]))
+            }
+            None => match self.kind {
+                ShapeKind::RectTriangular => {
+                    if k == 0 {
+                        2.0 * x * h
+                    } else {
+                        w
+                    }
+                }
+                ShapeKind::RectRound => {
+                    if k == 0 {
+                        chord(2.0 * x, h)
+                    } else {
+                        w
+                    }
+                }
+                ShapeKind::ModBasket => {
+                    if k == 0 && yf - yb > 0.0 {
+                        w
+                    } else {
+                        chord(2.0 * x, yf - h)
+                    }
+                }
+                ShapeKind::FilledCircular => chord(x, h + yb),
+                ShapeKind::Parabolic => 2.0 * x * h.max(0.0).sqrt(),
+                ShapeKind::Power => w * (h.max(0.0) / yf).powf(x),
+                _ => unreachable!("tabulated shapes handled above"),
+            },
+        }
+    }
+
+    /// Hydraulic radius at depth `h`, m (zero when dry).
+    #[must_use]
+    pub fn hydraulic_radius(&self, h: f64) -> f64 {
+        let a = self.area(h);
+        if a <= 0.0 {
+            return 0.0;
+        }
+        match self.table() {
+            Some(Table::Direct { r, .. }) => {
+                self.r_full * lookup(h.min(self.y_full) / self.y_full, r)
+            }
+            Some(Table::Inverse { s, .. }) => {
+                let s_full = self.a_full * self.r_full.powf(2.0 / 3.0);
+                let sf = s_full * lookup(a / self.a_full, s);
+                (sf / a).powf(1.5)
+            }
+            None => a / self.perimeter(h),
+        }
+    }
+
+    /// Wetted perimeter at depth `h`, m: `A / R` for the tabulated shapes, exact otherwise.
+    /// A closed shape's lid counts when it is full.
+    #[must_use]
+    pub fn perimeter(&self, h: f64) -> f64 {
+        if h <= 0.0 {
+            return 0.0;
+        }
+        if self.table().is_some() {
+            return self.area(h) / self.hydraulic_radius(h);
+        }
+        let full = h >= self.y_full;
+        let h = h.min(self.y_full);
+        let (yf, w, yb, x) = (self.y_full, self.w, self.y_bot, self.aux);
+        match self.kind {
+            ShapeKind::RectTriangular => {
+                let side = (1.0 + x * x).sqrt();
+                if h <= yb {
+                    2.0 * h * side
+                } else {
+                    2.0 * yb * side + 2.0 * (h - yb) + if full { w } else { 0.0 }
+                }
+            }
+            ShapeKind::RectRound => {
+                if h <= yb {
+                    circle_perimeter(2.0 * x, h)
+                } else {
+                    circle_perimeter(2.0 * x, yb) + 2.0 * (h - yb) + if full { w } else { 0.0 }
+                }
+            }
+            ShapeKind::ModBasket => {
+                let walls = w + 2.0 * h.min(yf - yb);
+                if h <= yf - yb {
+                    walls
+                } else {
+                    walls + circle_perimeter(2.0 * x, yb) - circle_perimeter(2.0 * x, yf - h)
+                }
+            }
+            ShapeKind::FilledCircular => {
+                circle_perimeter(x, h + yb) - circle_perimeter(x, yb) + chord(x, yb)
+            }
+            ShapeKind::Parabolic => {
+                // Arc length of x = c √h on both sides (xsect.c, parab_getPofY; exact).
+                let u = 2.0 * h.sqrt() / x;
+                let v = (1.0 + u * u).sqrt();
+                0.5 * x * x * (u * v + (u + v).ln())
+            }
+            ShapeKind::Power => power_perimeter(w, yf, x, h),
+            _ => unreachable!("tabulated shapes handled above"),
+        }
+    }
+
+    /// The volume function of a segment of this shape, `length` long, invert at `invert`.
+    #[must_use]
+    pub fn volume_fn(&self, invert: f64, length: f64) -> VolumeFn {
+        VolumeFn::Shaped(ShapedVolume::new(invert, *self, length))
+    }
+}
+
+/// Depth of a circular arc of radius `r` under a chord of width `w ≤ 2r`.
+fn arc_rise(r: f64, w: f64) -> f64 {
+    let half = 0.5 * w;
+    r - (r * r - half * half).max(0.0).sqrt()
+}
+
+/// Width of a circle of diameter `d` at depth `h` above its bottom.
+fn chord(d: f64, h: f64) -> f64 {
+    let h = h.clamp(0.0, d);
+    2.0 * (h * (d - h)).sqrt()
+}
+
+/// Wetted perimeter of the power-law channel of top width `w` at full depth `yf`, half-width
+/// `(w/2)(h/yf)^m`, to depth `h`: the arc length by 8-panel, 16-point Gauss–Legendre
+/// quadrature in a parameter `τ` with `y = h τ^q`, `q = max(1, 1/m)`, which removes the
+/// endpoint singularity of `dx/dy` for `m < 1`. The relative error is below 3e-8 for EPA
+/// SWMM exponents 0.1 to 10 (checked in the tests; what remains is the `τ^(m−1)` endpoint
+/// behaviour for `m > 1`). EPA SWMM sums 50 chords instead (`powerfunc_getPofY`), 1e-4 to
+/// 1e-3 from the arc length.
+fn power_perimeter(w: f64, yf: f64, m: f64, h: f64) -> f64 {
+    let q = (1.0 / m).max(1.0);
+    let half = 0.5 * w;
+    // d/dτ of (x, y): x = half (h τ^q / yf)^m, y = h τ^q.
+    let speed = |tau: f64| {
+        let dy = h * q * tau.powf(q - 1.0);
+        let dx = half * (h / yf).powf(m) * q * m * tau.powf(q * m - 1.0);
+        dx.hypot(dy)
+    };
+    let panels = 8;
+    let mut sum = 0.0;
+    for p in 0..panels {
+        #[allow(clippy::cast_precision_loss)]
+        let (a, b) = (p as f64 / panels as f64, (p + 1) as f64 / panels as f64);
+        let (mid, rad) = (0.5 * (a + b), 0.5 * (b - a));
+        for (xi, wi) in GL16 {
+            sum += wi * rad * (speed(mid - rad * xi) + speed(mid + rad * xi));
+        }
+    }
+    2.0 * sum
+}
+
+/// Positive nodes and weights of 16-point Gauss–Legendre quadrature on `[-1, 1]`.
+#[allow(clippy::unreadable_literal)]
+const GL16: [(f64, f64); 8] = [
+    (0.0950125098376374, 0.1894506104550685),
+    (0.2816035507792589, 0.1826034150449236),
+    (0.4580167776572274, 0.1691565193950025),
+    (0.6178762444026438, 0.1495959888165767),
+    (0.755404408355003, 0.1246289712555339),
+    (0.8656312023878318, 0.0951585116824928),
+    (0.9445750230732326, 0.0622535239386479),
+    (0.9894009349916499, 0.0271524594117541),
+];
+
+/// EPA SWMM's table lookup (`xsect.c`, `lookup`): linear between equally spaced entries on
+/// `[0, 1]`, quadratic over the first two intervals when that stays positive, never negative,
+/// and the last entry beyond the table.
+#[must_use]
+pub(crate) fn lookup(x: f64, table: &[f64]) -> f64 {
+    let n = table.len();
+    #[allow(clippy::cast_precision_loss)]
+    let delta = 1.0 / (n - 1) as f64;
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let i = (x / delta) as usize;
+    if i >= n - 1 {
+        return table[n - 1];
+    }
+    #[allow(clippy::cast_precision_loss)]
+    let (x0, x1) = (i as f64 * delta, (i + 1) as f64 * delta);
+    let mut y = table[i] + (x - x0) * (table[i + 1] - table[i]) / delta;
+    if i < 2 {
+        let y2 = y
+            + (x - x0) * (x - x1) / (delta * delta)
+                * (table[i] / 2.0 - table[i + 1] + table[i + 2] / 2.0);
+        if y2 > 0.0 {
+            y = y2;
+        }
+    }
+    y.max(0.0)
+}
+
+/// EPA SWMM's inverse lookup (`xsect.c`, `invLookup`) for a strictly increasing table: the
+/// abscissa whose linear interpolant equals `y`, in `[0, 1]`.
+#[must_use]
+pub(crate) fn inv_lookup(y: f64, table: &[f64]) -> f64 {
+    let n = table.len();
+    #[allow(clippy::cast_precision_loss)]
+    let dx = 1.0 / (n - 1) as f64;
+    // locate(): the highest index whose entry does not exceed y.
+    let i = table.partition_point(|&v| v <= y).saturating_sub(1);
+    if i >= n - 1 {
+        #[allow(clippy::cast_precision_loss)]
+        return (n - 1) as f64 * dx;
+    }
+    #[allow(clippy::cast_precision_loss)]
+    let x0 = i as f64 * dx;
+    let dy = table[i + 1] - table[i];
+    let x = if dy == 0.0 {
+        x0
+    } else {
+        x0 + (y - table[i]) * dx / dy
+    };
+    x.clamp(0.0, 1.0)
+}
+
+/// A conduit segment of a [`Shape`], closed at full depth, with the convex split of design
+/// spec 5.2.1 for a width that is not unimodal.
+///
+/// With `W = dA/dh`, the split is the Jordan decomposition of `W`: `p = P'` collects every
+/// rise of `W` (jumps and slopes) and `q = Q'` every fall, so `p − q = W`, both are
+/// non-decreasing and `P`, `Q` are convex. On a piece where `W` rises,
+/// `P(h) = P_k + (p_k − W_k)(h − h_k) + A(h) − A(h_k)` and `Q` is linear; where it falls,
+/// `P` is linear and `Q(h) = Q_k + (q_k + W_k)(h − h_k) − (A(h) − A(h_k))`; all times the
+/// length. Above full, `W = 0`: the fall to zero joins `q`. For the circle and the trapezoid
+/// this is the running-maximum split those sections already use.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ShapedVolume {
+    /// Invert level, m.
+    pub invert: f64,
+    /// The shape.
+    pub shape: Shape,
+    /// Length, m.
+    pub length: f64,
+    knots: Vec<f64>,
+    /// At each knot: `(A, P, Q, p, q, W)` per unit length, with `p`, `q` and `W` the limits
+    /// from above, and whether `W` rises on the piece above.
+    at: Vec<(f64, f64, f64, f64, f64, f64, bool)>,
+}
+
+impl ShapedVolume {
+    /// A segment. Panics unless `length > 0` and both values are finite.
+    #[must_use]
+    pub fn new(invert: f64, shape: Shape, length: f64) -> Self {
+        assert!(
+            invert.is_finite() && length.is_finite() && length > 0.0,
+            "invalid shaped conduit"
+        );
+        let knots = shape.knots();
+        let n = knots.len();
+        let mut at = Vec::with_capacity(n);
+        let (mut big_p, mut big_q, mut p, mut q, mut w_left) = (0.0, 0.0, 0.0, 0.0, 0.0);
+        for k in 0..n {
+            let h = knots[k];
+            let a = shape.area(h);
+            if k > 0 {
+                // Advance P, Q over piece k − 1 to h.
+                let (a0, _, _, p0, q0, w0, rising) = at[k - 1];
+                let dh = h - knots[k - 1];
+                if rising {
+                    big_p += (p0 - w0) * dh + a - a0;
+                    big_q += q0 * dh;
+                } else {
+                    big_p += p0 * dh;
+                    big_q += (q0 + w0) * dh - (a - a0);
+                }
+                w_left = shape.width_on(k - 1, h);
+                if rising {
+                    p = p0 + (w_left - w0);
+                } else {
+                    q = q0 + (w0 - w_left);
+                }
+            }
+            // The jump to the width just above the knot (zero above full).
+            let w_right = if k + 1 < n { shape.width_on(k, h) } else { 0.0 };
+            if w_right >= w_left {
+                p += w_right - w_left;
+            } else {
+                q += w_left - w_right;
+            }
+            let rising = k + 1 < n && shape.width_on(k, knots[k + 1]) >= w_right;
+            at.push((a, big_p, big_q, p, q, w_right, rising));
+        }
+        Self {
+            invert,
+            shape,
+            length,
+            knots,
+            at,
+        }
+    }
+
+    /// The knot at or below depth `h ≥ 0`: the last one above full.
+    fn piece(&self, h: f64) -> usize {
+        self.knots.partition_point(|&k| k <= h).saturating_sub(1)
+    }
+
+    /// `(P, Q, p, q)` per unit length at depth `h`.
+    fn eval(&self, h: f64) -> (f64, f64, f64, f64) {
+        if h < 0.0 {
+            return (0.0, 0.0, 0.0, 0.0);
+        }
+        let k = self.piece(h);
+        let (a0, big_p, big_q, p, q, w0, rising) = self.at[k];
+        let dh = h - self.knots[k];
+        if k + 1 == self.knots.len() {
+            // At or above full: W = 0, so P and Q both grow at the full slopes.
+            return (big_p + p * dh, big_q + q * dh, p, q);
+        }
+        let (a, w) = (self.shape.area(h), self.shape.width_on(k, h));
+        if rising {
+            (
+                big_p + (p - w0) * dh + a - a0,
+                big_q + q * dh,
+                p + w - w0,
+                q,
+            )
+        } else {
+            (
+                big_p + p * dh,
+                big_q + (q + w0) * dh - (a - a0),
+                p,
+                q + w0 - w,
+            )
+        }
+    }
+
+    pub(crate) fn volume(&self, eta: f64) -> f64 {
+        self.length * self.shape.area(eta - self.invert)
+    }
+
+    pub(crate) fn p(&self, eta: f64) -> f64 {
+        self.length * self.eval(eta - self.invert).0
+    }
+
+    pub(crate) fn q(&self, eta: f64) -> f64 {
+        self.length * self.eval(eta - self.invert).1.max(0.0)
+    }
+
+    pub(crate) fn p_slope(&self, eta: f64) -> f64 {
+        self.length * self.eval(eta - self.invert).2
+    }
+
+    pub(crate) fn q_slope(&self, eta: f64) -> f64 {
+        self.length * self.eval(eta - self.invert).3.max(0.0)
+    }
+
+    pub(crate) fn slope(&self, eta: f64) -> f64 {
+        let (_, _, p, q) = self.eval(eta - self.invert);
+        self.length * (p - q)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The power-law perimeter against a chord sum of 400,000 chords along the curve, whose
+    /// own error is far below the bound, for exponents from 0.1 to 10.
+    #[test]
+    fn power_perimeter_is_accurate() {
+        let (w, yf) = (6.0, 2.0);
+        let mut worst = 0.0_f64;
+        for e in [0.1_f64, 0.25, 0.5, 0.7, 1.0, 1.5, 2.0, 3.0, 5.0, 10.0] {
+            let m = 1.0 / e;
+            for h in [0.01, 0.3, 1.0, 2.0] {
+                let n = 400_000;
+                let q = (1.0 / m).max(1.0);
+                let point = |i: usize| {
+                    #[allow(clippy::cast_precision_loss)]
+                    let tau = i as f64 / n as f64;
+                    let y = h * tau.powf(q);
+                    (0.5 * w * (y / yf).powf(m), y)
+                };
+                let mut s = 0.0;
+                let mut prev = point(0);
+                for i in 1..=n {
+                    let p = point(i);
+                    s += (p.0 - prev.0).hypot(p.1 - prev.1);
+                    prev = p;
+                }
+                let ours = power_perimeter(w, yf, m, h);
+                worst = worst.max((ours - 2.0 * s).abs() / ours);
+            }
+        }
+        assert!(worst < 3e-8, "{worst:e}");
+    }
+
+    /// `width` is the derivative of `area`: the area equals the integral of the width
+    /// (composite Simpson on each piece), for every kind of shape.
+    #[test]
+    fn width_integrates_to_area() {
+        let shapes = [
+            Shape::rect_triangular(3.0, 2.0, 0.7),
+            Shape::rect_round(3.0, 2.0, 1.4),
+            Shape::mod_basket(3.0, 2.0, 1.2),
+            Shape::filled_circular(2.0, 0.3),
+            Shape::filled_circular(2.0, 1.4),
+            Shape::parabolic(2.0, 5.0),
+            Shape::power(2.0, 5.0, 0.4),
+            Shape::power(2.0, 5.0, 3.0),
+            Shape::tabulated(ShapeKind::Egg, 2.0),
+            Shape::tabulated(ShapeKind::Gothic, 2.0),
+            Shape::ellipse_or_arch(ShapeKind::Arch, 2.0, 3.0),
+            Shape::standard_size(ShapeKind::VertEllipse, 4),
+        ];
+        for s in shapes {
+            let s = s.expect("valid");
+            let knots = s.knots();
+            let mut integral = 0.0;
+            for k in 0..knots.len() - 1 {
+                let (a, b) = (knots[k], knots[k + 1]);
+                let n = 20_000;
+                let dh = (b - a) / f64::from(n);
+                let mut sum = s.width_on(k, a) + s.width_on(k, b);
+                for i in 1..n {
+                    let w = s.width_on(k, a + f64::from(i) * dh);
+                    sum += if i % 2 == 1 { 4.0 } else { 2.0 } * w;
+                }
+                integral += sum * dh / 3.0;
+                // Square-root endpoints of circular arcs limit Simpson's accuracy.
+                let rel = (integral - s.area(b)).abs() / s.full_area();
+                assert!(rel < 1e-6, "{:?} to knot {}: {rel:e}", s.kind(), k + 1);
+            }
+        }
+    }
+
+    /// Every EPA SWMM table this module interpolates with `lookup` keeps its quadratic
+    /// branch positive over the first two intervals, so `width_on` (which differentiates
+    /// that branch) is the derivative of `area` there.
+    #[test]
+    fn quadratic_branch_is_positive() {
+        for tab in [
+            &t::A_EGG[..],
+            &t::A_HORSESHOE,
+            &t::A_BASKETHANDLE,
+            &t::A_HORIZ_ELLIPSE,
+            &t::A_VERT_ELLIPSE,
+            &t::A_ARCH,
+        ] {
+            #[allow(clippy::cast_precision_loss)]
+            let dl = 1.0 / (tab.len() - 1) as f64;
+            for i in 0..2_u32 {
+                let i_ = i as usize;
+                let c = 0.5 * tab[i_] - tab[i_ + 1] + 0.5 * tab[i_ + 2];
+                for j in 1..1000_u32 {
+                    let x = (f64::from(i) + f64::from(j) / 1000.0) * dl;
+                    let (x0, x1) = (f64::from(i) * dl, f64::from(i + 1) * dl);
+                    let y = tab[i_] + (x - x0) * (tab[i_ + 1] - tab[i_]) / dl;
+                    assert!(y + (x - x0) * (x - x1) / (dl * dl) * c > 0.0);
+                }
+            }
+        }
+    }
+}

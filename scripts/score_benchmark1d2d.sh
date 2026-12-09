@@ -95,3 +95,13 @@ score_grids A1F-001 40.0 20.0 10.0 5.0
 score_grids A1F-040 0.2 0.1 0.05
 score_grids A1F-043 0.2 0.1 0.05
 score_grids A1F-010 10.0 5.0 2.5 1.25
+
+# EA Test 4 (A2C-EA4): 80,000 cells for 5 hours, several minutes. Set SKIP_SLOW=1 to skip.
+if [ -z "${SKIP_SLOW:-}" ]; then
+  python3 scripts/ea4_inputs.py "$BENCH" "$OUT/ea4"
+  "$INUNDATE" couple "$OUT/ea4/A2C-EA4.json" --out "$OUT/ea4/A2C-EA4.csv"
+  (cd "$BENCH" && PYTHONPATH=runner/python:. python3 -c \
+    "import sys; from benchmark1d2d.cli.main import main; sys.exit(main())" \
+    score A2C-EA4 --results "$OUT/ea4/A2C-EA4.csv" --solver-name Inundate \
+    --solver-version "$VERSION")
+fi

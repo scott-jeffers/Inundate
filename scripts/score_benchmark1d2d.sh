@@ -75,3 +75,23 @@ done
   --refinement "$OUT/a2a010/A2A-010_dx50.0.csv" "$OUT/a2a010/A2A-010_dx25.0.csv" \
   "$OUT/a2a010/A2A-010_dx12.5.csv" "$OUT/a2a010/A2A-010_dx6.25.csv" \
   --solver-name Inundate --solver-version "$VERSION") || true
+
+# 1D free-surface cases as strips one cell wide (scripts/a1f_inputs.py). A1F-040's order and
+# A1F-010 do not pass yet (docs/results/stage2a-1d-cases.md); failures here do not stop the
+# script.
+mkdir -p "$OUT/a1f"
+PYTHONPATH="$BENCH" python3 scripts/a1f_inputs.py "$OUT/a1f"
+for f in "$OUT"/a1f/*.json; do "$INUNDATE" couple "$f" --out "${f%.json}.csv"; done
+score_grids() {
+  local id=$1; shift
+  local files=()
+  for dx in "$@"; do files+=("$OUT/a1f/${id}_dx$dx.csv"); done
+  (cd "$BENCH" && PYTHONPATH=runner/python:. python3 -c \
+    "import sys; from benchmark1d2d.cli.main import main; sys.exit(main())" \
+    score "$id" --results "${files[-1]}" --refinement "${files[@]}" \
+    --solver-name Inundate --solver-version "$VERSION") || true
+}
+score_grids A1F-001 40.0 20.0 10.0 5.0
+score_grids A1F-040 0.2 0.1 0.05
+score_grids A1F-043 0.2 0.1 0.05
+score_grids A1F-010 10.0 5.0 2.5 1.25

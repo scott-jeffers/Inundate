@@ -151,22 +151,49 @@ fn closed_networks_conserve_mass_every_step() {
     }
 }
 
+/// `θ` from 0.7 to 1 is supported (spec 4.1); below 0.7 only behind the research flag, and
+/// never below 1/2 or above 1. A refused step leaves the state as it was.
 #[test]
-fn theta_below_one_is_rejected() {
+fn theta_is_admitted_from_0_7_to_1() {
     let mut rng = Rng::new(35);
     let net = random_network(&mut rng, 4);
-    let mut s = State {
+    let s0 = State {
         eta: vec![1.0; 4],
         q: vec![0.0; net.conduits.len()],
         face_area: Vec::new(),
     };
-    let before = s.clone();
-    let opts = StepOptions {
-        theta: 0.75,
-        ..StepOptions::default()
+    let try_step = |theta: f64, experimental_theta: bool| {
+        let mut s = s0.clone();
+        let opts = StepOptions {
+            theta,
+            experimental_theta,
+            ..StepOptions::default()
+        };
+        let ok = step(&net, &mut s, &[0.0; 4], 10.0, &opts).is_ok();
+        if !ok {
+            assert_eq!(s, s0, "theta {theta}: a refused step changed the state");
+        }
+        ok
     };
-    assert!(step(&net, &mut s, &[0.0; 4], 10.0, &opts).is_err());
-    assert_eq!(s, before);
+    for theta in [0.7, 0.75, 0.9, 1.0] {
+        assert!(try_step(theta, false), "theta {theta} should be admitted");
+    }
+    for theta in [0.5, 0.55, 0.69] {
+        assert!(
+            !try_step(theta, false),
+            "theta {theta} needs the research flag"
+        );
+        assert!(
+            try_step(theta, true),
+            "theta {theta} with the research flag"
+        );
+    }
+    for theta in [0.45, 1.05] {
+        assert!(
+            !try_step(theta, false) && !try_step(theta, true),
+            "theta {theta}"
+        );
+    }
 }
 
 #[test]

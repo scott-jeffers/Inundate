@@ -522,11 +522,11 @@ pub enum Momentum {
 /// Settings for [`step`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct StepOptions {
-    /// Implicitness `θ`. Only `θ = 1` is accepted unless `experimental_theta` is set. Without
-    /// the explicit-outflow limiter, `θ < 1` failed under wetting and drying; with it, the
-    /// random-network sweep is clean. Admitting `θ < 1` awaits review (spec 4.1).
+    /// Implicitness `θ`, from 0.7 to 1 (spec 4.1). 1 (the default) is the most robust; lower
+    /// values damp gravity waves less (`docs/results/stage2a-theta.md`). With the
+    /// explicit-outflow limiter, the random-network sweep is clean for every `θ` from 1/2.
     pub theta: f64,
-    /// Allow `θ ∈ [1/2, 1)` for research (spec 4.1). Not for engineering runs until reviewed.
+    /// Also allow `θ ∈ [1/2, 0.7)`, for research (spec 4.1): at 0.6 and below A1F-040 went unstable.
     pub experimental_theta: bool,
     /// Momentum model.
     pub momentum: Momentum,
@@ -697,11 +697,11 @@ pub fn step(
     if !(dt > 0.0 && dt.is_finite()) {
         return Err(SolveError::BadInput("need a positive, finite dt".into()));
     }
-    let theta_ok =
-        opts.theta == 1.0 || (opts.experimental_theta && (0.5..1.0).contains(&opts.theta));
+    let theta_ok = (0.7..=1.0).contains(&opts.theta)
+        || (opts.experimental_theta && (0.5..1.0).contains(&opts.theta));
     if !theta_ok {
         return Err(SolveError::BadInput(
-            "theta must be 1; theta < 1 is not yet admitted (spec 4.1)".into(),
+            "theta must be in [0.7, 1] (spec 4.1); [1/2, 0.7) only with experimental_theta".into(),
         ));
     }
     if !(0.5..=1.0).contains(&opts.structure_theta) {

@@ -126,7 +126,12 @@ With `θ ∈ [1/2, 1]`, the momentum equation of link `j` is advanced as
 
   With the limiter, the same sweep has **no failures and no levels below the bed** for every `θ` from 0.5 to 1, for both momentum models (full momentum under its Courant limit). Run it with `cargo test --release -p inundate-hydraulics --test step -- --ignored --nocapture`. The largest flows are now 0.83 to 1.8 m³/s, except one full-momentum run at `θ = 1` with 7.95 m³/s. That is plausibly a real transient: the networks start with up to 4.5 m of head difference across 1.5 m pipes.
 
-  **`θ = 1` remains the only value accepted without the research flag.** Admitting `θ < 1` is a review decision for Stage 1b, now backed by this evidence rather than blocked by a known failure.
+  **`θ` from 0.7 to 1 is supported (option `theta`, CLI `--theta T`); 1 stays the default.** Values from 1/2 to 0.7 stay behind the research flag (`experimental_theta`). The owner's decision of 2026-12-09 was 0.55 to 1, subject to this evidence; the range was narrowed when 0.55 failed the gate. Measured (`docs/results/stage2a-theta.md`) with full momentum and Stelling–Duinmeijer faces:
+  - **Stability.** On A1F-040 (subcritical flow over a bump, 300 s), `θ = 0.55` and 0.6 go unstable: depths reach 3.9 and 2.7 m against 2.0 m. From 0.7 up, the steady state matches `θ = 1` to 1e-9 m. At 0.55 the gate also fails EXTRAN by more (46 % against 25 %).
+  - **Damping.** Lower `θ` damps waves less. On Thacker's bowl after ten periods at wave Courant number 0.22, the depth error is 9.7e-4 m at `θ = 0.7` against 1.8e-3 m at 1, and 4.7e-4 m at 0.55.
+  - **Order.** The time error stays first order for every `θ`, with full momentum and local inertial alike: the coefficients (flow areas, friction) and the advection are taken at time `n`, so lowering `θ` changes the error constant, not the order.
+  - **Step size.** Because less is damped, velocities stay larger and the advective Courant limit binds at shorter steps.
+  - **Gate at `θ = 0.7`:** 13/13 expected passes, EA4 included. EXTRAN's worst peak depth is 34 % against 25 % at `θ = 1`.
 
 ### 4.2 The system for the water levels
 

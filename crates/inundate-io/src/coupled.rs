@@ -25,9 +25,13 @@ struct RawCoupling {
     normal_depth_q: Option<f64>,
     #[serde(default)]
     manholes: Vec<RawManhole>,
+    /// The drainage network; absent for a surface-only model.
+    #[serde(default)]
     network: RawNetwork,
     duration_s: f64,
     output_interval_s: f64,
+    /// Gravitational acceleration, m/s² (default: standard gravity).
+    g: Option<f64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -45,6 +49,10 @@ struct RawSurface {
     open_boundary: Option<bool>,
     /// Initial water level over the whole surface, m (dry if absent).
     initial_level: Option<f64>,
+    /// Initial depth above every cell's bed, m (instead of a level).
+    initial_depth: Option<f64>,
+    /// Initial unit discharge `[q_x, q_y]` on every face, m²/s.
+    initial_unit_discharge: Option<[f64; 2]>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -66,15 +74,79 @@ enum RawBed {
         z_apex: f64,
         slope: f64,
     },
+    /// A bed that varies along x only: `[x, z]` points, linear between them, held beyond.
+    ProfileX { points: Vec<[f64; 2]> },
+}
+
+/// A bed level function built from [`RawBed`].
+enum Bed {
+    Flat(f64),
+    Plane {
+        z0: f64,
+        sx: f64,
+        sy: f64,
+        x0: f64,
+        y0: f64,
+    },
+    Cone {
+        z: f64,
+        ax: f64,
+        ay: f64,
+        s: f64,
+    },
+    ProfileX(Vec<(f64, f64)>),
+}
+
+impl Bed {
+    fn at(&self, x: f64, y: f64) -> f64 {
+        match self {
+            Self::Flat(z) => *z,
+            Self::Plane { z0, sx, sy, x0, y0 } => z0 - sx * (x - x0) - sy * (y - y0),
+            Self::Cone { z, ax, ay, s } => z + s * (x - ax).hypot(y - ay),
+            Self::ProfileX(p) => {
+                if x <= p[0].0 {
+                    return p[0].1;
+                }
+                for w in p.windows(2) {
+                    if x <= w[1].0 {
+                        return w[0].1 + (w[1].1 - w[0].1) * (x - w[0].0) / (w[1].0 - w[0].0);
+                    }
+                }
+                p[p.len() - 1].1
+            }
+        }
+    }
+}
+
+/// An edge condition: a name (`wall`, `normal_depth`) or a typed object.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum RawBoundary {
+    Name(String),
+    Spec(RawBoundarySpec),
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawBoundarySpec {
+    /// `unit_inflow` (needs `q`), `level` (needs `level`) or `depth` (needs `depth`).
+    #[serde(rename = "type")]
+    kind: String,
+    /// Unit discharge into the domain, m²/s.
+    q: Option<f64>,
+    /// Water level held at the edge, m.
+    level: Option<f64>,
+    /// Depth held at the edge, above the bed there, m.
+    depth: Option<f64>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawBoundaries {
-    left: String,
-    right: String,
-    top: String,
-    bottom: String,
+    left: RawBoundary,
+    right: RawBoundary,
+    top: RawBoundary,
+    bottom: RawBoundary,
 }
 
 #[derive(Debug, Deserialize)]
@@ -109,6 +181,12 @@ pub struct CoupledModel {
     pub sources: Vec<f64>,
     /// Initial water level on the surface, m (dry if `None`).
     pub initial_level: Option<f64>,
+    /// Initial depth above each cell's bed, m.
+    pub initial_depth: Option<f64>,
+    /// Initial flow on each surface face (mesh faces, then boundary faces), m³/s.
+    pub initial_face_q: Vec<f64>,
+    /// Gravitational acceleration, m/s².
+    pub g: f64,
     /// Simulation length, s.
     pub duration_s: f64,
     /// Output interval, s.
@@ -153,27 +231,41 @@ pub fn parse_coupling(json: &str) -> Result<CoupledModel, ModelError> {
         } => (slope_x, slope_y),
         _ => (0.0, 0.0),
     };
-    let bed_spec = match sf.bed {
-        RawBed::Flat { z } => (0, [z, 0.0, 0.0, 0.0]),
+    let bed_fn = match &sf.bed {
+        RawBed::Flat { z } => Bed::Flat(*z),
         RawBed::Plane {
             z0,
             slope_x,
             slope_y,
-        } => (1, [z0, slope_x, slope_y, 0.0]),
+        } => Bed::Plane {
+            z0: *z0,
+            sx: *slope_x,
+            sy: *slope_y,
+            x0,
+            y0,
+        },
         RawBed::Cone {
             apex,
             z_apex,
             slope,
-        } => (2, [z_apex, apex[0], apex[1], slope]),
-    };
-    let bed = move |x: f64, y: f64| {
-        let (kind, p) = bed_spec;
-        match kind {
-            0 => p[0],
-            1 => p[0] - p[1] * (x - x0) - p[2] * (y - y0),
-            _ => p[0] + p[3] * (x - p[1]).hypot(y - p[2]),
+        } => Bed::Cone {
+            z: *z_apex,
+            ax: apex[0],
+            ay: apex[1],
+            s: *slope,
+        },
+        RawBed::ProfileX { points } => {
+            let p: Vec<(f64, f64)> = points.iter().map(|&[x, z]| (x, z)).collect();
+            if p.is_empty()
+                || !p.windows(2).all(|w| w[1].0 > w[0].0)
+                || p.iter().any(|q| !q.1.is_finite())
+            {
+                return bad("bed profile_x needs finite points with increasing x".into());
+            }
+            Bed::ProfileX(p)
         }
     };
+    let bed = |x: f64, y: f64| bed_fn.at(x, y);
     let grid = Grid {
         x0,
         y0,
@@ -201,8 +293,11 @@ pub fn parse_coupling(json: &str) -> Result<CoupledModel, ModelError> {
         f
     }));
 
+    let g = raw.g.unwrap_or(StepOptions::default().g);
+    if !(g.is_finite() && g > 0.0) {
+        return bad(format!("g = {g} must be positive"));
+    }
     // Manholes: two-way exchange from the node of the same id to the cell holding (x, y).
-    let g = StepOptions::default().g;
     let root2g = (2.0 * g).sqrt();
     let mut exchanges = Vec::new();
     for m in &raw.manholes {
@@ -243,28 +338,47 @@ pub fn parse_coupling(json: &str) -> Result<CoupledModel, ModelError> {
     // the Manning rating of uniform sheet flow, Q = dx h^(5/3) √S / n, with S the bed slope
     // across that edge and h the cell's depth (spec 7).
     let mut boundary_links = Vec::new();
+    let mut edge_inflow: Vec<(usize, f64)> = Vec::new();
+    let mut boundary_face_along_x: Vec<bool> = Vec::new();
+    let nxf = (nx - 1) * ny;
+    let xf = |i: usize, j: usize| nf0 + j * (nx - 1) + i;
+    let yf = |i: usize, j: usize| nf0 + nxf + j * nx + i;
     let sides = [
         ("left", &sf.boundaries.left, -slope_x),
         ("right", &sf.boundaries.right, slope_x),
         ("bottom", &sf.boundaries.bottom, -slope_y),
         ("top", &sf.boundaries.top, slope_y),
     ];
-    for (side, kind, slope) in sides {
-        match kind.as_str() {
-            "wall" => {}
-            "normal_depth" => {
+    let (x1, y1) = (sf.x1, sf.y1);
+    for (side, spec, slope) in sides {
+        // Edge cells, with the edge point beside each cell's centre.
+        let edge: Vec<(usize, f64, f64)> = match side {
+            "left" => (0..ny)
+                .map(|j| (grid.cell(0, j), x0, grid.centre(0, j).1))
+                .collect(),
+            "right" => (0..ny)
+                .map(|j| (grid.cell(nx - 1, j), x1, grid.centre(nx - 1, j).1))
+                .collect(),
+            "bottom" => (0..nx)
+                .map(|i| (grid.cell(i, 0), grid.centre(i, 0).0, y0))
+                .collect(),
+            _ => (0..nx)
+                .map(|i| (grid.cell(i, ny - 1), grid.centre(i, ny - 1).0, y1))
+                .collect(),
+        };
+        let (kind, q, level, depth) = match spec {
+            RawBoundary::Name(n) => (n.as_str(), None, None, None),
+            RawBoundary::Spec(b) => (b.kind.as_str(), b.q, b.level, b.depth),
+        };
+        match (kind, q, level, depth) {
+            ("wall", None, None, None) => {}
+            ("normal_depth", None, None, None) => {
                 if slope <= 0.0 {
                     return bad(format!(
                         "{side} boundary: normal depth needs the bed to fall towards it"
                     ));
                 }
-                let edge: Vec<usize> = match side {
-                    "left" => (0..ny).map(|j| grid.cell(0, j)).collect(),
-                    "right" => (0..ny).map(|j| grid.cell(nx - 1, j)).collect(),
-                    "bottom" => (0..nx).map(|i| grid.cell(i, 0)).collect(),
-                    _ => (0..nx).map(|i| grid.cell(i, ny - 1)).collect(),
-                };
-                for c in edge {
+                for &(c, _, _) in &edge {
                     let z = cell_bed[c];
                     let st = Structure {
                         from: End::Volume(nodes + c),
@@ -281,7 +395,61 @@ pub fn parse_coupling(json: &str) -> Result<CoupledModel, ModelError> {
                     net.structures.push(st);
                 }
             }
-            other => return bad(format!("{side} boundary {other:?}")),
+            ("unit_inflow", Some(q), None, None) => {
+                if !q.is_finite() {
+                    return bad(format!("{side} boundary: unit inflow must be finite"));
+                }
+                // Sources on the edge cells: q per metre of edge (spec 7). The interior face
+                // behind each edge cell sees the inflow as the flow beyond it, so the water
+                // enters with its momentum (spec 4.3).
+                edge_inflow.extend(edge.iter().map(|&(c, _, _)| (c, q * dx)));
+                for k in 0..edge.len() {
+                    match side {
+                        "left" => net.faces[xf(0, k)].beyond[0] = Some(q * dx),
+                        "right" => net.faces[xf(nx - 2, k)].beyond[1] = Some(-q * dx),
+                        "bottom" => net.faces[yf(k, 0)].beyond[0] = Some(q * dx),
+                        _ => net.faces[yf(k, ny - 2)].beyond[1] = Some(-q * dx),
+                    }
+                }
+            }
+            ("level" | "depth", None, l, d) if l.is_some() != d.is_some() => {
+                // A face from the edge cell to the held level, half a cell long, across the
+                // cell's own bed; advection continues from the interior face behind it.
+                for (k, &(c, ex, ey)) in edge.iter().enumerate() {
+                    let head = l.unwrap_or_else(|| bed(ex, ey) + d.unwrap_or(0.0));
+                    if !head.is_finite() {
+                        return bad(format!("{side} boundary: level must be finite"));
+                    }
+                    let section = inundate_geom::Pixels::new(&[(cell_bed[c], dx)]);
+                    let cell = End::Volume(nodes + c);
+                    let (from, to, prev, next) = match side {
+                        "left" => (End::Head(head), cell, None, Some(xf(0, k))),
+                        "right" => (cell, End::Head(head), Some(xf(nx - 2, k)), None),
+                        "bottom" => (End::Head(head), cell, None, Some(yf(k, 0))),
+                        _ => (cell, End::Head(head), Some(yf(k, ny - 2)), None),
+                    };
+                    boundary_face_along_x.push(matches!(side, "left" | "right"));
+                    // The interior face behind the edge cell now continues into this one.
+                    let b = net.faces.len();
+                    match side {
+                        "left" => net.faces[xf(0, k)].prev = Some(b),
+                        "right" => net.faces[xf(nx - 2, k)].next = Some(b),
+                        "bottom" => net.faces[yf(k, 0)].prev = Some(b),
+                        _ => net.faces[yf(k, ny - 2)].next = Some(b),
+                    }
+                    net.faces.push(inundate_hydraulics::step::Face {
+                        from,
+                        to,
+                        length: 0.5 * dx,
+                        n: sf.manning_n,
+                        section,
+                        prev,
+                        next,
+                        beyond: [None, None],
+                    });
+                }
+            }
+            _ => return bad(format!("{side} boundary {spec:?}")),
         }
     }
     if !(raw.duration_s > 0.0 && raw.output_interval_s > 0.0) {
@@ -289,14 +457,40 @@ pub fn parse_coupling(json: &str) -> Result<CoupledModel, ModelError> {
     }
     let mut sources = model.sources.clone();
     sources.resize(net.volumes.len(), 0.0);
-    if let Some(level) = sf.initial_level
-        && !level.is_finite()
+    for (c, q) in edge_inflow {
+        sources[nodes + c] += q;
+    }
+    if sf.initial_level.is_some() && sf.initial_depth.is_some() {
+        return bad("give at most one of initial_level and initial_depth".into());
+    }
+    if [sf.initial_level, sf.initial_depth]
+        .iter()
+        .flatten()
+        .any(|v| !v.is_finite())
+        || sf.initial_depth.is_some_and(|d| d < 0.0)
     {
-        return bad("surface initial_level must be finite".into());
+        return bad("surface initial level or depth must be finite (depth ≥ 0)".into());
+    }
+    // Initial face flows: the unit discharge times the face width, oriented with each face
+    // (every face, mesh or boundary, runs in +x or +y).
+    let mut initial_face_q = vec![0.0; net.faces.len() - nf0];
+    if let Some([qx, qy]) = sf.initial_unit_discharge {
+        for (k, q) in initial_face_q.iter_mut().enumerate() {
+            let along_x = if k < nxf + nx * (ny - 1) {
+                k < nxf
+            } else {
+                boundary_face_along_x[k - nxf - nx * (ny - 1)]
+            };
+            *q = if along_x { qx * dx } else { qy * dx };
+        }
     }
     let initial_level = sf.initial_level;
+    let initial_depth = sf.initial_depth;
     Ok(CoupledModel {
         initial_level,
+        initial_depth,
+        initial_face_q,
+        g,
         model,
         nodes,
         grid,
@@ -329,12 +523,16 @@ impl CoupledModel {
     #[must_use]
     pub fn initial_state(&self) -> State {
         let mut s = self.model.initial_state();
-        s.eta.extend(
-            self.cell_bed
-                .iter()
-                .map(|&z| self.initial_level.map_or(z, |l| l.max(z))),
-        );
+        s.eta.extend(self.cell_bed.iter().map(|&z| {
+            match (self.initial_level, self.initial_depth) {
+                (Some(l), _) => l.max(z),
+                (None, Some(d)) => z + d,
+                (None, None) => z,
+            }
+        }));
         s.q = vec![0.0; self.model.net.links()];
+        let nf0 = s.q.len() - self.initial_face_q.len();
+        s.q[nf0..].copy_from_slice(&self.initial_face_q);
         s
     }
 
@@ -417,6 +615,9 @@ impl CoupledModel {
     }
 }
 
+/// Header of a surface-only model's results (Benchmark1D2D's 2D contract).
+pub const SURFACE_HEADER: &str = "t,x,y,h,u,v,p,z\n";
+
 /// Header of the rows [`CoupledModel::rows`] writes.
 pub const COUPLED_HEADER: &str = "t,element_id,element_type,x,y,h,u,v,p,z,Q,V\n";
 
@@ -446,8 +647,16 @@ pub fn simulate_coupled(
         inflow: 0.0,
         outflow: 0.0,
     };
-    let mut csv = String::from(COUPLED_HEADER);
-    csv.push_str(&cm.rows(state, 0.0, &sum));
+    let opts = &StepOptions { g: cm.g, ..*opts };
+    let surface_only = cm.nodes == 0 && cm.exchanges.is_empty();
+    let mut csv = String::from(if surface_only {
+        SURFACE_HEADER
+    } else {
+        COUPLED_HEADER
+    });
+    if !surface_only {
+        csv.push_str(&cm.rows(state, 0.0, &sum));
+    }
     let mut t = 0.0;
     let mut k_out = 1_u32;
     while t < cm.duration_s - 1e-9 {
@@ -467,6 +676,9 @@ pub fn simulate_coupled(
         let dt = left / f64::from(pieces);
         let mut sources = cm.model.sources_over(t, t + dt);
         sources.resize(cm.sources.len(), 0.0);
+        for (s, &c) in sources.iter_mut().zip(&cm.sources).skip(cm.nodes) {
+            *s += c;
+        }
         let r = step(&cm.model.net, state, &sources, dt, opts).map_err(|e| {
             ModelError::Unsupported(format!("step from t = {t} s, dt = {dt} s failed: {e}"))
         })?;
@@ -477,7 +689,16 @@ pub fn simulate_coupled(
         t += dt;
         if t >= next_out - 1e-9 {
             t = next_out;
-            csv.push_str(&cm.rows(state, t, &sum));
+            let rows = cm.rows(state, t, &sum);
+            if surface_only {
+                // Cells only, without the element columns.
+                for line in rows.lines().filter(|l| l.split(',').nth(2) == Some("cell")) {
+                    let f: Vec<&str> = line.split(',').collect();
+                    let _ = writeln!(csv, "{},{}", f[0], f[3..10].join(","));
+                }
+            } else {
+                csv.push_str(&rows);
+            }
             k_out += 1;
         }
     }
@@ -560,5 +781,71 @@ mod tests {
             parse_coupling(&uphill),
             Err(ModelError::Unsupported(_))
         ));
+    }
+}
+
+#[cfg(test)]
+mod surface_tests {
+    use super::*;
+
+    /// A sloping channel fed at its head and held at normal depth at its foot settles to
+    /// uniform flow: every cell at normal depth, every face carrying the inflow.
+    #[test]
+    fn channel_settles_to_normal_depth() {
+        let (q, n, s) = (0.2_f64, 0.03_f64, 0.001_f64);
+        let hn = (n * q / s.sqrt()).powf(0.6);
+        let json = format!(
+            r#"{{
+          "surface": {{"x0": 0.0, "x1": 200.0, "y0": 0.0, "y1": 20.0, "cell_size": 10.0,
+                      "manning_n": {n}, "bed": {{"type": "plane", "z0": 1.0, "slope_x": {s}}},
+                      "boundaries": {{"left": {{"type": "unit_inflow", "q": {q}}},
+                                     "right": {{"type": "depth", "depth": {hn}}},
+                                     "top": "wall", "bottom": "wall"}},
+                      "initial_depth": {hn}, "initial_unit_discharge": [{q}, 0.0]}},
+          "duration_s": 3000, "output_interval_s": 3000
+        }}"#
+        );
+        let mut cm = parse_coupling(&json).expect("parses");
+        assert_eq!(cm.nodes, 0);
+        let mut st = cm.initial_state();
+        let (csv, sum) =
+            simulate_coupled(&mut cm, &mut st, 10.0, 0.9, &StepOptions::default()).expect("runs");
+        assert!(sum.mass_error < 1e-8, "{sum:?}");
+        assert!(csv.starts_with(SURFACE_HEADER));
+        for (c, &z) in cm.cell_bed.iter().enumerate() {
+            let h = st.eta[c] - z;
+            assert!((h - hn).abs() < 1e-6 * hn, "cell {c}: {h} vs {hn}");
+        }
+        // Mesh x-faces carry q per metre of width.
+        let nxf = (cm.grid.nx - 1) * cm.grid.ny;
+        let nl0 = cm.model.net.conduits.len() + cm.model.net.structures.len();
+        for k in 0..nxf {
+            assert!(
+                (st.q[nl0 + k] - q * 10.0).abs() < 1e-6,
+                "face {k}: {}",
+                st.q[nl0 + k]
+            );
+        }
+    }
+
+    #[test]
+    fn refuses_bad_boundaries() {
+        let base = r#"{"surface": {"x0": 0.0, "x1": 20.0, "y0": 0.0, "y1": 20.0, "cell_size": 10.0,
+            "manning_n": 0.03, "bed": {"type": "flat", "z": 0.0},
+            "boundaries": {"left": LEFT, "right": "wall", "top": "wall", "bottom": "wall"}},
+            "duration_s": 10, "output_interval_s": 10}"#;
+        for left in [
+            r#"{"type": "level"}"#,
+            r#"{"type": "level", "level": 1.0, "depth": 1.0}"#,
+            r#"{"type": "unit_inflow"}"#,
+            r#""moat""#,
+            r#"{"type": "depth", "depth": 1.0, "speed": 2.0}"#,
+        ] {
+            let json = base.replace("LEFT", left);
+            assert!(parse_coupling(&json).is_err(), "{left} should be refused");
+        }
+        assert!(
+            parse_coupling(&base.replace("LEFT", r#"{"type": "level", "level": 1.0}"#)).is_ok()
+        );
     }
 }

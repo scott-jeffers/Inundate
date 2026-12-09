@@ -25,7 +25,7 @@ use std::fmt::Write as _;
 /// in `network.json` have no plan area of their own, so this is their shaft area.
 pub const JUNCTION_AREA_M2: f64 = 12.566 * 0.3048 * 0.3048;
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawNetwork {
     units: Option<String>,

@@ -122,6 +122,7 @@ pub fn build(grid: &Grid, bed: impl Fn(f64, f64) -> f64, n: f64) -> Network {
                 section: Pixels::new(&seg),
                 prev: (i > 0).then(|| xf(i - 1, j)),
                 next: (i + 2 < grid.nx).then(|| xf(i + 1, j)),
+                beyond: [None, None],
             });
         }
     }
@@ -139,6 +140,7 @@ pub fn build(grid: &Grid, bed: impl Fn(f64, f64) -> f64, n: f64) -> Network {
                 section: Pixels::new(&seg),
                 prev: (j > 0).then(|| yf(i, j - 1)),
                 next: (j + 2 < grid.ny).then(|| yf(i, j + 1)),
+                beyond: [None, None],
             });
         }
     }

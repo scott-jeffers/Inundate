@@ -9,7 +9,7 @@
 > - 1D–2D coupling in one solve: manhole–surface exchange, normal-depth edges;
 > - readers for Benchmark1D2D networks and coupled models, and for EPA SWMM 5 `.inp` files (hydraulics subset).
 >
-> On Benchmark1D2D's own scorer it passes the five drainage cases (A1D-001 to 005, [results](docs/results/stage1a-benchmark1d2d.md)), the 2D Thacker bowl (A2A-001) with its convergence-order test, and the three analytic coupled cases (A12-010 to 012, [results](docs/results/stage2b-coupled.md)). It does **not** yet match EPA SWMM 5.2.4 on EXTRAN Example 1 within the 1 % parity gate ([results and diagnosis](docs/results/stage1b-extran.md)).
+> On Benchmark1D2D's own scorer it passes the five drainage cases (A1D-001 to 005, [results](docs/results/stage1a-benchmark1d2d.md)), the 2D Thacker bowl (A2A-001) with its convergence-order test, the three analytic coupled cases (A12-010 to 012, [results](docs/results/stage2b-coupled.md)), and the accuracy and mass criteria of the MacDonald 2D channel (A2A-010, [results](docs/results/stage2a-boundaries.md); its convergence-order criterion is held back by a rounded outlet depth in the case). It does **not** yet match EPA SWMM 5.2.4 on EXTRAN Example 1 within the 1 % parity gate ([results and diagnosis](docs/results/stage1b-extran.md)).
 >
 > Not built yet: weirs, orifices and other structures from `.inp`, other shapes, storage curves, 2D input files, hydrology. **Nothing here is ready for engineering use.**
 

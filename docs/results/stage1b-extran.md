@@ -122,3 +122,34 @@ What is left is at two places, both named in the plan's next rule (EPA SWMM's en
 - **Junctions 81009 and 81309**, at the head of the 8100–8130 branch, start dry. EPA SWMM treats a conduit with a dry end by its dry-end classes, which are also in that rule.
 
 The case still fails the 1 % gate.
+
+Gate check: `scripts/score_benchmark1d2d.sh` on this change and on its base (c0ba9b9) passes 13/13 expected cases in both, and all 32 result files are byte-identical, so the default engine is unchanged.
+
+## SWMM 5 compatibility mode: EPA SWMM's end conditions (`--swmm5`)
+
+`--swmm5` now also takes EPA SWMM 5's flow classes (`dwflow.c`, `getFlowClass` and `findSurfArea`; spec 8). An offset end is held at the lesser of critical and normal depth, and a conduit with a dry end whose head cannot reach it carries nothing. Same file and scorer:
+
+| `--swmm5` | Worst node peak depth | Worst link volume |
+| :--- | :--- | :--- |
+| momentum terms, no end conditions | −2.51 % (81009) | −8.18 % (8060) |
+| **with EPA SWMM's end conditions** | **−2.51 % (81009)** | **−7.84 % (8060)** |
+
+Peak depths and peak flows move by less than 0.01 percentage points everywhere. The end conditions change little here, because the one offset end (8060 into 82309) is critical only while 82309 is low.
+
+### Where the remaining difference comes from: node storage
+
+EPA SWMM 5.2.4 was run on the same file with a 30 s report step (swmm-toolkit 0.17.0), against Inundate `--swmm5` at the same step. The fill of 80608 and 82309 follows the same sequence in both engines, but Inundate runs about 300 s ahead:
+- at 600 s, 80608 is 0.89 ft deep in Inundate and 0.65 ft in EPA SWMM, with the same inflow through 8040 (22.6 and 21.8 cfs);
+- 82309 then rises past the crown of 1602 and jumps (6.0 to 14.6 ft in 30 s) at 1710 s in Inundate and about 1980 s in EPA SWMM.
+
+At the 900 s report steps that the case scores, this shift falls on the 1800 s sample, where 8060 carries 5.5 cfs in Inundate and 43.2 cfs in EPA SWMM. That one sample is most of 8060's −7.8 % volume.
+
+The cause is how each engine stores water at a node:
+- **Inundate** stores half of each attached conduit at each end node, as a fixed function of level (spec 3.1).
+- **EPA SWMM** gives a node a surface area that its conduits' flow classes assign each step (`findSurfArea`). At a critical end, the whole conduit's surface goes to the upstream node, so 8060's full 2075 ft counts at 80608. Closed conduits keep the top width they have at 96 % of full depth, so a node does not lose its conduits' area at their crowns. Above the highest crown, the EXTRAN surcharge rule takes over, blended with the last free-surface area up to 1.25 times the crown depth (`dynwave.c`, `setNodeDepth`).
+
+**Experiment (not committed):** giving 80608 the whole of 8060's storage, as `DN_CRITICAL` does, brings the early fill into line with EPA SWMM (80608 0.67 ft against 0.65 ft at 600 s, 1.53 against 1.53 ft at 960 s). The later jump at 82309 is still early, because Inundate's 82309 loses its conduits' area above their crowns, which EPA SWMM's 96 % rule and surcharge blend prevent.
+
+Porting EPA SWMM's node storage into `--swmm5` would mean replacing Inundate's volume functions with a surface area that changes from step to step, so that mode would no longer conserve volume exactly. That is a decision for review (spec 8). The case still fails the 1 % gate.
+
+Gate check: `scripts/score_benchmark1d2d.sh` on this change passes 13/13 expected cases, and all 32 result files are byte-identical to those of the momentum change before it.

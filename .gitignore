@@ -1,4 +1,6 @@
 /target/
+# Other Cargo target directories (CARGO_TARGET_DIR=target-…), such as one kept per worktree.
+/target-*/
 **/*.rs.bk
 *.pdb
 __pycache__/

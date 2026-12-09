@@ -9,7 +9,7 @@
 //! start is the case's tilted plane at rest. Full momentum, no friction, 1 s, steps of
 //! dx / 10 s or less at advective Courant number 0.9 or less.
 
-use inundate_hydraulics::step::{State, StepOptions, stable_dt, step};
+use inundate_hydraulics::step::{FaceAdvection, State, StepOptions, stable_dt, step};
 use inundate_mesh::{Grid, build};
 use std::fmt::Write as _;
 
@@ -49,9 +49,17 @@ fn main() {
         let mut s = State {
             eta: eta_c,
             q: vec![0.0; net.links()],
+            face_area: Vec::new(),
         };
+        // `--stelling-duinmeijer` as the second argument selects that face advection.
+        let sd = std::env::args().nth(2).as_deref() == Some("--stelling-duinmeijer");
         let opts = StepOptions {
             g,
+            face_advection: if sd {
+                FaceAdvection::StellingDuinmeijer
+            } else {
+                FaceAdvection::Damped
+            },
             ..StepOptions::default()
         };
         let src = vec![0.0; grid.cells()];

@@ -92,6 +92,7 @@ fn tank(area: f64, c: f64, b: f64, h0: f64, dt: f64, t_end: f64) -> (f64, f64) {
     let mut s = State {
         eta: vec![10.0 + h0],
         q: vec![0.0],
+        face_area: Vec::new(),
     };
     let (mut t, mut worst) = (0.0, 0.0_f64);
     while t < t_end - 1e-9 {
@@ -164,6 +165,7 @@ fn stiff_tank_drains_without_oscillating() {
     let mut s = State {
         eta: vec![11.0],
         q: vec![0.0],
+        face_area: Vec::new(),
     };
     for k in 0..10 {
         let r = step(&net, &mut s, &[0.0], 60.0, &StepOptions::default()).expect("steps");
@@ -195,6 +197,7 @@ fn pumped_wet_well_settles_on_the_curve() {
     let mut s = State {
         eta: vec![1.0],
         q: vec![0.0],
+        face_area: Vec::new(),
     };
     let (dt, tau) = (10.0, 8000.0 / 7.0);
     // Trapezoidal weighting of the linear segment: h_n − h* = g^n (h_0 − h*),
@@ -260,6 +263,7 @@ fn random_networks_with_structures_conserve_mass() {
                 .map(|f| f.bottom() + rng.range(0.0, 2.0))
                 .collect(),
             q: vec![0.0; net.links()],
+            face_area: Vec::new(),
         };
         let src: Vec<f64> = (0..n).map(|_| rng.range(0.0, 0.05)).collect();
         for _ in 0..200 {
@@ -377,6 +381,7 @@ fn exchange_equalizes_two_tanks_both_ways() {
         let mut s = State {
             eta: vec![h0, h1],
             q: vec![0.0],
+            face_area: Vec::new(),
         };
         let v0 = 4.0 * h0 + 9.0 * h1;
         for _ in 0..2000 {
@@ -413,6 +418,7 @@ fn flap_gate_blocks_reverse_flow() {
         let mut s = State {
             eta: vec![h_from, h_to],
             q: vec![0.0],
+            face_area: Vec::new(),
         };
         for _ in 0..50 {
             step(&net, &mut s, &[0.0, 0.0], 1.0, &StepOptions::default()).expect("steps");

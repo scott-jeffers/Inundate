@@ -28,7 +28,15 @@ fn spreading(u: f64) -> (inundate_hydraulics::step::Network, State, usize) {
             q[nf0 + k] = -u * area;
         }
     }
-    (net, State { eta, q }, centre)
+    (
+        net,
+        State {
+            eta,
+            q,
+            face_area: Vec::new(),
+        },
+        centre,
+    )
 }
 
 #[test]

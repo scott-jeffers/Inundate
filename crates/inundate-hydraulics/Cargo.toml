@@ -1,0 +1,19 @@
+[package]
+name = "inundate-hydraulics"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Inundate hydraulics"
+
+[lints]
+workspace = true
+
+[dependencies]
+inundate-geom = { path = "../inundate-geom" }
+inundate-linalg = { path = "../inundate-linalg" }
+
+[dev-dependencies]
+inundate-testkit = { path = "../inundate-testkit" }

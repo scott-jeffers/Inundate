@@ -1,0 +1,17 @@
+[package]
+name = "inundate-geom"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Inundate geom"
+
+[lints]
+workspace = true
+
+[dependencies]
+
+[dev-dependencies]
+inundate-testkit = { path = "../inundate-testkit" }

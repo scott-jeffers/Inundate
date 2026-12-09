@@ -1,0 +1,185 @@
+//! Property tests for the volume functions: the hypotheses the nested Newton solver relies on
+//! (design spec Section 5.2.1), checked on random instances.
+
+use inundate_geom::{Circular, Pixels, Prismatic, VolumeFn};
+use inundate_testkit::Rng;
+
+/// Random volume functions of every kind, including sums.
+fn random_fn(rng: &mut Rng, depth: u32) -> VolumeFn {
+    match rng.index(if depth == 0 { 3 } else { 4 }) {
+        0 => VolumeFn::Prismatic(Prismatic::new(rng.range(-5.0, 5.0), rng.range(0.1, 50.0))),
+        1 => {
+            let n = 1 + rng.index(40);
+            let px: Vec<(f64, f64)> = (0..n)
+                .map(|_| (rng.range(-2.0, 3.0), rng.range(0.01, 4.0)))
+                .collect();
+            VolumeFn::Pixels(Pixels::new(&px))
+        }
+        2 => VolumeFn::Circular(Circular::new(
+            rng.range(-3.0, 3.0),
+            rng.range(0.1, 3.0),
+            rng.range(1.0, 200.0),
+        )),
+        _ => VolumeFn::Sum(
+            (0..2 + rng.index(3))
+                .map(|_| random_fn(rng, depth - 1))
+                .collect(),
+        ),
+    }
+}
+
+/// Sample levels spanning below the bottom to well above any crown, plus the breakpoints.
+fn levels(f: &VolumeFn, rng: &mut Rng) -> Vec<f64> {
+    let b = f.bottom();
+    let mut v: Vec<f64> = (0..400).map(|_| rng.range(b - 2.0, b + 8.0)).collect();
+    v.push(b);
+    v.sort_by(f64::total_cmp);
+    v
+}
+
+#[test]
+fn split_reproduces_volume() {
+    let mut rng = Rng::new(1);
+    for _ in 0..500 {
+        let f = random_fn(&mut rng, 2);
+        for eta in levels(&f, &mut rng) {
+            let v = f.volume(eta);
+            let pq = f.p(eta) - f.q(eta);
+            let scale = 1.0 + f.p(eta).abs();
+            assert!(
+                (v - pq).abs() <= 1e-12 * scale,
+                "V {v} vs P-Q {pq} at {eta}: {f:?}"
+            );
+            assert!(v >= 0.0 && f.q(eta) >= 0.0);
+        }
+    }
+}
+
+#[test]
+fn zero_below_bottom() {
+    let mut rng = Rng::new(2);
+    for _ in 0..500 {
+        let f = random_fn(&mut rng, 2);
+        let below = f.bottom() - rng.range(1e-9, 3.0);
+        for x in [
+            f.volume(below),
+            f.p(below),
+            f.q(below),
+            f.p_slope(below),
+            f.q_slope(below),
+        ] {
+            assert_eq!(x, 0.0, "{f:?} at {below}");
+        }
+    }
+}
+
+#[test]
+fn slopes_nondecreasing_and_ordered() {
+    // p and q non-decreasing (P, Q convex), 0 <= q <= p (V non-decreasing).
+    let mut rng = Rng::new(3);
+    for _ in 0..500 {
+        let f = random_fn(&mut rng, 2);
+        let mut prev = (0.0_f64, 0.0_f64);
+        for eta in levels(&f, &mut rng) {
+            let (p, q) = (f.p_slope(eta), f.q_slope(eta));
+            let tol = 1e-12 * (1.0 + p);
+            assert!(
+                q >= -tol && q <= p + tol,
+                "q {q} not in [0, p {p}] at {eta}"
+            );
+            assert!(
+                p >= prev.0 - tol && q >= prev.1 - tol,
+                "slopes decreased at {eta}: {f:?}"
+            );
+            assert!((f.slope(eta) - (p - q)).abs() <= tol);
+            prev = (p, q);
+        }
+    }
+}
+
+#[test]
+fn slopes_are_right_derivatives() {
+    let mut rng = Rng::new(4);
+    let (mut checked, mut skipped) = (0_u32, 0_u32);
+    for _ in 0..300 {
+        let f = random_fn(&mut rng, 1);
+        for eta in levels(&f, &mut rng) {
+            let e = 1e-7;
+            for (fun, der) in [
+                (VolumeFn::p as fn(&VolumeFn, f64) -> f64, f.p_slope(eta)),
+                (VolumeFn::q, f.q_slope(eta)),
+            ] {
+                let fd = (fun(&f, eta + e) - fun(&f, eta)) / e;
+                // Exact for piecewise-linear parts unless a breakpoint lies within e; the circle's
+                // curvature is bounded except at the invert and crown, so allow a loose bound
+                // and skip points within e of a kink.
+                let fd2 = (fun(&f, eta + 2.0 * e) - fun(&f, eta + e)) / e;
+                if (fd - fd2).abs() > 1e-3 * (1.0 + der.abs()) {
+                    skipped += 1;
+                    continue;
+                }
+                checked += 1;
+                assert!(
+                    (fd - der).abs() <= 2e-3 * (1.0 + der.abs()),
+                    "slope {der} vs difference {fd} at {eta}: {f:?}"
+                );
+            }
+        }
+    }
+    // Guard against a vacuous test: kinks should be rare.
+    assert!(
+        checked > 20 * skipped,
+        "checked {checked}, skipped {skipped}"
+    );
+}
+
+#[test]
+fn circular_volume_matches_integrated_width() {
+    // Independent check: V(η) = L ∫ W dh by composite Simpson on the top width.
+    let mut rng = Rng::new(5);
+    for _ in 0..200 {
+        let c = Circular::new(
+            rng.range(-1.0, 1.0),
+            rng.range(0.2, 2.5),
+            rng.range(1.0, 50.0),
+        );
+        let h = rng.range(0.0, c.d);
+        let n = 20_000;
+        #[allow(clippy::cast_precision_loss)]
+        let step = h / n as f64;
+        let mut s = 0.0;
+        for i in 0..=n {
+            #[allow(clippy::cast_precision_loss)]
+            let w = c.surface_width(c.invert + i as f64 * step);
+            let k = if i == 0 || i == n {
+                1.0
+            } else if i % 2 == 1 {
+                4.0
+            } else {
+                2.0
+            };
+            s += k * w;
+        }
+        let integral = c.length * s * step / 3.0;
+        let direct = VolumeFn::Circular(c).volume(c.invert + h);
+        // √ endpoint singularities limit Simpson's accuracy; 1e-5 relative is ample here.
+        assert!(
+            (integral - direct).abs() <= 1e-5 * (1.0 + direct),
+            "{integral} vs {direct}"
+        );
+    }
+}
+
+#[test]
+fn circular_pressurized_is_flat_and_q_linear() {
+    let c = Circular::new(0.0, 1.0, 10.0);
+    let f = VolumeFn::Circular(c);
+    let full = f.volume(1.0);
+    assert!((full - 10.0 * std::f64::consts::PI / 4.0).abs() < 1e-12);
+    for eta in [1.0, 1.5, 3.0, 100.0] {
+        assert!((f.volume(eta) - full).abs() < 1e-9 * full);
+        assert_eq!(f.slope(eta), 0.0);
+        assert_eq!(f.p_slope(eta), 10.0);
+        assert_eq!(f.q_slope(eta), 10.0);
+    }
+}

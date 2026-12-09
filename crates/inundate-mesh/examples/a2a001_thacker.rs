@@ -51,10 +51,17 @@ fn main() {
             q: vec![0.0; net.links()],
             face_area: Vec::new(),
         };
-        // `--damped-advection` as the second argument selects the damped face advection.
-        let damped = std::env::args().nth(2).as_deref() == Some("--damped-advection");
+        // After the output directory: `--damped-advection` selects the damped face advection,
+        // `--theta T` the implicitness (spec 4.1).
+        let args: Vec<String> = std::env::args().skip(2).collect();
+        let damped = args.iter().any(|a| a == "--damped-advection");
+        let theta = args
+            .iter()
+            .position(|a| a == "--theta")
+            .map_or(1.0, |i| args[i + 1].parse().expect("--theta T"));
         let opts = StepOptions {
             g,
+            theta,
             face_advection: if damped {
                 FaceAdvection::Damped
             } else {

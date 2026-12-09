@@ -2,15 +2,17 @@
 //!
 //! Reads the sections and options that define a dynamic-wave drainage network: junctions,
 //! outfalls, conduits with circular, trapezoidal and rectangular sections, external flow
-//! inflows with time series, and the routing and reporting times. Everything is converted to
+//! inflows with time series (relative or dated entries), and the routing and reporting times. Everything is converted to
 //! SI on input; results are written back in the file's own units.
 //!
 //! Nothing is ignored silently. Sections that carry no hydraulics (map, tags, labels, report
 //! selection) are skipped; options that Inundate's method does not need (SWMM's own solver
 //! controls) are listed in [`InpModel::notes`]; anything else is an error.
 //!
-//! The format follows the EPA SWMM 5.2 User's Manual (Rossman 2022), Appendix D. No EPA SWMM
-//! source is ported here.
+//! The format follows the EPA SWMM 5.2 User's Manual (Rossman 2022), Appendix D, and EPA SWMM
+//! 5.2.4's own readers (public domain), whose behaviour is followed where the manual is silent;
+//! each such place names its source file. `tests/inp_swmm.rs` checks decks against EPA SWMM
+//! 5.2.4 runs.
 
 use super::{
     Model, ModelError, Outside, RawConduit, RawInflow, RawJunction, RawNetwork, RawOutfall,
@@ -109,15 +111,91 @@ fn clock_seconds(s: &str) -> Option<f64> {
     }
 }
 
+/// A date as days since a fixed epoch (proleptic Gregorian), or `None` if `s` is not a date.
+///
+/// As EPA SWMM 5.2 reads dates (`datetime.c`, `datetime_strToDate` with its default
+/// month-day-year order): month, day and year separated by `/` or `-`, the month a number or
+/// its first three letters (`01/15/2002`, `1-15-2002`, `JAN-15-2002`), a year from 1 to 9999 and
+/// a day that exists in that month. A token without `/` or `-` is never a date.
 fn date_days(s: &str) -> Option<i64> {
-    // MM/DD/YYYY → days since a fixed epoch (proleptic Gregorian).
-    let p: Vec<i64> = s
-        .split('/')
-        .map(|v| v.parse().ok())
-        .collect::<Option<_>>()?;
+    if !s.contains(['/', '-']) {
+        return None;
+    }
+    let p: Vec<&str> = s.split(['/', '-']).collect();
     let [m, d, y] = p[..] else { return None };
-    let (y, m) = if m <= 2 { (y - 1, m + 12) } else { (y, m) };
+    let month = match m.parse::<i64>() {
+        Ok(m) => m,
+        Err(_) => {
+            const MONTHS: [&str; 12] = [
+                "JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC",
+            ];
+            let up = m.to_ascii_uppercase();
+            1 + MONTHS.iter().position(|n| up == *n)? as i64
+        }
+    };
+    let (d, y): (i64, i64) = (d.parse().ok()?, y.parse().ok()?);
+    let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+    let days_in = [
+        31,
+        if leap { 29 } else { 28 },
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ];
+    if !((1..=9999).contains(&y) && (1..=12).contains(&month)) {
+        return None;
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    if !(1..=days_in[(month - 1) as usize]).contains(&d) {
+        return None;
+    }
+    let (y, m) = if month <= 2 {
+        (y - 1, month + 12)
+    } else {
+        (y, month)
+    };
     Some(365 * y + y / 4 - y / 100 + y / 400 + (153 * (m - 3) + 2) / 5 + d)
+}
+
+/// Reads one `[TIMESERIES]` line into its series, as EPA SWMM 5.2 does (`table.c`,
+/// `table_readTimeseries`): after the name, any number of `[date] time value` entries. A
+/// date sets the series' current day; a time is decimal hours or `H:MM[:SS]` after that
+/// day's midnight, or after the simulation start until the series has seen a date (EPA SWMM
+/// starts every series' current day at the start date and time, `input.c`). Times are
+/// returned in seconds after the simulation start, `start` being its absolute time in
+/// seconds on [`date_days`]'s epoch.
+fn read_series_line(
+    row: &[String],
+    start: f64,
+    last_day: &mut Option<f64>,
+    pts: &mut Vec<(f64, f64)>,
+) -> Result<(), String> {
+    let mut k = 1;
+    while k < row.len() {
+        if let Some(d) = date_days(&row[k]) {
+            #[allow(clippy::cast_precision_loss)]
+            let day = d as f64 * 86_400.0 - start;
+            *last_day = Some(day);
+            k += 1;
+        }
+        let (Some(t), Some(v)) = (row.get(k), row.get(k + 1)) else {
+            return Err(format!("time series {}: a time needs a value", row[0]));
+        };
+        let t = clock_seconds(t).ok_or_else(|| format!("time series {}: time {t}", row[0]))?;
+        let v: f64 = v
+            .parse()
+            .map_err(|e| format!("time series {}: value {v}: {e}", row[0]))?;
+        pts.push((last_day.unwrap_or(0.0) + t, v));
+        k += 2;
+    }
+    Ok(())
 }
 
 /// Reads a SWMM 5 `.inp` file. Conduits longer than `max_segment` (m), if given, are split
@@ -161,7 +239,7 @@ pub fn parse_inp(text: &str, max_segment: Option<f64>) -> Result<InpModel, Model
     };
     // A section's rows, each with at least `min` fields (EPA SWMM's own minimums, ERR_ITEMS:
     // junc_readParams 2, outfall_readParams 3, link_readXsectParams 6 for the standard
-    // shapes, conduit_readParams 7, inflow_readExtInflow 3). Shorter lines are errors.
+    // shapes, conduit_readParams 7, inflow_readExtInflow 3, table_readTimeseries 3). Shorter lines are errors.
     let rows = |name: &str, min: usize| -> Result<Vec<Vec<String>>, ModelError> {
         let rs = get(name);
         if let Some(r) = rs.iter().find(|r| r.len() < min) {
@@ -463,30 +541,32 @@ pub fn parse_inp(text: &str, max_segment: Option<f64>) -> Result<InpModel, Model
         });
     }
 
-    // Time series (relative times; dates are not read yet) and external inflows.
+    // Time series (relative or dated entries, spec 8) and external inflows.
     let mut series: HashMap<String, Vec<(f64, f64)>> = HashMap::new();
-    for r in get("TIMESERIES") {
-        if r.len() == 3 && r[1].eq_ignore_ascii_case("FILE") {
+    let mut last_day: HashMap<String, Option<f64>> = HashMap::new();
+    for r in rows("TIMESERIES", 3)? {
+        if r[1].eq_ignore_ascii_case("FILE") {
             return Err(bad(format!(
                 "time series {} from a file is not read yet",
                 r[0]
             )));
         }
-        let (t, v) = match r.len() {
-            3 => (&r[1], &r[2]),
-            4 => {
-                return Err(bad(format!(
-                    "time series {}: dated entries are not read yet",
-                    r[0]
-                )));
-            }
-            _ => return Err(parse(format!("time series line: {}", r.join(" ")))),
-        };
-        let t = clock_seconds(t).ok_or_else(|| parse(format!("time series {}: time {t}", r[0])))?;
-        let v: f64 = v
-            .parse()
-            .map_err(|e| parse(format!("time series {}: {e}", r[0])))?;
-        series.entry(r[0].clone()).or_default().push((t, v));
+        read_series_line(
+            &r,
+            start,
+            last_day.entry(r[0].clone()).or_default(),
+            series.entry(r[0].clone()).or_default(),
+        )
+        .map_err(parse)?;
+    }
+    // EPA SWMM (table.c, table_validate) requires strictly increasing times in every series.
+    for (name, pts) in &series {
+        if let Some(w) = pts.windows(2).find(|w| w[1].0 <= w[0].0) {
+            return Err(parse(format!(
+                "time series {name}: times must increase ({} s then {} s after the start)",
+                w[0].0, w[1].0
+            )));
+        }
     }
     let mut inflows = Vec::new();
     for r in rows("INFLOWS", 3)? {
@@ -878,6 +958,63 @@ J1 0 0
         assert_eq!(csv.lines().filter(|l| l.contains(",link,")).count(), 8 * 2);
     }
 
+    /// Dates as EPA SWMM 5.2 reads them (`datetime.c`, `datetime_strToDate`, month-day-year).
+    #[test]
+    fn dates_are_read_as_epa_swmm_reads_them() {
+        let d = |s: &str| date_days(s);
+        assert_eq!(d("01/15/2002"), d("1-15-2002"));
+        assert_eq!(d("01/15/2002"), d("JAN-15-2002"));
+        assert_eq!(d("01/15/2002"), d("jan/15/2002"));
+        assert_eq!(
+            d("03/01/2024").zip(d("02/28/2024")).map(|(a, b)| a - b),
+            Some(2)
+        );
+        assert_eq!(
+            d("03/01/2023").zip(d("02/28/2023")).map(|(a, b)| a - b),
+            Some(1)
+        );
+        assert_eq!(
+            d("01/01/2001").zip(d("12/31/2000")).map(|(a, b)| a - b),
+            Some(1)
+        );
+        for bad in [
+            "02/29/2023",
+            "13/01/2002",
+            "00/10/2002",
+            "04/31/2002",
+            "1/2",
+            "1.5",
+            "0:30",
+        ] {
+            assert_eq!(d(bad), None, "{bad}");
+        }
+    }
+
+    /// Time series lines (spec 8): entries out of order, or a time without a value, are
+    /// errors, as in EPA SWMM (`table_validate`, `table_readTimeseries`).
+    #[test]
+    fn bad_time_series_are_errors() {
+        for (from, to) in [
+            ("TS 0.5 5", "TS 0 5"),
+            ("TS 2.0 5", "TS 0.25 5"),
+            ("TS 2.0 5", "TS 2.0 5 3.0"),
+            ("TS 0 0", "TS 01/01/2002 0 0 01/01/2002"),
+            ("TS 0 0", "TS 0 zero"),
+            ("TS 0 0", "TS 01/01/2002 1:00 0"),
+        ] {
+            let text = TWO_PIPES.replace(from, to);
+            assert!(
+                matches!(parse_inp(&text, None), Err(ModelError::Parse(_))),
+                "{to} should be a parse error"
+            );
+        }
+        // A dated entry at the start: TS's first point is at t = 0.
+        let text = TWO_PIPES.replace("TS 0 0", "TS JAN-01-2002 0:00 0");
+        let im = parse_inp(&text, None).expect("parses");
+        let q = im.model.sources_over(3600.0, 3700.0)[0];
+        assert!((q - 11.0 * CFS).abs() < 1e-12, "{q}");
+    }
+
     #[test]
     fn refuses_what_it_does_not_read() {
         for (from, to) in [
@@ -886,7 +1023,7 @@ J1 0 0
             ("FLOW_ROUTING DYNWAVE", "FLOW_ROUTING KINWAVE"),
             ("C2 TRAPEZOIDAL 3 4 1 1 1", "C2 EGG 3 0 0 0 1"),
             ("O1 98 FREE NO", "O1 98 TIDAL T1 NO"),
-            ("TS 0 0", "TS 01/01/2002 0 0"),
+            ("TS 0 0", "TS FILE ts.dat"),
         ] {
             let text = TWO_PIPES.replace(from, to);
             assert!(

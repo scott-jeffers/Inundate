@@ -1,6 +1,6 @@
 # Inundate design spec (Stage 0 draft)
 
-Status: **draft for review**. Nothing here is implemented. Section 12 lists the decisions the owner must make before Stage 1 starts.
+Status: **living spec**. Parts of Stages 1a, 1b, 2a and 2b are implemented; each section says what is implemented ("Stage … implementation", "measured") and what is planned. Section 12 records the decisions adopted so far, and Section 11 which stage exit criteria are met.
 
 ## 1. Principles
 
@@ -58,13 +58,14 @@ Each link `j` joins two volumes `l(j)` and `r(j)`. This is SWMM's link–node la
 
 Each volume has a **volume function** `V_i(η)`. Each link has a **wet cross-section** `A_j(η)` and a hydraulic radius.
 
-- **For 2D cells,** both are computed from a fine terrain grid (pixels) inside a coarser computational cell: `V_i(η) = Σ_pixels max(0, η − z_p) · a_p`. Face areas are computed from the pixels along the face, with the conveyance treatment of Volp et al. (2013). See Casulli (2009), Casulli & Stelling (2011) and Casulli (2019).
+- **For 2D cells,** both are computed from a fine terrain grid (pixels) inside a coarser computational cell: `V_i(η) = Σ_pixels max(0, η − z_p) · a_p`. Face areas are computed from the pixels along the face. **Planned, not implemented:** the conveyance treatment of Volp et al. (2013), which integrates conveyance across the face so that a face whose pixels have different depths conveys as the sum of its strips. Stage 2a uses one hydraulic radius per face (below), which under-states conveyance on such faces (issue #17). See Casulli (2009), Casulli & Stelling (2011) and Casulli (2019).
 - **Speed and fidelity.** Coarse cells keep the solve small, while the pixels keep the terrain detail in storage and conveyance.
 - **Shape of the 2D volume function.** For a 2D cell, `V_i` is piecewise linear, non-decreasing and convex.
 
 **Stage 2a implementation (Cartesian).** `inundate-mesh` builds a grid of square cells of side `dx`, each with `sub × sub` pixels sampled from a bed function at their centres.
 - **Faces:** each face between neighbours has `sub` pixel segments of width `dx/sub`. A segment's level is the higher of the two pixels that meet across it, so a ridge narrower than a cell still blocks flow.
 - **Flow area:** a face's flow area is taken at the higher of its two cells' levels (as in Bates et al.'s local inertial scheme). The face is dry when its upwind cell's level does not reach it.
+- **Friction:** one hydraulic radius per face, `R = A / W`, the flow area over the wet width, in the implicit friction factor of Section 4.1. This is exact for a face of uniform depth (flat or planar beds, as in every current benchmark case) and under-states conveyance where the depth varies along the face; the Volp et al. treatment above replaces it.
 - **Edges:** a wall by default (no face, no flux). Surface models (`inundate couple` with or without a network) can also set each edge to:
   - `normal_depth`: a clipped Manning outflow per edge cell (Section 7);
   - `unit_inflow` (`q`, m²/s): sources of `q Δx` on the edge cells;
@@ -342,19 +343,24 @@ Engineering rules:
 
 ## 10. Verification gate
 
-Every pull request must pass, in CI:
+**Enforced now** (`.github/workflows/ci.yml`, on every pull request and on `main`):
 
-1. **Unit and property tests.** Property tests (`proptest`) include:
-   - mass conservation of a single step on random networks;
-   - a symmetric `T` with non-positive off-diagonals;
-   - non-negative depths;
-   - monotone volume functions.
-2. **Benchmark1D2D Track A** cases in scope, scored by Benchmark1D2D's own scorer. They start in Stage 1 with A1D-001 to A1D-005, Bélanger, MacDonald and Ritter.
-3. **Parity tests** against a pinned EPA SWMM 5.2.4 build, with tolerances stated in the test.
-4. **Lean 4 proofs** (Section 10.2), checked by the FloodLean gate where the theorem is general enough to share.
-5. **Parser fuzzing** for the `.inp` reader, run on a schedule.
+1. **Formatting and lints:** `cargo fmt --check` and `cargo clippy -D warnings`, on Linux, macOS and Windows.
+2. **Unit and randomized property tests,** in debug and release builds on the same three platforms. The randomized tests use `inundate-testkit`'s seeded generator (deterministic, not `proptest`) and cover:
+   - mass conservation of single steps on random networks, with and without structures;
+   - monotone convergence of the nested Newton iteration on random mixed networks;
+   - the shape of every volume function (zero below the bed, non-decreasing slopes, right derivatives, the convex split);
+   - the symmetric matrix and graph Laplacian assembly.
+3. **Benchmark1D2D Track A** cases in scope, scored by Benchmark1D2D's own scorer at a pinned commit and checked by `scripts/check_scorecards.py`, which lists the expected passes and the known failures. The slow EA Test 4 is skipped in CI.
 
-A change that moves any benchmark number must say so in the pull request, with before and after values.
+**Planned, not yet enforced:**
+
+4. **Property tests stated as invariants** beyond mass: non-negative volumes, and structure flows within their laws (issue #14).
+5. **Parity tests** against a pinned EPA SWMM 5.2.4 build, with tolerances stated in the test. B-EXTRAN-001 is scored but is a known failure (Section 8).
+6. **Lean 4 proofs** (Section 10.2), checked by the FloodLean gate where the theorem is general enough to share. None exists yet.
+7. **Parser fuzzing** for the `.inp` reader, run on a schedule.
+
+A change that moves any benchmark number must say so in the pull request, with before and after values. Moving the pinned Benchmark1D2D commit is such a change.
 
 ### 10.1 Recorded results
 
@@ -368,6 +374,8 @@ Speed and accuracy figures in any document come only from recorded runs: commit,
 4. The nested Newton hypotheses hold for every volume function the code can build.
 
 ## 11. Stage plan
+
+No stage has met its whole exit criterion yet. Met so far: the property tests of Stage 1a; A1D-001 to A1D-005 (Stage 1b); Thacker and MacDonald (A2A-001, A2A-010, A1F-001) and EA Test 4 (Stage 2a); the analytic coupled cases A12-010 to A12-012 (Stage 2b). Not met: Lean targets 1–2 (Stage 1a); EXTRAN parity (Stage 1b, B-EXTRAN-001); SWASHES A1F-040 and the other EA cases (Stage 2a); A12-001 (Stage 2b). Results are in `docs/results/` and `docs/STATUS.md`.
 
 | Stage | Contents | Exit criterion |
 | :--- | :--- | :--- |

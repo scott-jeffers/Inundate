@@ -11,7 +11,7 @@
 pub mod coupled;
 pub mod inp;
 
-use inundate_geom::{Prismatic, Section, VolumeFn};
+use inundate_geom::{AreaCurve, Prismatic, Section, StorageVolume, VolumeFn};
 use inundate_hydraulics::newton::SolveError;
 use inundate_hydraulics::section::{critical_depth, normal_depth};
 use inundate_hydraulics::step::{
@@ -115,6 +115,10 @@ struct RawStorage {
     #[serde(default)]
     init_depth: f64,
     area: f64,
+    /// Set by the `.inp` reader for a storage unit whose area varies with depth (spec 6.1);
+    /// `area` is then unused.
+    #[serde(skip)]
+    curve: Option<AreaCurve>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -360,28 +364,45 @@ fn build_model(mut raw: RawNetwork) -> Result<Model, ModelError> {
     let mut node_ids: Vec<String> = Vec::new();
     let mut node_inverts = Vec::new();
     let mut node_init = Vec::new();
-    let mut node_area = Vec::new();
+    // Each node's own volume: a junction's shaft, or a storage unit (spec 6.1).
+    let mut node_own: Vec<Option<VolumeFn>> = Vec::new();
     for j in &raw.junctions {
         node_ids.push(j.id.clone());
         node_inverts.push(j.invert);
         node_init.push(0.0);
-        node_area.push(if j.interior {
-            0.0
-        } else {
-            raw.junction_area.unwrap_or(JUNCTION_AREA_M2)
-        });
+        node_own.push((!j.interior).then(|| {
+            VolumeFn::Prismatic(Prismatic::new(
+                j.invert,
+                raw.junction_area.unwrap_or(JUNCTION_AREA_M2),
+            ))
+        }));
     }
     for st in &raw.storages {
-        if !(st.area > 0.0 && st.init_depth >= 0.0) {
+        if !(st.invert.is_finite() && st.init_depth >= 0.0) {
             return bad(format!(
-                "storage {}: need area > 0 and init_depth ≥ 0",
+                "storage {}: need a finite invert and init_depth ≥ 0",
                 st.id
             ));
         }
+        let own = match &st.curve {
+            Some(c) => {
+                if let Err(e) = c.validate() {
+                    return bad(format!("storage {}: {e}", st.id));
+                }
+                let Some(full) = st.max_depth.filter(|&d| d.is_finite() && d > 0.0) else {
+                    return bad(format!("storage {}: need a maximum depth > 0", st.id));
+                };
+                VolumeFn::Storage(StorageVolume::new(st.invert, c.clone(), full))
+            }
+            None if st.area.is_finite() && st.area > 0.0 => {
+                VolumeFn::Prismatic(Prismatic::new(st.invert, st.area))
+            }
+            None => return bad(format!("storage {}: need area > 0", st.id)),
+        };
         node_ids.push(st.id.clone());
         node_inverts.push(st.invert);
         node_init.push(st.init_depth);
-        node_area.push(st.area);
+        node_own.push(Some(own));
     }
     let mut node_index: HashMap<&str, usize> = HashMap::new();
     for (i, id) in node_ids.iter().enumerate() {
@@ -535,13 +556,7 @@ fn build_model(mut raw: RawNetwork) -> Result<Model, ModelError> {
     // Node volumes: the shaft or storage, plus half of each attached conduit (spec 3.1).
     let volumes = (0..node_ids.len())
         .map(|i| {
-            let mut parts = Vec::new();
-            if node_area[i] > 0.0 {
-                parts.push(VolumeFn::Prismatic(Prismatic::new(
-                    node_inverts[i],
-                    node_area[i],
-                )));
-            }
+            let mut parts: Vec<VolumeFn> = node_own[i].iter().cloned().collect();
             for k in &conduits {
                 if k.from == End::Volume(i) {
                     parts.push(k.section.volume_fn(k.z_from, 0.5 * k.length));

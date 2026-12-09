@@ -1,12 +1,14 @@
 //! Property tests for the volume functions: the hypotheses the nested Newton solver relies on
 //! (design spec Section 5.2.1), checked on random instances.
 
-use inundate_geom::{Circular, Pixels, Prismatic, Section, Shape, ShapeKind, VolumeFn};
+use inundate_geom::{
+    AreaCurve, Circular, Pixels, Prismatic, Section, Shape, ShapeKind, StorageVolume, VolumeFn,
+};
 use inundate_testkit::Rng;
 
 /// Random volume functions of every kind, including sums.
 fn random_fn(rng: &mut Rng, depth: u32) -> VolumeFn {
-    match rng.index(if depth == 0 { 5 } else { 6 }) {
+    match rng.index(if depth == 0 { 6 } else { 7 }) {
         0 => VolumeFn::Prismatic(Prismatic::new(rng.range(-5.0, 5.0), rng.range(0.1, 50.0))),
         1 => {
             let n = 1 + rng.index(40);
@@ -39,6 +41,11 @@ fn random_fn(rng: &mut Rng, depth: u32) -> VolumeFn {
             .volume_fn(rng.range(-3.0, 3.0), rng.range(1.0, 200.0))
         }
         4 => random_shape(rng).volume_fn(rng.range(-3.0, 3.0), rng.range(1.0, 200.0)),
+        5 => VolumeFn::Storage(StorageVolume::new(
+            rng.range(-3.0, 3.0),
+            random_curve(rng),
+            rng.range(0.5, 6.0),
+        )),
         _ => VolumeFn::Sum(
             (0..2 + rng.index(3))
                 .map(|_| random_fn(rng, depth - 1))
@@ -75,6 +82,39 @@ fn random_shape(rng: &mut Rng) -> Shape {
         _ => Shape::tabulated(kinds[rng.index(kinds.len())], h),
     };
     s.expect("valid random shape")
+}
+
+/// A random storage area curve of every kind (design spec 6.1), including tables that
+/// narrow with depth and whose extended last segment reaches zero area.
+fn random_curve(rng: &mut Rng) -> AreaCurve {
+    match rng.index(3) {
+        0 => {
+            let n = 1 + rng.index(8);
+            let mut d = if rng.index(2) == 0 {
+                0.0
+            } else {
+                rng.range(0.05, 1.0)
+            };
+            let pts = (0..n)
+                .map(|_| {
+                    let p = (d, rng.range(0.5, 500.0));
+                    d += rng.range(0.05, 1.5);
+                    p
+                })
+                .collect();
+            AreaCurve::Table(pts)
+        }
+        1 => AreaCurve::Power {
+            a0: rng.range(0.0, 100.0),
+            a1: rng.range(0.1, 100.0),
+            a2: rng.range(0.0, 3.0),
+        },
+        _ => AreaCurve::Quadratic {
+            a0: rng.range(0.1, 100.0),
+            a1: rng.range(0.0, 50.0),
+            a2: rng.range(0.0, 20.0),
+        },
+    }
 }
 
 /// Sample levels spanning below the bottom to well above any crown, plus the breakpoints.

@@ -109,3 +109,89 @@ fn every_shape_carries_steady_flow_as_epa_swmm_does() {
     }
     assert_eq!(seen, 21);
 }
+
+/// Storage units of every EPA SWMM 5.2.4 shape (`storage_units.inp`): six units, one per shape
+/// (a tabular curve that narrows between 4 and 6 ft, functional, cylindrical, conical,
+/// paraboloid and pyramidal), each starting 1 ft deep, filled by a 12 cfs hydrograph and
+/// draining through a 1.5 ft pipe to an outfall held at 1 ft above the units' inverts.
+///
+/// - **Geometry:** EPA SWMM's own depth and volume at every unit every five minutes
+///   (`storage_units.storage.csv`) agree with Inundate's volume function to 1e-9: the
+///   closed forms differ only by EPA SWMM's π, 3.141592654 (1.3e-10).
+/// - **Routing:** peak depths agree within 0.02 ft and peak pipe flows within 0.3%. Over the
+///   whole run depths differ by at most 0.21 ft, on the rising limb; the cylinder, a constant
+///   area as Inundate stored before area curves, differs by 0.10 ft
+///   (`docs/results/inp-storage.md`).
+#[test]
+fn storage_units_hold_water_as_epa_swmm_does() {
+    use inundate_geom::VolumeFn;
+    use inundate_io::inp::simulate_inp;
+    use std::collections::BTreeMap;
+    const FT: f64 = 0.3048;
+    let mut im = parse_inp(include_str!("swmm/storage_units.inp"), None).expect("parses");
+    let mut pairs = 0;
+    for l in include_str!("swmm/storage_units.storage.csv")
+        .lines()
+        .skip(1)
+    {
+        let f: Vec<&str> = l.split(',').collect();
+        let (d, v): (f64, f64) = (f[2].parse().expect("depth"), f[3].parse().expect("volume"));
+        let i = im
+            .model
+            .node_ids
+            .iter()
+            .position(|n| n == f[1])
+            .expect("unit");
+        let VolumeFn::Sum(parts) = &im.model.net.volumes[i] else {
+            panic!("{}: storage and conduit end", f[1])
+        };
+        let ours = parts[0].volume(im.model.node_inverts[i] + d * FT) / FT.powi(3);
+        assert!(
+            (ours - v).abs() <= 1e-9 * v,
+            "{} at {d} ft: Inundate {ours} ft³, EPA SWMM {v} ft³",
+            f[1]
+        );
+        pairs += 1;
+    }
+    assert_eq!(pairs, 864);
+
+    let mut state = im.model.initial_state();
+    let (csv, sum) = simulate_inp(&mut im, &mut state, 5.0, 0.9).expect("runs");
+    assert!(sum.mass_error < 1e-5, "{sum:?}");
+    // Unit depths and pipe flows by (time, id).
+    let series = |text: &str| -> BTreeMap<(String, String), f64> {
+        let mut m = BTreeMap::new();
+        for l in text.lines().skip(1) {
+            let f: Vec<&str> = l.split(',').collect();
+            let col = if f[1].starts_with("SU_") {
+                3
+            } else if f[1].starts_with("C_") {
+                4
+            } else {
+                continue;
+            };
+            m.insert(
+                (f[1].to_string(), f[0].to_string()),
+                f[col].parse().expect("value"),
+            );
+        }
+        m
+    };
+    let ours = series(&csv);
+    let swmm = series(include_str!("swmm/storage_units.report.csv"));
+    let mut peaks: BTreeMap<&str, (f64, f64, f64)> = BTreeMap::new();
+    for ((id, t), v) in &swmm {
+        let o = ours[&(id.clone(), t.clone())];
+        let p = peaks.entry(id).or_insert((f64::MIN, f64::MIN, 0.0));
+        *p = (p.0.max(o), p.1.max(*v), p.2.max((o - v).abs()));
+    }
+    assert_eq!(peaks.len(), 12);
+    for (id, (o, s, worst)) in peaks {
+        if id.starts_with("C_") {
+            assert!((o - s).abs() < 3e-3 * s, "{id}: peak {o} vs {s} cfs");
+        } else {
+            assert!((o - s).abs() < 0.02, "{id}: peak {o} vs {s} ft");
+            assert!(worst < 0.25, "{id}: depths differ by {worst} ft");
+        }
+    }
+}

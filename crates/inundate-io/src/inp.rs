@@ -1,9 +1,10 @@
 //! EPA SWMM 5 `.inp` input (spec 8), hydraulics subset.
 //!
 //! Reads the sections and options that define a dynamic-wave drainage network: junctions,
-//! outfalls, conduits with circular, trapezoidal and rectangular sections, external flow
-//! inflows with time series (relative or dated entries), and the routing and reporting times. Everything is converted to
-//! SI on input; results are written back in the file's own units.
+//! outfalls, storage units with their area curves, conduits with every closed and tabulated
+//! EPA SWMM section, external flow inflows with time series (relative or dated entries), and
+//! the routing and reporting times. Everything is converted to SI on input; results are
+//! written back in the file's own units.
 //!
 //! Nothing is ignored silently. Sections that carry no hydraulics (map, tags, labels, report
 //! selection) are skipped; options that Inundate's method does not need (SWMM's own solver
@@ -16,9 +17,9 @@
 
 use super::{
     Model, ModelError, Outside, RawConduit, RawInflow, RawJunction, RawNetwork, RawOutfall,
-    SEGMENT_MARK, build_model,
+    RawStorage, SEGMENT_MARK, build_model,
 };
-use inundate_geom::{Section, Shape, ShapeKind};
+use inundate_geom::{AreaCurve, Section, Shape, ShapeKind};
 use inundate_hydraulics::step::{
     End, State, StepOptions, Structure, StructureKind, stable_dt, step,
 };
@@ -257,6 +258,8 @@ pub fn parse_inp(text: &str, max_segment: Option<f64>) -> Result<InpModel, Model
                 "EVAPORATION",
                 "JUNCTIONS",
                 "OUTFALLS",
+                "STORAGE",
+                "CURVES",
                 "CONDUITS",
                 "XSECTIONS",
                 "INFLOWS",
@@ -449,10 +452,16 @@ pub fn parse_inp(text: &str, max_segment: Option<f64>) -> Result<InpModel, Model
             gated,
         });
     }
+    let curves = read_curves(&rows("CURVES", 2)?).map_err(parse)?;
+    let mut storages = Vec::new();
+    for r in rows("STORAGE", 6)? {
+        storages.push(read_storage(&r, &curves, len, &mut notes)?);
+    }
     let invert_of: HashMap<String, f64> = js
         .iter()
         .map(|j| (j.id.clone(), j.invert))
         .chain(outfalls.iter().map(|o| (o.id.clone(), o.invert)))
+        .chain(storages.iter().map(|st| (st.id.clone(), st.invert)))
         .collect();
 
     // Cross-sections.
@@ -695,6 +704,9 @@ pub fn parse_inp(text: &str, max_segment: Option<f64>) -> Result<InpModel, Model
             })
             .fold(0.0, f64::max)
     };
+    // A storage unit floods above its maximum depth: EPA SWMM (link.c, link_setParams) does
+    // not raise it to the conduit crowns unless the unit has a surcharge depth, which is not
+    // read.
     let rims: Vec<(String, f64)> = js
         .iter()
         .map(|j| {
@@ -705,6 +717,12 @@ pub fn parse_inp(text: &str, max_segment: Option<f64>) -> Result<InpModel, Model
             };
             (j.id.clone(), j.invert + full + j.sur_depth)
         })
+        .chain(storages.iter().map(|st| {
+            (
+                st.id.clone(),
+                st.invert + st.max_depth.expect("set by read_storage"),
+            )
+        }))
         .collect();
     let raw = RawNetwork {
         units: Some("SI".into()),
@@ -720,7 +738,7 @@ pub fn parse_inp(text: &str, max_segment: Option<f64>) -> Result<InpModel, Model
         outfalls,
         conduits,
         inflows,
-        storages: Vec::new(),
+        storages,
         outlets: Vec::new(),
         pumps: Vec::new(),
         duration_s: Some(duration_s),
@@ -769,6 +787,190 @@ conduits in the file, {} segments; --max-segment none keeps one link per conduit
         options,
         file_links,
         notes,
+    })
+}
+
+/// Curves by name: type and `(x, y)` points.
+type Curves = HashMap<String, (String, Vec<(f64, f64)>)>;
+
+/// The `[CURVES]` section: each curve's type and `(x, y)` points (EPA SWMM 5.2.4 `table.c`,
+/// `table_readCurve` and `table_validate`). A curve's first line names its type; every line
+/// after the name holds `x y` pairs; `x` must increase strictly.
+fn read_curves(rows: &[Vec<String>]) -> Result<Curves, String> {
+    const TYPES: &[&str] = &[
+        "STORAGE",
+        "DIVERSION",
+        "TIDAL",
+        "RATING",
+        "CONTROL",
+        "SHAPE",
+        "WEIR",
+        "PUMP1",
+        "PUMP2",
+        "PUMP3",
+        "PUMP4",
+        "PUMP5",
+    ];
+    let mut curves: Curves = HashMap::new();
+    for r in rows {
+        let first = !curves.contains_key(&r[0]);
+        let entry = curves.entry(r[0].clone()).or_default();
+        let pairs = if first {
+            let t = r[1].to_ascii_uppercase();
+            if !TYPES.contains(&t.as_str()) {
+                return Err(format!("curve {}: unknown type {}", r[0], r[1]));
+            }
+            entry.0 = t;
+            &r[2..]
+        } else {
+            &r[1..]
+        };
+        if pairs.len() % 2 != 0 {
+            return Err(format!(
+                "curve {}: values must come in x y pairs: {}",
+                r[0],
+                r.join(" ")
+            ));
+        }
+        for p in pairs.chunks(2) {
+            let v = |s: &String| {
+                s.parse::<f64>()
+                    .map_err(|e| format!("curve {}: {e} in {}", r[0], r.join(" ")))
+            };
+            entry.1.push((v(&p[0])?, v(&p[1])?));
+        }
+    }
+    for (name, (_, pts)) in &curves {
+        if let Some(w) = pts.windows(2).find(|w| w[1].0 <= w[0].0) {
+            return Err(format!(
+                "curve {name}: x values must increase ({} then {})",
+                w[0].0, w[1].0
+            ));
+        }
+    }
+    Ok(curves)
+}
+
+/// A `[STORAGE]` line (EPA SWMM 5.2.4 `node.c`, `storage_readParams`, public domain):
+/// `Name Elev MaxDepth InitDepth Shape {Curve | p1 p2 p3} [SurDepth [Fevap [Psi Ksat IMD]]]`.
+/// The shapes' dimensions become the coefficients of `A(d)` as EPA SWMM computes them, in the
+/// file's units, and are then converted to SI (spec 6.1).
+fn read_storage(
+    r: &[String],
+    curves: &Curves,
+    len: f64,
+    notes: &mut Vec<String>,
+) -> Result<RawStorage, ModelError> {
+    use std::f64::consts::PI;
+    let id = &r[0];
+    let parse = |m: String| ModelError::Parse(format!("storage {id}: {m}"));
+    let bad = |m: String| ModelError::Unsupported(format!("storage {id}: {m}"));
+    let num = |i: usize| -> Result<f64, ModelError> {
+        let v = r
+            .get(i)
+            .ok_or_else(|| parse(format!("missing field {i} in {}", r.join(" "))))?;
+        v.parse::<f64>()
+            .ok()
+            .filter(|x| x.is_finite())
+            .ok_or_else(|| parse(format!("{v} is not a number")))
+    };
+    let (invert, max_depth, init_depth) = (num(1)?, num(2)?, num(3)?);
+    let shape = r[4].to_ascii_uppercase();
+    let (curve, next) = if shape == "TABULAR" {
+        let (_, pts) = curves
+            .get(&r[5])
+            .ok_or_else(|| bad(format!("unknown curve {}", r[5])))?;
+        let pts = pts.iter().map(|&(d, a)| (d * len, a * len * len)).collect();
+        (AreaCurve::Table(pts), 6)
+    } else {
+        let (y0, y1, y2) = (num(5)?, num(6)?, num(7)?);
+        // EPA SWMM's checks: a0 ≥ 0; dimensions > 0 and side slope ≥ 0; paraboloid height > 0.
+        let dims_ok = y0 > 0.0 && y1 > 0.0 && y2 >= 0.0;
+        let (a1, a2, a0, power) = match shape.as_str() {
+            "FUNCTIONAL" if y2 >= 0.0 => (y0, y1, y2, true),
+            "CYLINDRICAL" if dims_ok => (0.0, 0.0, PI * y0 / 2.0 * y1 / 2.0, false),
+            "CONICAL" if dims_ok => {
+                let (a, b, z) = (y0 / 2.0, y1 / 2.0, y2);
+                (2.0 * PI * b * z, PI * b / a * z * z, PI * a * b, false)
+            }
+            "PARABOLIC" if dims_ok && y2 > 0.0 => (PI * y0 / 2.0 * y1 / 2.0 / y2, 0.0, 0.0, false),
+            "PYRAMIDAL" if dims_ok => (2.0 * (y0 + y1) * y2, 4.0 * y2 * y2, y0 * y1, false),
+            "FUNCTIONAL" | "CYLINDRICAL" | "CONICAL" | "PARABOLIC" | "PYRAMIDAL" => {
+                return Err(parse(format!("invalid {shape} parameters {y0} {y1} {y2}")));
+            }
+            s => return Err(bad(format!("unknown shape {s}"))),
+        };
+        // A(d) in the file's units, d in the file's units: convert both to SI.
+        let curve = if power {
+            AreaCurve::Power {
+                a0: a0 * len * len,
+                a1: a1 * len.powf(2.0 - a2),
+                a2,
+            }
+        } else {
+            AreaCurve::Quadratic {
+                a0: a0 * len * len,
+                a1: a1 * len,
+                a2,
+            }
+        };
+        (curve, 8)
+    };
+    if let Err(e) = curve.validate() {
+        return Err(bad(e));
+    }
+    if max_depth <= 0.0 {
+        return Err(bad("a maximum depth of zero is not supported".into()));
+    }
+    if init_depth < 0.0 || init_depth > max_depth {
+        return Err(parse(format!(
+            "initial depth {init_depth} must lie between 0 and the maximum depth {max_depth}"
+        )));
+    }
+    let sur_depth = if r.len() > next { num(next)? } else { 0.0 };
+    if sur_depth != 0.0 {
+        return Err(bad(
+            "a surcharge depth (a closed, pressurised unit) is not supported yet".into(),
+        ));
+    }
+    let fevap = if r.len() > next + 1 {
+        num(next + 1)?
+    } else {
+        0.0
+    };
+    if fevap != 0.0 {
+        notes.push(format!(
+            "storage {id}: evaporation factor {fevap} has no effect without evaporation"
+        ));
+    }
+    // Exfiltration (exfil.c, exfil_readStorageParams): Ksat alone, or Psi Ksat IMD; none
+    // when Ksat is 0.
+    let seep = &r[(next + 2).min(r.len())..];
+    let ksat = match seep.len() {
+        0 => 0.0,
+        1 => num(next + 2)?,
+        3 => {
+            num(next + 2)?;
+            num(next + 4)?;
+            num(next + 3)?
+        }
+        _ => {
+            return Err(parse(format!(
+                "exfiltration needs Ksat or Psi Ksat IMD: {}",
+                r.join(" ")
+            )));
+        }
+    };
+    if ksat != 0.0 {
+        return Err(bad("exfiltration is not supported".into()));
+    }
+    Ok(RawStorage {
+        id: id.clone(),
+        invert: invert * len,
+        max_depth: Some(max_depth * len),
+        init_depth: init_depth * len,
+        area: 0.0,
+        curve: Some(curve),
     })
 }
 
@@ -1083,6 +1285,89 @@ J1 0 0
         }
         let text = TWO_PIPES.replace("C2 TRAPEZOIDAL 3 4 1 1 1", "C2 EGG 3 x 0 0 1");
         assert!(matches!(parse_inp(&text, None), Err(ModelError::Parse(_))));
+    }
+
+    /// Storage units of every EPA SWMM 5.2.4 shape (node.c, storage_readParams), in place of
+    /// junction J2: their plan area at 2 ft deep, in ft², and a mass-conserving run.
+    #[test]
+    fn reads_every_storage_shape() {
+        use inundate_geom::VolumeFn;
+        use std::f64::consts::PI;
+        let deck = |st: &str| {
+            TWO_PIPES.replace("J2 99 10 0 0 0\n", "").replace(
+                "[OUTFALLS]",
+                &format!("[STORAGE]\n{st}\n[CURVES]\nSC STORAGE 0 100\nSC 4 300\n[OUTFALLS]"),
+            )
+        };
+        for (st, area_ft2) in [
+            (
+                "J2 99 10 0 FUNCTIONAL 1000 0.5 50",
+                50.0 + 1000.0 * 2f64.sqrt(),
+            ),
+            ("J2 99 10 0 CYLINDRICAL 20 10 0", PI * 50.0),
+            (
+                "J2 99 10 0 CONICAL 20 10 2",
+                PI * 50.0 + 2.0 * PI * 5.0 * 2.0 * 2.0 + PI * 0.5 * 4.0 * 4.0,
+            ),
+            ("J2 99 10 0 PARABOLIC 20 10 4", PI * 50.0 / 4.0 * 2.0),
+            ("J2 99 10 0 PYRAMIDAL 20 10 2", 28.0 * 18.0),
+            ("J2 99 10 0 TABULAR SC", 200.0),
+            ("J2 99 10 1 TABULAR SC 0 0", 200.0),
+            ("J2 99 10 0 TABULAR SC 0 0.5 0", 200.0),
+            ("J2 99 10 0 TABULAR SC 0 0 1 0 0", 200.0),
+        ] {
+            let mut im = parse_inp(&deck(st), None).unwrap_or_else(|e| panic!("{st}: {e:?}"));
+            let i = im
+                .model
+                .node_ids
+                .iter()
+                .position(|n| n == "J2")
+                .expect("J2");
+            let VolumeFn::Sum(parts) = &im.model.net.volumes[i] else {
+                panic!("{st}: storage and conduit ends")
+            };
+            let a = parts[0].slope((99.0 + 2.0) * FT) / (FT * FT);
+            assert!((a - area_ft2).abs() < 1e-9 * area_ft2, "{st}: {a} ft²");
+            let mut s = im.model.initial_state();
+            let (_, sum) = simulate_inp(&mut im, &mut s, 20.0, 0.9).expect("runs");
+            assert!(sum.mass_error < 1e-6, "{st}: {sum:?}");
+        }
+        for st in [
+            "J2 99 10 0 TABULAR SC 1",
+            "J2 99 10 0 TABULAR SC 0 0 0.1",
+            "J2 99 10 0 TABULAR SC 0 0 1 0.1 0",
+            "J2 99 10 0 TABULAR NONE",
+            "J2 99 10 0 PARABOLOID 20 10 4",
+            "J2 99 0 0 CYLINDRICAL 20 10 0",
+            "J2 99 10 0 FUNCTIONAL 1000 -0.5 0",
+        ] {
+            assert!(
+                matches!(parse_inp(&deck(st), None), Err(ModelError::Unsupported(m)) if m.contains("J2")),
+                "{st} should be refused"
+            );
+        }
+        for st in [
+            "J2 99 10 11 CYLINDRICAL 20 10 0",
+            "J2 99 10 0 PARABOLIC 20 10 0",
+            "J2 99 10 0 CYLINDRICAL 0 10 0",
+            "J2 99 10 0 FUNCTIONAL 1000 0.5 -1",
+            "J2 99 10 0 CYLINDRICAL 20 x 0",
+            "J2 99 10 0 TABULAR SC 0 0 1 0",
+        ] {
+            assert!(
+                matches!(parse_inp(&deck(st), None), Err(ModelError::Parse(_))),
+                "{st} should be a parse error"
+            );
+        }
+        let bad_curve = deck("J2 99 10 0 TABULAR SC").replace("SC 4 300", "SC 0 300");
+        assert!(
+            matches!(parse_inp(&bad_curve, None), Err(ModelError::Parse(m)) if m.contains("SC"))
+        );
+        let bad_curve = deck("J2 99 10 0 TABULAR SC").replace("SC 4 300", "SC 4");
+        assert!(matches!(
+            parse_inp(&bad_curve, None),
+            Err(ModelError::Parse(_))
+        ));
     }
 
     /// Dates as EPA SWMM 5.2 reads them (`datetime.c`, `datetime_strToDate`, month-day-year).

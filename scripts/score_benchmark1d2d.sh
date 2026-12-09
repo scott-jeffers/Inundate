@@ -50,3 +50,12 @@ for c in "${coupled[@]}"; do
     score "$1" --results "$OUT/$1.csv" --solver-name Inundate \
     --solver-version "$VERSION")
 done
+
+# Track B: EXTRAN Example 1 against EPA SWMM 5.2.4. Not yet within the parity gate
+# (docs/results/stage1b-extran.md), so a failure here does not stop the script.
+"$INUNDATE" run "$BENCH/test_catalog/track_b/tier_pr/B-EXTRAN-001_extran_parity/inputs/network.inp" \
+  --out "$OUT/B-EXTRAN-001.csv"
+(cd "$BENCH" && PYTHONPATH=runner/python:. python3 -c \
+  "import sys; from benchmark1d2d.cli.main import main; sys.exit(main())" \
+  score B-EXTRAN-001 --results "$OUT/B-EXTRAN-001.csv" --solver-name Inundate \
+  --solver-version "$VERSION") || true

@@ -1,12 +1,12 @@
 //! Property tests for the volume functions: the hypotheses the nested Newton solver relies on
 //! (design spec Section 5.2.1), checked on random instances.
 
-use inundate_geom::{Circular, Pixels, Prismatic, VolumeFn};
+use inundate_geom::{Circular, Pixels, Prismatic, Section, VolumeFn};
 use inundate_testkit::Rng;
 
 /// Random volume functions of every kind, including sums.
 fn random_fn(rng: &mut Rng, depth: u32) -> VolumeFn {
-    match rng.index(if depth == 0 { 3 } else { 4 }) {
+    match rng.index(if depth == 0 { 4 } else { 5 }) {
         0 => VolumeFn::Prismatic(Prismatic::new(rng.range(-5.0, 5.0), rng.range(0.1, 50.0))),
         1 => {
             let n = 1 + rng.index(40);
@@ -20,6 +20,24 @@ fn random_fn(rng: &mut Rng, depth: u32) -> VolumeFn {
             rng.range(0.1, 3.0),
             rng.range(1.0, 200.0),
         )),
+        3 => {
+            // Trapezoids, including rectangles (zero side slopes) and triangles (no bottom).
+            let shape = rng.index(3);
+            let bottom = if shape == 2 { 0.0 } else { rng.range(0.1, 5.0) };
+            let (left, right) = if shape == 1 {
+                (0.0, 0.0)
+            } else {
+                (rng.range(0.0, 3.0), rng.range(0.2, 3.0))
+            };
+            Section::Trapezoid {
+                bottom,
+                left,
+                right,
+                depth: rng.range(0.2, 4.0),
+                closed: rng.index(2) == 0,
+            }
+            .volume_fn(rng.range(-3.0, 3.0), rng.range(1.0, 200.0))
+        }
         _ => VolumeFn::Sum(
             (0..2 + rng.index(3))
                 .map(|_| random_fn(rng, depth - 1))
@@ -182,4 +200,32 @@ fn circular_pressurized_is_flat_and_q_linear() {
         assert_eq!(f.p_slope(eta), 10.0);
         assert_eq!(f.q_slope(eta), 10.0);
     }
+}
+
+#[test]
+fn trapezoid_section_known_values() {
+    let s = Section::Trapezoid {
+        bottom: 9.0,
+        left: 3.0,
+        right: 3.0,
+        depth: 2.0,
+        closed: false,
+    };
+    // h = 1: A = 9 + 3 = 12, T = 15, P = 9 + 2 √10.
+    assert!((s.area(1.0) - 12.0).abs() < 1e-12);
+    assert!((s.top_width(1.0) - 15.0).abs() < 1e-12);
+    assert!((s.perimeter(1.0) - (9.0 + 2.0 * 10.0_f64.sqrt())).abs() < 1e-12);
+    // Full and above: area capped, no free surface, open perimeter (no lid).
+    assert!((s.area(5.0) - (18.0 + 12.0)).abs() < 1e-12);
+    assert_eq!(s.top_width(2.0), 0.0);
+    assert!((s.perimeter(5.0) - (9.0 + 4.0 * 10.0_f64.sqrt())).abs() < 1e-12);
+    let closed = Section::Trapezoid {
+        bottom: 2.0,
+        left: 0.0,
+        right: 0.0,
+        depth: 1.0,
+        closed: true,
+    };
+    assert!((closed.perimeter(0.5) - 3.0).abs() < 1e-12);
+    assert!((closed.perimeter(1.0) - 6.0).abs() < 1e-12);
 }

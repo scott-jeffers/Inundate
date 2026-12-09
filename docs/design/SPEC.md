@@ -294,6 +294,15 @@ A12-011's 3.1 mm is the weir's tail, not an error. With `dh/dt = −a h^{3/2}`, 
 
 ## 8. SWMM compatibility
 
+**Implemented (Stage 1b, first part).** `inundate run model.inp` reads `[OPTIONS]`, `[JUNCTIONS]`, `[OUTFALLS]` (FREE, NORMAL, FIXED, gated), `[CONDUITS]`, `[XSECTIONS]` (`CIRCULAR`, `TRAPEZOIDAL`, `RECT_OPEN`, `RECT_CLOSED`), `[INFLOWS]` (flow, time series, scale factor, baseline), `[TIMESERIES]` (relative times) and `[EVAPORATION]` (zero only), in CFS or CMS. Map, tag, label and report sections are skipped. SWMM's own solver controls (`HEAD_TOLERANCE`, `MAX_TRIALS`, `VARIABLE_STEP` and the like) are listed as notes. Any other section, option or element type is refused by name.
+- **Units:** converted to SI on input and back on output. Manning's `n` is the same number in both systems.
+- **Open channels** are closed at their full depth, as EPA SWMM treats a full conduit: area and volume stop growing, and the convex split is that of Section 5.2.1 with `p` the running maximum of the top width.
+- **Flooding** (`ALLOW_PONDING NO`): water above a junction's rim (full depth plus surcharge depth; a zero full depth means the highest connecting crown, as in SWMM) leaves the system through a clipped outflow of conductance 10³ m²/s, solved exactly. A flooding junction sits within millimetres of its rim.
+- **`INERTIAL_DAMPING`:** `PARTIAL` (default) and `NONE` are honoured for conduits.
+- **Conduit splitting** (`--max-segment M`): conduits longer than `M` become equal segments with interior volumes that have no shaft (Section 3.1). The default is one link per conduit.
+
+**Measured (B-EXTRAN-001, `docs/results/stage1b-extran.md`): not yet within the 1 % parity gate.** One link per long steep conduit, with link areas at the mean end depth, oscillates at steady inflow and admits a second, surcharged state; segments of 150 m or less remove both. With segments, the remaining differences are SWMM's numerical diffusion (single-link fronts arrive early, recessions tail late), which refinement cannot match. The open decisions are listed in the results file.
+
 - **Input:** reads EPA SWMM 5.2 `.inp` files. Unsupported sections are reported, never ignored silently. A modern input format (with the 2D mesh and terrain) comes later.
 - **Hydrology (Stage 3):** runoff, infiltration, snowmelt, groundwater, RDII and LID are ported from EPA SWMM 5 with routine-level parity tests. The aim is EPA's numbers to round-off, where EPA's routines are deterministic.
 - **Hydraulics:** Inundate's hydraulic method differs from SWMM's dynamic wave **by design**, so bit-for-bit agreement is neither expected nor wanted. Parity has three parts:

@@ -9,8 +9,9 @@
 #![forbid(unsafe_code)]
 
 pub mod coupled;
+pub mod inp;
 
-use inundate_geom::{Circular, Prismatic, VolumeFn};
+use inundate_geom::{Prismatic, Section, VolumeFn};
 use inundate_hydraulics::newton::SolveError;
 use inundate_hydraulics::section::{critical_depth, normal_depth};
 use inundate_hydraulics::step::{
@@ -44,6 +45,14 @@ struct RawNetwork {
     pumps: Vec<RawPump>,
     duration_s: Option<f64>,
     report_step_s: Option<f64>,
+    /// Junction shaft area, m² (the `.inp` reader's `MIN_SURFAREA`); `JUNCTION_AREA_M2` if
+    /// absent.
+    #[serde(skip)]
+    junction_area: Option<f64>,
+    /// Longest conduit segment, m: longer conduits are split into equal segments joined by
+    /// interior volumes (spec 3.1). `None` keeps one segment per conduit.
+    #[serde(skip)]
+    max_segment: Option<f64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -53,6 +62,9 @@ struct RawJunction {
     invert: f64,
     #[allow(dead_code)]
     max_depth: Option<f64>,
+    /// An interior point of a split conduit: no shaft of its own.
+    #[serde(skip)]
+    interior: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -82,6 +94,9 @@ struct RawConduit {
     in_offset: f64,
     #[serde(default)]
     out_offset: f64,
+    /// Set by the `.inp` reader for non-circular sections; `D` is then the full depth.
+    #[serde(skip)]
+    section: Option<Section>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -211,13 +226,103 @@ impl std::error::Error for ModelError {}
 /// [`ModelError::Parse`] for malformed input or unknown fields, [`ModelError::Unsupported`]
 /// for an inconsistent network or a value outside what is modelled.
 pub fn parse_network(json: &str) -> Result<Model, ModelError> {
-    let raw: RawNetwork =
+    parse_network_with(json, None)
+}
+
+/// As [`parse_network`], splitting conduits longer than `max_segment` (m) into equal
+/// segments (spec 3.1).
+///
+/// # Errors
+///
+/// As [`parse_network`].
+pub fn parse_network_with(json: &str, max_segment: Option<f64>) -> Result<Model, ModelError> {
+    let mut raw: RawNetwork =
         serde_json::from_str(json).map_err(|e| ModelError::Parse(e.to_string()))?;
+    raw.max_segment = max_segment;
     build_model(raw)
 }
 
-fn build_model(raw: RawNetwork) -> Result<Model, ModelError> {
+/// Marks the ids of interior volumes and extra segments made by splitting conduits; result
+/// writers leave them out.
+pub const SEGMENT_MARK: &str = "#seg";
+
+/// Splits every conduit longer than `dx` into equal segments (spec 3.1). Interior points are
+/// junctions without a shaft, at inverts interpolated along the conduit; the middle segment
+/// keeps the conduit's id, the others and the interior points are marked with
+/// [`SEGMENT_MARK`].
+fn split_conduits(raw: &mut RawNetwork, dx: f64) -> Result<(), ModelError> {
+    let mut invert: HashMap<String, f64> = HashMap::new();
+    for j in &raw.junctions {
+        invert.insert(j.id.clone(), j.invert);
+    }
+    for o in &raw.outfalls {
+        invert.insert(o.id.clone(), o.invert);
+    }
+    for st in &raw.storages {
+        invert.insert(st.id.clone(), st.invert);
+    }
+    let mut out = Vec::new();
+    for c in raw.conduits.drain(..) {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let n = (c.length / dx).ceil().max(1.0) as usize;
+        if n == 1 {
+            out.push(c);
+            continue;
+        }
+        let (Some(&zf), Some(&zt)) = (invert.get(&c.from), invert.get(&c.to)) else {
+            return Err(ModelError::Unsupported(format!(
+                "conduit {} names an unknown node",
+                c.id
+            )));
+        };
+        let (z0, z1) = (zf + c.in_offset, zt + c.out_offset);
+        #[allow(clippy::cast_precision_loss)]
+        let nf = n as f64;
+        let point = |k: usize| format!("{}{SEGMENT_MARK}{k}", c.id);
+        for k in 1..n {
+            #[allow(clippy::cast_precision_loss)]
+            let f = k as f64 / nf;
+            raw.junctions.push(RawJunction {
+                id: point(k),
+                invert: z0 + f * (z1 - z0),
+                max_depth: None,
+                interior: true,
+            });
+        }
+        for k in 0..n {
+            out.push(RawConduit {
+                id: if k == n / 2 {
+                    c.id.clone()
+                } else {
+                    format!("{}{SEGMENT_MARK}{k}", c.id)
+                },
+                from: if k == 0 { c.from.clone() } else { point(k) },
+                to: if k + 1 == n {
+                    c.to.clone()
+                } else {
+                    point(k + 1)
+                },
+                length: c.length / nf,
+                d: c.d,
+                n: c.n,
+                in_offset: if k == 0 { c.in_offset } else { 0.0 },
+                out_offset: if k + 1 == n { c.out_offset } else { 0.0 },
+                section: c.section,
+            });
+        }
+    }
+    raw.conduits = out;
+    Ok(())
+}
+
+fn build_model(mut raw: RawNetwork) -> Result<Model, ModelError> {
     let bad = |m: String| Err(ModelError::Unsupported(m));
+    if let Some(dx) = raw.max_segment {
+        if dx.is_nan() || dx <= 0.0 {
+            return bad(format!("segment length {dx} must be positive"));
+        }
+        split_conduits(&mut raw, dx)?;
+    }
     if let Some(u) = &raw.units
         && !u.starts_with("SI")
     {
@@ -233,7 +338,11 @@ fn build_model(raw: RawNetwork) -> Result<Model, ModelError> {
         node_ids.push(j.id.clone());
         node_inverts.push(j.invert);
         node_init.push(0.0);
-        node_area.push(JUNCTION_AREA_M2);
+        node_area.push(if j.interior {
+            0.0
+        } else {
+            raw.junction_area.unwrap_or(JUNCTION_AREA_M2)
+        });
     }
     for st in &raw.storages {
         if !(st.area > 0.0 && st.init_depth >= 0.0) {
@@ -282,8 +391,12 @@ fn build_model(raw: RawNetwork) -> Result<Model, ModelError> {
     let mut link_ends: Vec<(String, String)> = Vec::new();
     let mut conduits = Vec::new();
     for c in &raw.conduits {
-        if !(c.length > 0.0 && c.d > 0.0 && c.n > 0.0) {
-            return bad(format!("conduit {}: need positive length, D and n", c.id));
+        let section = c.section.unwrap_or(Section::circular(c.d));
+        if !(c.length > 0.0 && section.is_valid() && c.n > 0.0) {
+            return bad(format!(
+                "conduit {}: need positive length, a valid section and n",
+                c.id
+            ));
         }
         let (from, to) = (end(&c.from, &c.id)?, end(&c.to, &c.id)?);
         let z_from = invert_of(&c.from).expect("checked by end()") + c.in_offset;
@@ -291,7 +404,7 @@ fn build_model(raw: RawNetwork) -> Result<Model, ModelError> {
         conduits.push(Conduit {
             from,
             to,
-            d: c.d,
+            section,
             length: c.length,
             n: c.n,
             z_from,
@@ -395,24 +508,19 @@ fn build_model(raw: RawNetwork) -> Result<Model, ModelError> {
     // Node volumes: the shaft or storage, plus half of each attached conduit (spec 3.1).
     let volumes = (0..node_ids.len())
         .map(|i| {
-            let mut parts = vec![VolumeFn::Prismatic(Prismatic::new(
-                node_inverts[i],
-                node_area[i],
-            ))];
+            let mut parts = Vec::new();
+            if node_area[i] > 0.0 {
+                parts.push(VolumeFn::Prismatic(Prismatic::new(
+                    node_inverts[i],
+                    node_area[i],
+                )));
+            }
             for k in &conduits {
                 if k.from == End::Volume(i) {
-                    parts.push(VolumeFn::Circular(Circular::new(
-                        k.z_from,
-                        k.d,
-                        0.5 * k.length,
-                    )));
+                    parts.push(k.section.volume_fn(k.z_from, 0.5 * k.length));
                 }
                 if k.to == End::Volume(i) {
-                    parts.push(VolumeFn::Circular(Circular::new(
-                        k.z_to,
-                        k.d,
-                        0.5 * k.length,
-                    )));
+                    parts.push(k.section.volume_fn(k.z_to, 0.5 * k.length));
                 }
             }
             if parts.len() == 1 {
@@ -536,10 +644,10 @@ impl Model {
                         (k.z_to - k.z_from) / k.length
                     };
                     let q = q_out.max(0.0);
-                    let yn = normal_depth(k.d, k.n, slope, q);
+                    let yn = normal_depth(&k.section, k.n, slope, q);
                     o.invert
                         + if kind == OutfallKind::Free {
-                            yn.min(critical_depth(k.d, q, g))
+                            yn.min(critical_depth(&k.section, q, g))
                         } else {
                             yn
                         }
@@ -665,6 +773,9 @@ pub fn simulate(
 pub fn results_csv(model: &Model, state: &State, t: f64) -> String {
     let mut s = String::from("t,element_id,element_type,h,Q\n");
     for (i, id) in model.node_ids.iter().enumerate() {
+        if id.contains(SEGMENT_MARK) {
+            continue;
+        }
         let _ = writeln!(
             s,
             "{t},{id},node,{:.12},",
@@ -680,10 +791,18 @@ pub fn results_csv(model: &Model, state: &State, t: f64) -> String {
     };
     let nc = model.net.conduits.len();
     for (j, id) in model.link_ids.iter().enumerate() {
+        if id.contains(SEGMENT_MARK) {
+            continue;
+        }
         if j < nc {
             let k = model.net.conduits[j];
             let h = 0.5 * ((level(k.from) - k.z_from).max(0.0) + (level(k.to) - k.z_to).max(0.0));
-            let _ = writeln!(s, "{t},{id},link,{:.12},{:.12}", h.min(k.d), state.q[j]);
+            let _ = writeln!(
+                s,
+                "{t},{id},link,{:.12},{:.12}",
+                h.min(k.section.depth()),
+                state.q[j]
+            );
         } else {
             let _ = writeln!(s, "{t},{id},link,,{:.12}", state.q[j]);
         }

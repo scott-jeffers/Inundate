@@ -1,0 +1,795 @@
+//! EPA SWMM 5 `.inp` input (spec 8), hydraulics subset.
+//!
+//! Reads the sections and options that define a dynamic-wave drainage network: junctions,
+//! outfalls, conduits with circular, trapezoidal and rectangular sections, external flow
+//! inflows with time series, and the routing and reporting times. Everything is converted to
+//! SI on input; results are written back in the file's own units.
+//!
+//! Nothing is ignored silently. Sections that carry no hydraulics (map, tags, labels, report
+//! selection) are skipped; options that Inundate's method does not need (SWMM's own solver
+//! controls) are listed in [`InpModel::notes`]; anything else is an error.
+//!
+//! The format follows the EPA SWMM 5.2 User's Manual (Rossman 2022), Appendix D. No EPA SWMM
+//! source is ported here.
+
+use super::{
+    Model, ModelError, RawConduit, RawInflow, RawJunction, RawNetwork, RawOutfall, SEGMENT_MARK,
+    build_model,
+};
+use inundate_geom::Section;
+use inundate_hydraulics::step::{
+    End, State, StepOptions, Structure, StructureKind, stable_dt, step,
+};
+use std::collections::HashMap;
+use std::fmt::Write as _;
+
+const FT: f64 = 0.3048;
+const CFS: f64 = FT * FT * FT;
+
+/// Conductance of a junction's flooding overflow, m²/s per m of head over its rim: large
+/// enough that a node floods within millimetres of its rim (1 m³/s over 1 mm), solved exactly
+/// as a clipped outflow (spec 6.1, 8).
+pub const FLOOD_CONDUCTANCE: f64 = 1e3;
+
+/// Sections with no hydraulic content for a network without subcatchments.
+const INERT: &[&str] = &[
+    "TITLE",
+    "REPORT",
+    "TAGS",
+    "MAP",
+    "COORDINATES",
+    "VERTICES",
+    "LABELS",
+    "SYMBOLS",
+    "POLYGONS",
+    "BACKDROP",
+    "PROFILES",
+];
+
+/// SWMM options that steer SWMM's own solver or hydrology, which Inundate does not use.
+const SOLVER_OPTIONS: &[&str] = &[
+    "INFILTRATION",
+    "SKIP_STEADY_STATE",
+    "SWEEP_START",
+    "SWEEP_END",
+    "DRY_DAYS",
+    "WET_STEP",
+    "DRY_STEP",
+    "RULE_STEP",
+    "NORMAL_FLOW_LIMITED",
+    "FORCE_MAIN_EQUATION",
+    "VARIABLE_STEP",
+    "LENGTHENING_STEP",
+    "MAX_TRIALS",
+    "HEAD_TOLERANCE",
+    "SYS_FLOW_TOL",
+    "LAT_FLOW_TOL",
+    "MINIMUM_STEP",
+    "THREADS",
+    "MIN_SLOPE",
+    "SURCHARGE_METHOD",
+];
+
+/// A model read from a `.inp` file.
+#[derive(Debug, Clone, PartialEq)]
+pub struct InpModel {
+    /// The network, in SI.
+    pub model: Model,
+    /// Whether the file is in US units (feet, ft³/s); results are written in them.
+    pub us_units: bool,
+    /// Simulation length, s.
+    pub duration_s: f64,
+    /// Report interval, s.
+    pub report_step_s: f64,
+    /// Routing step from the file, s (an upper bound on Inundate's step).
+    pub routing_step_s: f64,
+    /// Step options implied by the file (inertial damping).
+    pub options: StepOptions,
+    /// Number of links in the file (flooding overflows follow them in the network).
+    pub file_links: usize,
+    /// Options and settings read but not used, with the reason.
+    pub notes: Vec<String>,
+}
+
+fn clock_seconds(s: &str) -> Option<f64> {
+    // H:MM[:SS] or decimal hours.
+    if s.contains(':') {
+        let parts: Vec<f64> = s
+            .split(':')
+            .map(|p| p.parse::<f64>().ok())
+            .collect::<Option<_>>()?;
+        let (h, m, sec) = (
+            parts[0],
+            parts.get(1).copied().unwrap_or(0.0),
+            parts.get(2).copied().unwrap_or(0.0),
+        );
+        Some(3600.0 * h + 60.0 * m + sec)
+    } else {
+        s.parse::<f64>().ok().map(|h| 3600.0 * h)
+    }
+}
+
+fn date_days(s: &str) -> Option<i64> {
+    // MM/DD/YYYY → days since a fixed epoch (proleptic Gregorian).
+    let p: Vec<i64> = s
+        .split('/')
+        .map(|v| v.parse().ok())
+        .collect::<Option<_>>()?;
+    let [m, d, y] = p[..] else { return None };
+    let (y, m) = if m <= 2 { (y - 1, m + 12) } else { (y, m) };
+    Some(365 * y + y / 4 - y / 100 + y / 400 + (153 * (m - 3) + 2) / 5 + d)
+}
+
+/// Reads a SWMM 5 `.inp` file. Conduits longer than `max_segment` (m), if given, are split
+/// into equal segments (spec 3.1).
+///
+/// # Errors
+///
+/// [`ModelError::Unsupported`] for a section, option or element type outside the subset, or
+/// an inconsistent network; [`ModelError::Parse`] for malformed lines.
+#[allow(clippy::too_many_lines)]
+pub fn parse_inp(text: &str, max_segment: Option<f64>) -> Result<InpModel, ModelError> {
+    let parse = |m: String| ModelError::Parse(m);
+    let bad = |m: String| ModelError::Unsupported(m);
+    let mut sections: Vec<(String, Vec<Vec<String>>)> = Vec::new();
+    for raw in text.lines() {
+        let line = raw.split(';').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') {
+            let name = line
+                .trim_matches(|c| c == '[' || c == ']')
+                .to_ascii_uppercase();
+            sections.push((name, Vec::new()));
+            continue;
+        }
+        let Some(last) = sections.last_mut() else {
+            return Err(parse(format!("line outside any section: {line}")));
+        };
+        last.1
+            .push(line.split_whitespace().map(str::to_string).collect());
+    }
+    let mut notes = Vec::new();
+    let mut opts: HashMap<String, String> = HashMap::new();
+    let get = |name: &str| -> Vec<Vec<String>> {
+        sections
+            .iter()
+            .filter(|(n, _)| n == name)
+            .flat_map(|(_, rows)| rows.clone())
+            .collect()
+    };
+    for (name, _) in &sections {
+        let known = INERT.contains(&name.as_str())
+            || [
+                "OPTIONS",
+                "EVAPORATION",
+                "JUNCTIONS",
+                "OUTFALLS",
+                "CONDUITS",
+                "XSECTIONS",
+                "INFLOWS",
+                "TIMESERIES",
+            ]
+            .contains(&name.as_str());
+        if !known {
+            return Err(bad(format!("section [{name}] is not read yet")));
+        }
+    }
+    for row in get("OPTIONS") {
+        let key = row[0].to_ascii_uppercase();
+        let val = row[1..].join(" ");
+        opts.insert(key, val);
+    }
+    let opt = |k: &str| opts.get(k).map(String::as_str);
+    let us_units = match opt("FLOW_UNITS")
+        .unwrap_or("CFS")
+        .to_ascii_uppercase()
+        .as_str()
+    {
+        "CFS" => true,
+        "CMS" => false,
+        u => return Err(bad(format!("FLOW_UNITS {u}: only CFS and CMS are read"))),
+    };
+    let (len, flow) = if us_units { (FT, CFS) } else { (1.0, 1.0) };
+    if let Some(r) = opt("FLOW_ROUTING")
+        && !r.eq_ignore_ascii_case("DYNWAVE")
+    {
+        return Err(bad(format!(
+            "FLOW_ROUTING {r}: Inundate routes dynamic waves only"
+        )));
+    }
+    if let Some(p) = opt("ALLOW_PONDING")
+        && !p.eq_ignore_ascii_case("NO")
+    {
+        return Err(bad("ALLOW_PONDING YES is not supported yet".into()));
+    }
+    let offsets_are_depths =
+        !opt("LINK_OFFSETS").is_some_and(|v| v.eq_ignore_ascii_case("ELEVATION"));
+    let mut options = StepOptions::default();
+    match opt("INERTIAL_DAMPING")
+        .map(str::to_ascii_uppercase)
+        .as_deref()
+    {
+        None | Some("PARTIAL") => {}
+        Some("NONE") => options.conduit_damping = false,
+        Some(o) => return Err(bad(format!("INERTIAL_DAMPING {o} is not supported"))),
+    }
+    let when = |d: &str, t: &str| -> Result<f64, ModelError> {
+        let days = date_days(opt(d).ok_or_else(|| bad(format!("{d} missing")))?)
+            .ok_or_else(|| parse(format!("{d}: expected MM/DD/YYYY")))?;
+        let secs = clock_seconds(opt(t).unwrap_or("0:00:00"))
+            .ok_or_else(|| parse(format!("{t}: expected HH:MM:SS")))?;
+        #[allow(clippy::cast_precision_loss)]
+        Ok(days as f64 * 86_400.0 + secs)
+    };
+    let start = when("START_DATE", "START_TIME")?;
+    let end = when("END_DATE", "END_TIME")?;
+    if opts.contains_key("REPORT_START_DATE") {
+        let rs = when("REPORT_START_DATE", "REPORT_START_TIME")?;
+        if (rs - start).abs() > 1e-6 {
+            return Err(bad(
+                "a report start after the simulation start is not supported yet".into(),
+            ));
+        }
+    }
+    let duration_s = end - start;
+    let report_step_s = clock_seconds(opt("REPORT_STEP").unwrap_or("0:15:00"))
+        .ok_or_else(|| parse("REPORT_STEP".into()))?;
+    let routing_step_s = opt("ROUTING_STEP")
+        .map(|v| clock_seconds(v).or_else(|| v.parse().ok()))
+        .unwrap_or(Some(20.0))
+        .ok_or_else(|| parse("ROUTING_STEP".into()))?;
+    // ROUTING_STEP is given in seconds in SWMM 5 (possibly as H:MM:SS).
+    let routing_step_s = if opt("ROUTING_STEP").is_some_and(|v| !v.contains(':')) {
+        opt("ROUTING_STEP")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(routing_step_s)
+    } else {
+        routing_step_s
+    };
+    if !(duration_s > 0.0 && report_step_s > 0.0 && routing_step_s > 0.0) {
+        return Err(bad(
+            "need a positive duration, report step and routing step".into(),
+        ));
+    }
+    let junction_area = opt("MIN_SURFAREA")
+        .map(|v| {
+            v.parse::<f64>()
+                .map_err(|e| parse(format!("MIN_SURFAREA: {e}")))
+        })
+        .transpose()?
+        .filter(|&a| a > 0.0)
+        .map(|a| a * len * len);
+    for (k, v) in &opts {
+        let used = [
+            "FLOW_UNITS",
+            "FLOW_ROUTING",
+            "ALLOW_PONDING",
+            "LINK_OFFSETS",
+            "INERTIAL_DAMPING",
+            "START_DATE",
+            "START_TIME",
+            "END_DATE",
+            "END_TIME",
+            "REPORT_START_DATE",
+            "REPORT_START_TIME",
+            "REPORT_STEP",
+            "ROUTING_STEP",
+            "MIN_SURFAREA",
+        ];
+        if used.contains(&k.as_str()) {
+            continue;
+        }
+        if SOLVER_OPTIONS.contains(&k.as_str()) {
+            notes.push(format!(
+                "option {k} {v}: SWMM solver or hydrology control, not used"
+            ));
+        } else {
+            return Err(bad(format!("option {k} {v} is not supported")));
+        }
+    }
+    for row in get("EVAPORATION") {
+        let k = row[0].to_ascii_uppercase();
+        let zero = k == "CONSTANT" && row.get(1).and_then(|v| v.parse::<f64>().ok()) == Some(0.0);
+        if !(zero || k == "DRY_ONLY") {
+            return Err(bad(format!(
+                "evaporation {} is not supported",
+                row.join(" ")
+            )));
+        }
+    }
+
+    let num = |row: &[String], i: usize, what: &str| -> Result<f64, ModelError> {
+        row.get(i)
+            .ok_or_else(|| parse(format!("{what}: missing field {i} in {}", row.join(" "))))?
+            .parse::<f64>()
+            .map_err(|e| parse(format!("{what}: {e} in {}", row.join(" "))))
+    };
+    let opt_num = |row: &[String], i: usize| row.get(i).and_then(|v| v.parse::<f64>().ok());
+
+    // Junctions: invert, max depth, initial depth, surcharge depth, ponded area.
+    struct J {
+        id: String,
+        invert: f64,
+        max_depth: f64,
+        sur_depth: f64,
+    }
+    let mut js = Vec::new();
+    for r in get("JUNCTIONS") {
+        let init = opt_num(&r, 3).unwrap_or(0.0);
+        if init != 0.0 {
+            return Err(bad(format!(
+                "junction {}: initial depth is not read yet",
+                r[0]
+            )));
+        }
+        js.push(J {
+            id: r[0].clone(),
+            invert: num(&r, 1, "junction")? * len,
+            max_depth: opt_num(&r, 2).unwrap_or(0.0) * len,
+            sur_depth: opt_num(&r, 4).unwrap_or(0.0) * len,
+        });
+    }
+    let mut outfalls = Vec::new();
+    for r in get("OUTFALLS") {
+        let kind = r.get(2).map(|k| k.to_ascii_uppercase()).unwrap_or_default();
+        let (stage, gated_at) = match kind.as_str() {
+            "FREE" | "NORMAL" => (None, 3),
+            "FIXED" => (Some(num(&r, 3, "outfall stage")? * len), 4),
+            k => {
+                return Err(bad(format!(
+                    "outfall {}: type {k} is not supported yet",
+                    r[0]
+                )));
+            }
+        };
+        let gated = r
+            .get(gated_at)
+            .is_some_and(|g| g.eq_ignore_ascii_case("YES"));
+        if r.len() > gated_at + 1 {
+            return Err(bad(format!("outfall {}: Route To is not supported", r[0])));
+        }
+        outfalls.push(RawOutfall {
+            id: r[0].clone(),
+            invert: num(&r, 1, "outfall")? * len,
+            kind,
+            stage,
+            gated,
+        });
+    }
+    let invert_of: HashMap<String, f64> = js
+        .iter()
+        .map(|j| (j.id.clone(), j.invert))
+        .chain(outfalls.iter().map(|o| (o.id.clone(), o.invert)))
+        .collect();
+
+    // Cross-sections.
+    let mut xsec: HashMap<String, Section> = HashMap::new();
+    for r in get("XSECTIONS") {
+        let shape = r[1].to_ascii_uppercase();
+        let g: Vec<f64> = (2..6).map(|i| opt_num(&r, i).unwrap_or(0.0)).collect();
+        if opt_num(&r, 6).is_some_and(|b| b != 1.0) {
+            return Err(bad(format!(
+                "link {}: multiple barrels are not supported yet",
+                r[0]
+            )));
+        }
+        let sec = match shape.as_str() {
+            "CIRCULAR" => Section::circular(g[0] * len),
+            "TRAPEZOIDAL" => Section::Trapezoid {
+                bottom: g[1] * len,
+                left: g[2],
+                right: g[3],
+                depth: g[0] * len,
+                closed: false,
+            },
+            "RECT_OPEN" | "RECT_CLOSED" => Section::Trapezoid {
+                bottom: g[1] * len,
+                left: 0.0,
+                right: 0.0,
+                depth: g[0] * len,
+                closed: shape == "RECT_CLOSED",
+            },
+            s => {
+                return Err(bad(format!(
+                    "link {}: shape {s} is not supported yet",
+                    r[0]
+                )));
+            }
+        };
+        if !sec.is_valid() {
+            return Err(bad(format!("link {}: invalid {shape} section", r[0])));
+        }
+        xsec.insert(r[0].clone(), sec);
+    }
+    let mut conduits = Vec::new();
+    for r in get("CONDUITS") {
+        let id = r[0].clone();
+        let section = *xsec
+            .get(&id)
+            .ok_or_else(|| bad(format!("conduit {id} has no cross-section")))?;
+        let offset = |i: usize, node: &str| -> Result<f64, ModelError> {
+            let v = r.get(i).map_or("0", String::as_str);
+            if v == "*" {
+                return Ok(0.0);
+            }
+            let v = v
+                .parse::<f64>()
+                .map_err(|e| parse(format!("conduit {id}: {e}")))?
+                * len;
+            if offsets_are_depths {
+                Ok(v)
+            } else {
+                let inv = invert_of
+                    .get(node)
+                    .ok_or_else(|| bad(format!("conduit {id} names unknown node {node}")))?;
+                Ok(v - inv)
+            }
+        };
+        if opt_num(&r, 7).is_some_and(|q| q != 0.0) {
+            return Err(bad(format!(
+                "conduit {id}: an initial flow is not read yet"
+            )));
+        }
+        if opt_num(&r, 8).is_some_and(|q| q > 0.0) {
+            return Err(bad(format!(
+                "conduit {id}: a flow limit is not supported yet"
+            )));
+        }
+        conduits.push(RawConduit {
+            id: id.clone(),
+            from: r[1].clone(),
+            to: r[2].clone(),
+            length: num(&r, 3, "conduit length")? * len,
+            d: section.depth(),
+            n: num(&r, 4, "conduit roughness")?,
+            in_offset: offset(5, &r[1])?,
+            out_offset: offset(6, &r[2])?,
+            section: Some(section),
+        });
+    }
+
+    // Time series (relative times; dates are not read yet) and external inflows.
+    let mut series: HashMap<String, Vec<(f64, f64)>> = HashMap::new();
+    for r in get("TIMESERIES") {
+        if r.len() == 3 && r[1].eq_ignore_ascii_case("FILE") {
+            return Err(bad(format!(
+                "time series {} from a file is not read yet",
+                r[0]
+            )));
+        }
+        let (t, v) = match r.len() {
+            3 => (&r[1], &r[2]),
+            4 => {
+                return Err(bad(format!(
+                    "time series {}: dated entries are not read yet",
+                    r[0]
+                )));
+            }
+            _ => return Err(parse(format!("time series line: {}", r.join(" ")))),
+        };
+        let t = clock_seconds(t).ok_or_else(|| parse(format!("time series {}: time {t}", r[0])))?;
+        let v: f64 = v
+            .parse()
+            .map_err(|e| parse(format!("time series {}: {e}", r[0])))?;
+        series.entry(r[0].clone()).or_default().push((t, v));
+    }
+    let mut inflows = Vec::new();
+    for r in get("INFLOWS") {
+        if !r[1].eq_ignore_ascii_case("FLOW") {
+            return Err(bad(format!(
+                "inflow of {} is not supported (water quality)",
+                r[1]
+            )));
+        }
+        let ts = r.get(2).map_or("\"\"", String::as_str);
+        let sfactor = opt_num(&r, 5).unwrap_or(1.0);
+        let baseline = opt_num(&r, 6).unwrap_or(0.0);
+        if r.len() > 7 {
+            return Err(bad(format!(
+                "inflow at {}: patterns are not supported yet",
+                r[0]
+            )));
+        }
+        let pts: Vec<(f64, f64)> = if ts == "\"\"" {
+            vec![(0.0, baseline * flow)]
+        } else {
+            series
+                .get(ts)
+                .ok_or_else(|| bad(format!("inflow at {} names unknown time series {ts}", r[0])))?
+                .iter()
+                .map(|&(t, v)| (t, (sfactor * v + baseline) * flow))
+                .collect()
+        };
+        inflows.push(RawInflow {
+            node: r[0].clone(),
+            q: None,
+            series: Some(pts.iter().map(|&(t, q)| [t, q]).collect()),
+        });
+    }
+
+    // A junction with no maximum depth reaches the highest crown of its conduits (SWMM).
+    let crown = |id: &str| -> f64 {
+        conduits
+            .iter()
+            .filter_map(|c| {
+                if c.from == id {
+                    Some(c.in_offset + c.section.map_or(c.d, |s| s.depth()))
+                } else if c.to == id {
+                    Some(c.out_offset + c.section.map_or(c.d, |s| s.depth()))
+                } else {
+                    None
+                }
+            })
+            .fold(0.0, f64::max)
+    };
+    let rims: Vec<(String, f64)> = js
+        .iter()
+        .map(|j| {
+            let full = if j.max_depth > 0.0 {
+                j.max_depth
+            } else {
+                crown(&j.id)
+            };
+            (j.id.clone(), j.invert + full + j.sur_depth)
+        })
+        .collect();
+    let raw = RawNetwork {
+        units: Some("SI".into()),
+        junctions: js
+            .iter()
+            .map(|j| RawJunction {
+                id: j.id.clone(),
+                invert: j.invert,
+                max_depth: Some(j.max_depth),
+                interior: false,
+            })
+            .collect(),
+        outfalls,
+        conduits,
+        inflows,
+        storages: Vec::new(),
+        outlets: Vec::new(),
+        pumps: Vec::new(),
+        duration_s: Some(duration_s),
+        report_step_s: Some(report_step_s),
+        junction_area,
+        max_segment,
+    };
+    let mut model = build_model(raw)?;
+    let file_links = model.link_ids.len();
+    // Flooding: with ponding off, water above a junction's rim (its full depth plus surcharge
+    // depth) leaves the system, as SWMM's flooding does. A clipped outflow to a level below
+    // the rim, solved exactly (spec 8).
+    for (id, rim) in rims {
+        let i = model
+            .node_ids
+            .iter()
+            .position(|n| *n == id)
+            .expect("junction is a node");
+        model.net.structures.push(Structure {
+            from: End::Volume(i),
+            to: End::Head(rim - 1.0),
+            kind: StructureKind::Outlet {
+                z_outlet: rim,
+                c: FLOOD_CONDUCTANCE,
+                b: 1.0,
+            },
+        });
+    }
+    Ok(InpModel {
+        model,
+        us_units,
+        duration_s,
+        report_step_s,
+        routing_step_s,
+        options,
+        file_links,
+        notes,
+    })
+}
+
+impl InpModel {
+    /// Results rows at time `t` in the file's units: node depth `h` (junctions and outfalls)
+    /// and link flow `Q`.
+    #[must_use]
+    pub fn rows(&self, state: &State, t: f64) -> String {
+        let (len, flow) = if self.us_units { (FT, CFS) } else { (1.0, 1.0) };
+        let m = &self.model;
+        let mut s = String::new();
+        for (i, id) in m.node_ids.iter().enumerate() {
+            if id.contains(SEGMENT_MARK) {
+                continue;
+            }
+            let h = (state.eta[i] - m.node_inverts[i]).max(0.0) / len;
+            let _ = writeln!(s, "{t},{id},node,{h:.9},");
+        }
+        for (o, head) in m.outfalls.iter().zip(m.outfall_heads()) {
+            let _ = writeln!(
+                s,
+                "{t},{},node,{:.9},",
+                o.id,
+                (head - o.invert).max(0.0) / len
+            );
+        }
+        for (j, id) in m.link_ids.iter().enumerate().take(self.file_links) {
+            if id.contains(SEGMENT_MARK) {
+                continue;
+            }
+            let _ = writeln!(s, "{t},{id},link,,{:.9}", state.q[j] / flow);
+        }
+        s
+    }
+}
+
+/// What [`simulate_inp`] did.
+#[derive(Debug, Clone, PartialEq)]
+pub struct InpSummary {
+    /// Steps taken.
+    pub steps: usize,
+    /// Steps shortened by the Courant limit.
+    pub courant_limited: usize,
+    /// Sum of absolute step mass errors, m³.
+    pub mass_error: f64,
+    /// Total external inflow, m³.
+    pub inflow: f64,
+    /// Total outflow at outfalls and by flooding, m³.
+    pub outflow: f64,
+}
+
+/// Runs a `.inp` model over its period with steps no longer than `dt_max` (and the Courant
+/// limit), landing on each report time by splitting the interval evenly, and returns the
+/// results CSV with rows at every report time after the start.
+///
+/// # Errors
+///
+/// [`ModelError::Unsupported`] naming the time if a step fails.
+pub fn simulate_inp(
+    im: &mut InpModel,
+    state: &mut State,
+    dt_max: f64,
+    courant: f64,
+) -> Result<(String, InpSummary), ModelError> {
+    let mut sum = InpSummary {
+        steps: 0,
+        courant_limited: 0,
+        mass_error: 0.0,
+        inflow: 0.0,
+        outflow: 0.0,
+    };
+    let mut csv = String::from("t,element_id,element_type,h,Q\n");
+    let opts = im.options;
+    let (mut t, mut k) = (0.0, 1_u32);
+    while t < im.duration_s - 1e-9 {
+        let next = (f64::from(k) * im.report_step_s).min(im.duration_s);
+        im.model.update_outfalls(state, opts.g);
+        let limit = stable_dt(&im.model.net, state, &opts, courant);
+        let cap = dt_max.min(limit);
+        if limit < dt_max {
+            sum.courant_limited += 1;
+        }
+        let left = next - t;
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let pieces = (left / cap).ceil().max(1.0) as u32;
+        let dt = left / f64::from(pieces);
+        let sources = im.model.sources_over(t, t + dt);
+        let r = step(&im.model.net, state, &sources, dt, &opts).map_err(|e| {
+            ModelError::Unsupported(format!("step from t = {t} s, dt = {dt} s failed: {e}"))
+        })?;
+        sum.steps += 1;
+        sum.mass_error += r.mass_error.abs();
+        sum.inflow += dt * sources.iter().sum::<f64>();
+        sum.outflow += r.boundary_outflow;
+        t += dt;
+        if t >= next - 1e-9 {
+            t = next;
+            im.model.update_outfalls(state, opts.g);
+            csv.push_str(&im.rows(state, t));
+            k += 1;
+        }
+    }
+    Ok((csv, sum))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TWO_PIPES: &str = "\
+[TITLE]
+two pipes
+[OPTIONS]
+FLOW_UNITS CFS
+FLOW_ROUTING DYNWAVE
+LINK_OFFSETS DEPTH
+START_DATE 01/01/2002
+START_TIME 00:00:00
+END_DATE 01/01/2002
+END_TIME 02:00:00
+REPORT_STEP 00:15:00
+ROUTING_STEP 0:00:20
+MIN_SURFAREA 12.557
+HEAD_TOLERANCE 0.005
+[JUNCTIONS]
+;;Name Elev MaxDepth InitDepth SurDepth Aponded
+J1 100 10 0 0 0
+J2 99 10 0 0 0
+[OUTFALLS]
+O1 98 FREE NO
+[CONDUITS]
+C1 J1 J2 500 0.013 0 0 0 0
+C2 J2 O1 500 0.015 0 0 0 0
+[XSECTIONS]
+C1 CIRCULAR 2 0 0 0 1
+C2 TRAPEZOIDAL 3 4 1 1 1
+[INFLOWS]
+J1 FLOW TS FLOW 1.0 2.0 1.0
+[TIMESERIES]
+TS 0 0
+TS 0.5 5
+TS 2.0 5
+[COORDINATES]
+J1 0 0
+";
+
+    #[test]
+    fn reads_units_shapes_inflows_and_offsets() {
+        let mut im = parse_inp(TWO_PIPES, None).expect("parses");
+        assert!(im.us_units);
+        assert_eq!(im.duration_s, 7200.0);
+        assert_eq!(im.report_step_s, 900.0);
+        assert_eq!(im.routing_step_s, 20.0);
+        assert_eq!(im.notes.len(), 1, "{:?}", im.notes);
+        let m = &im.model;
+        assert_eq!(m.node_ids, ["J1", "J2"]);
+        assert!((m.node_inverts[0] - 100.0 * FT).abs() < 1e-12);
+        let c2 = m.net.conduits[1];
+        assert!(matches!(c2.section, Section::Trapezoid { .. }));
+        assert!((c2.section.depth() - 3.0 * FT).abs() < 1e-12);
+        assert!((c2.length - 500.0 * FT).abs() < 1e-9);
+        // Q = Sfactor · ts + baseline = 2 · 5 + 1 = 11 cfs on the plateau.
+        let q = m.sources_over(3600.0, 3700.0)[0];
+        assert!((q - 11.0 * CFS).abs() < 1e-12, "{q}");
+        // Two flooding overflows follow the two file links.
+        assert_eq!(im.file_links, 2);
+        assert_eq!(m.net.structures.len(), 2);
+        let mut s = im.model.initial_state();
+        let (csv, sum) = simulate_inp(&mut im, &mut s, 20.0, 0.9).expect("runs");
+        assert!(sum.mass_error < 1e-6, "{sum:?}");
+        assert_eq!(csv.lines().filter(|l| l.contains(",node,")).count(), 8 * 3);
+        assert_eq!(csv.lines().filter(|l| l.contains(",link,")).count(), 8 * 2);
+        // Nothing floods with 10 ft of junction depth.
+        assert!(sum.outflow > 0.0 && sum.outflow <= sum.inflow);
+    }
+
+    #[test]
+    fn split_conduits_are_hidden_and_conserve() {
+        let mut im = parse_inp(TWO_PIPES, Some(30.0)).expect("parses");
+        // 500 ft = 152.4 m → 6 segments each, 5 interior points each.
+        assert_eq!(im.model.node_ids.len(), 2 + 10);
+        let mut s = im.model.initial_state();
+        let (csv, sum) = simulate_inp(&mut im, &mut s, 20.0, 0.9).expect("runs");
+        assert!(sum.mass_error < 1e-6, "{sum:?}");
+        assert!(!csv.contains(SEGMENT_MARK));
+        assert_eq!(csv.lines().filter(|l| l.contains(",link,")).count(), 8 * 2);
+    }
+
+    #[test]
+    fn refuses_what_it_does_not_read() {
+        for (from, to) in [
+            ("[COORDINATES]", "[SUBCATCHMENTS]"),
+            ("HEAD_TOLERANCE 0.005", "WIDGETS 1"),
+            ("FLOW_ROUTING DYNWAVE", "FLOW_ROUTING KINWAVE"),
+            ("C2 TRAPEZOIDAL 3 4 1 1 1", "C2 EGG 3 0 0 0 1"),
+            ("O1 98 FREE NO", "O1 98 TIDAL T1 NO"),
+            ("TS 0 0", "TS 01/01/2002 0 0"),
+        ] {
+            let text = TWO_PIPES.replace(from, to);
+            assert!(
+                matches!(parse_inp(&text, None), Err(ModelError::Unsupported(_))),
+                "{to} should be refused"
+            );
+        }
+    }
+}

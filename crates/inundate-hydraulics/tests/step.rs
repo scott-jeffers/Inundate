@@ -2,7 +2,7 @@
 //! conservation over many steps, draining to a boundary, filling from dry, and the A1D-001
 //! normal depths reached by time-stepping to steady state.
 
-use inundate_geom::{Circular, Prismatic, VolumeFn, circle_area, circle_perimeter};
+use inundate_geom::{Circular, Prismatic, Section, VolumeFn, circle_area, circle_perimeter};
 use inundate_hydraulics::step::{
     Conduit, End, Momentum, Network, State, StepOptions, advance, stable_dt, step,
 };
@@ -32,7 +32,7 @@ fn random_network(rng: &mut Rng, n: usize) -> Network {
         conduits.push(Conduit {
             from: End::Volume(a),
             to: End::Volume(b),
-            d: rng.range(0.3, 1.5),
+            section: Section::circular(rng.range(0.3, 1.5)),
             length: rng.range(20.0, 150.0),
             n: rng.range(0.011, 0.02),
             z_from: inverts[a],
@@ -45,8 +45,8 @@ fn random_network(rng: &mut Rng, n: usize) -> Network {
             let attached: Vec<(f64, f64, f64)> = conduits
                 .iter()
                 .filter_map(|k| match (k.from, k.to) {
-                    (End::Volume(a), _) if a == i => Some((k.z_from, k.d, k.length)),
-                    (_, End::Volume(b)) if b == i => Some((k.z_to, k.d, k.length)),
+                    (End::Volume(a), _) if a == i => Some((k.z_from, k.section.depth(), k.length)),
+                    (_, End::Volume(b)) if b == i => Some((k.z_to, k.section.depth(), k.length)),
                     _ => None,
                 })
                 .collect();
@@ -279,7 +279,7 @@ fn draining_to_a_boundary_balances() {
         net.conduits.push(Conduit {
             from: End::Volume(0),
             to: End::Head(-1.0),
-            d: 0.8,
+            section: Section::circular(0.8),
             length: 50.0,
             n: 0.013,
             z_from: net.volumes[0].bottom(),
@@ -361,7 +361,7 @@ fn a1d001_normal_depth_by_time_stepping() {
                 } else {
                     End::Volume(i + 1)
                 },
-                d,
+                section: Section::circular(d),
                 length: len,
                 n,
                 z_from: inverts[i],
@@ -440,7 +440,7 @@ fn a1d002_surcharged_grade_line_by_time_stepping() {
             } else {
                 End::Volume(i + 1)
             },
-            d,
+            section: Section::circular(d),
             length: len,
             n,
             z_from: inverts[i],
@@ -532,7 +532,7 @@ fn a1d005_backwater_through_manholes() {
             } else {
                 End::Volume(i + 1)
             },
-            d,
+            section: Section::circular(d),
             length: len,
             n,
             z_from: inverts[i],

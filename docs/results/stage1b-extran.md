@@ -1,0 +1,45 @@
+# EPA SWMM `.inp` input and the EXTRAN parity case (B-EXTRAN-001): not yet passing
+
+Inundate now reads EPA SWMM 5 `.inp` files (hydraulics subset, spec 8) and runs EXTRAN Manual Example 1 as Benchmark1D2D's Track B case B-EXTRAN-001. **It does not pass.** The gate is 1 % of EPA SWMM 5.2.4 on every node's peak depth and every link's conveyed volume; the best Inundate run is 7.9 % and 4.4 % away. This file records what was measured and what it shows, so the next step starts from evidence.
+
+- **Inundate:** the `stage1b-swmm-inp` branch, at the commit that last changed this file; release build.
+- **Benchmark1D2D:** commit `e52d59cf283d`; reference `reference/swmm-5.2.4.parquet` (EPA SWMM 5.2.4 via swmm-toolkit 0.17.0).
+- **Command:** `inundate run inputs/network.inp [--max-segment M] --out results.csv`, then `benchmark1d2d score B-EXTRAN-001`.
+- Steps of at most 10 s (the file's 20 s routing step, further limited by the default `--dt-max 10`).
+
+## Results
+
+The file sets `INERTIAL_DAMPING NONE`, which Inundate honours (full conduit advection at every Froude number). The "PARTIAL" rows change that one line to SWMM's default; they are diagnostics, not scored submissions.
+
+| Run | Conduit segments | Worst node peak depth | Worst link volume |
+| :--- | :--- | :--- | :--- |
+| file as is (NONE) | one per conduit | +155.6 % (81309) | −59.1 % |
+| file as is (NONE) | at most 150 m | +55.2 % | −12.2 % |
+| file as is (NONE) | at most 75 m | +48.0 % (outfall 10208) | −4.4 % |
+| file as is (NONE) | at most 30 m | +50.7 % (outfall 10208) | −5.9 % |
+| PARTIAL | one per conduit | +41.5 % (16009) | −5.9 % |
+| PARTIAL | at most 75 m | −7.9 % (81009) | −4.4 % (8130) |
+| PARTIAL | at most 30 m | −7.9 % (81009) | −4.4 % |
+
+Every run conserves mass: the sum of per-step mass errors is below 2 × 10⁻⁶ m³ against 41,286 m³ of inflow.
+
+## What the runs show
+
+1. **One segment per conduit misbehaves in long, steep pipes.** With SWMM's own layout (one link per conduit, the 5,100 ft pipe 8100 included), Inundate's flow area at the mean of the end depths (spec 3.1) gives:
+   - a **persistent oscillation at steady inflow**: junction 81009 swings between 1.6 and 2.2 ft and pipe 8100 between 46 and 52 cfs for three hours of constant 50 cfs inflow. It appears in the local-inertial model too, at every step size tried (1, 5, 20 s), so it is a property of the spatial discretization, not of the time step or of advection;
+   - a **second, surcharged state**: with 5 s steps, 81009 settles at 6.19 ft (surcharged) instead of about 2 ft. The mean-depth conveyance of a circular pipe falls between 0.938 d and full, so a link can carry the same flow at two levels;
+   - with full advection (`NONE`), junction 80408 floods most of its inflow (pipe 8040 conveys 59.6 % less than in SWMM).
+
+   Split into segments of 150 m or less, the oscillation and the second state disappear and the plateau matches SWMM: 81309 within 0.1 %, 16009 and 16109 within about 1 %, pipe 8040 at exactly 45.00 cfs.
+
+2. **With fine segments, what remains is SWMM's own numerical diffusion.** SWMM routes each conduit as one link, so the inflow fronts spread through the network almost at once (pipe 8130 carries 23.9 cfs at 30 minutes in SWMM, 0.1 cfs in Inundate with 75 m segments, where the front has not arrived) and recessions tail off more slowly. Refining Inundate moves it away from SWMM, towards the solution of the continuous equations, so a 1 % match on conveyed volume cannot come from refinement.
+
+3. **Upstream junction depth (−7.9 % at 81009).** SWMM's peak there is a transient overshoot (2.84 ft at 30 minutes, then a steady 2.62 ft); Inundate with segments holds 2.62 ft throughout. SWMM's `NORMAL_FLOW_LIMITED` option, which Inundate does not model, acts at exactly such upstream ends.
+
+4. **Full advection is unstable at the free outfall.** With `NONE` the outfall 10208 peaks 48–51 % high and pipe 1030 reaches 183 cfs against SWMM's 122. Inundate's conduit advection is a centred momentum-flux difference, which needs damping above Froude 1 (SWMM's own reason for `PARTIAL`).
+
+## Next steps (proposed, not started)
+
+- Decide in the spec how a SWMM conduit is discretized by default: one link (SWMM's layout, needed for parity) or segments (needed for accuracy). Finding 1 says one link per long conduit is not safe with mean-depth areas; the options are an upwind-weighted area near the crown, or splitting by default.
+- Model `NORMAL_FLOW_LIMITED` as SWMM defines it, behind the option, for parity runs.
+- Make conduit advection upwind (or always damp it above Froude 1) so `NONE` cannot destabilize a run.

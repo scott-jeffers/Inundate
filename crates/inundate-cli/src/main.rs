@@ -1,24 +1,26 @@
 //! `inundate`: run a Benchmark1D2D drainage network and write results in its contract.
 //!
 //! ```text
-//! inundate run <network.json> [--duration S] [--dt-max S] [--courant C]
-//!                             [--local-inertial] [--out results.csv]
+//! inundate run <network.json | model.inp> [--duration S] [--dt-max S] [--courant C]
+//!                             [--local-inertial] [--max-segment M] [--out results.csv]
 //! inundate couple <coupling.json> [--dt-max S] [--courant C] [--local-inertial]
 //!                             [--out results.csv]
 //! ```
 //!
-//! `run` writes the final state; `couple` writes every output interval of a coupled 1D–2D
-//! model, with exchange flows and volume accounts.
+//! `run` writes the final state of a `network.json`, or every report step of an EPA SWMM 5
+//! `.inp` file (in the file's units); `couple` writes every output interval of a coupled
+//! 1D–2D model, with exchange flows and volume accounts.
 
 #![forbid(unsafe_code)]
 
 use inundate_hydraulics::step::{Momentum, StepOptions};
 use inundate_io::coupled::{parse_coupling, simulate_coupled};
-use inundate_io::{parse_network, results_csv, simulate};
+use inundate_io::inp::{parse_inp, simulate_inp};
+use inundate_io::{parse_network_with, results_csv, simulate};
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: inundate run <network.json> [--duration S] [--dt-max S] \
-[--courant C] [--local-inertial] [--out results.csv]\n       inundate couple <coupling.json> \
+const USAGE: &str = "usage: inundate run <network.json | model.inp> [--duration S] \
+[--dt-max S] [--courant C] [--local-inertial] [--max-segment M] [--out results.csv]\n       inundate couple <coupling.json> \
 [--dt-max S] [--courant C] [--local-inertial] [--out results.csv]";
 
 struct Args {
@@ -28,6 +30,7 @@ struct Args {
     dt_max: f64,
     courant: f64,
     local_inertial: bool,
+    max_segment: Option<f64>,
     out: Option<String>,
 }
 
@@ -45,6 +48,7 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
         dt_max: 10.0,
         courant: 0.9,
         local_inertial: false,
+        max_segment: None,
         out: None,
     };
     let num = |v: Option<String>, flag: &str| -> Result<f64, String> {
@@ -58,6 +62,7 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
             "--dt-max" => a.dt_max = num(it.next(), "--dt-max")?,
             "--courant" => a.courant = num(it.next(), "--courant")?,
             "--local-inertial" => a.local_inertial = true,
+            "--max-segment" => a.max_segment = Some(num(it.next(), "--max-segment")?),
             "--out" => a.out = Some(it.next().ok_or("--out needs a path")?),
             other => return Err(format!("unknown option {other}\n{USAGE}")),
         }
@@ -106,12 +111,46 @@ in {:.6} m³, out {:.6} m³, stored {:.6} m³ (network {:.6}, surface {:.6})",
     Ok(())
 }
 
+fn run_inp(a: &Args) -> Result<(), String> {
+    let text = std::fs::read_to_string(&a.network).map_err(|e| format!("{}: {e}", a.network))?;
+    let mut im = parse_inp(&text, a.max_segment).map_err(|e| e.to_string())?;
+    for n in &im.notes {
+        eprintln!("inundate: note: {n}");
+    }
+    if a.duration.is_some() {
+        return Err("a .inp model takes its period from the file".into());
+    }
+    if a.local_inertial {
+        im.options.momentum = Momentum::LocalInertial;
+    }
+    let mut state = im.model.initial_state();
+    let dt_max = a.dt_max.min(im.routing_step_s);
+    let (csv, sum) =
+        simulate_inp(&mut im, &mut state, dt_max, a.courant).map_err(|e| e.to_string())?;
+    eprintln!(
+        "inundate: {} s in {} steps ({} Courant-limited); total |mass error| {:.3e} m³; \
+inflow {:.6} m³, outflow (outfalls and flooding) {:.6} m³",
+        im.duration_s, sum.steps, sum.courant_limited, sum.mass_error, sum.inflow, sum.outflow
+    );
+    match &a.out {
+        Some(p) => std::fs::write(p, csv).map_err(|e| format!("{p}: {e}"))?,
+        None => print!("{csv}"),
+    }
+    Ok(())
+}
+
 fn run(a: &Args) -> Result<(), String> {
     if a.coupled {
         return couple(a);
     }
+    if std::path::Path::new(&a.network)
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("inp"))
+    {
+        return run_inp(a);
+    }
     let text = std::fs::read_to_string(&a.network).map_err(|e| format!("{}: {e}", a.network))?;
-    let mut model = parse_network(&text).map_err(|e| e.to_string())?;
+    let mut model = parse_network_with(&text, a.max_segment).map_err(|e| e.to_string())?;
     let duration = a
         .duration
         .or(model.duration_s)

@@ -39,5 +39,7 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install -e ./benchmark1d2d
-      - run: scripts/score_benchmark1d2d.sh benchmark1d2d target/benchmark1d2d | tee score.log
+      # SKIP_SLOW leaves out EA Test 4 (80,000 cells, several minutes); run it locally or on
+      # a schedule.
+      - run: SKIP_SLOW=1 scripts/score_benchmark1d2d.sh benchmark1d2d target/benchmark1d2d | tee score.log
       - run: "! grep -q FAIL score.log"

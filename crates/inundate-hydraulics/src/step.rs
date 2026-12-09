@@ -42,12 +42,19 @@ pub struct Conduit {
     pub z_from: f64,
     /// Invert at the `to` end, m.
     pub z_to: f64,
+    /// A flap gate: flow only from `from` to `to`. A gated conduit whose flow would reverse
+    /// is closed for the step and the step solved again (spec 6.1).
+    pub flap_gate: bool,
 }
 
 /// Head below which an outlet's rating `c h^b` is replaced by the line through zero and
 /// `(h_r, c h_r^b)`, m (spec 6.1). It bounds the secant conductance for `b < 1`; the flow is
 /// changed only for heads under a millimetre.
 pub const OUTLET_H_REG: f64 = 1e-3;
+
+/// Head difference below which an exchange's orifice law is replaced by the line through zero,
+/// m (spec 7). It bounds the law's slope; the flow changes only for heads under a millimetre.
+pub const EXCHANGE_H_REG: f64 = 1e-3;
 
 /// A structure's discharge law (spec 6.1).
 #[derive(Debug, Clone, PartialEq)]
@@ -68,6 +75,29 @@ pub enum StructureKind {
         /// The curve.
         curve: Vec<(f64, f64)>,
     },
+    /// Two-way manhole–surface exchange (spec 7), from the manhole (`from`) to the surface
+    /// cell (`to`). With `up` and `down` the higher and lower of the two levels, the flow is
+    /// the lesser of a weir over the rim, `weir · (up − crest)^(3/2)`, and an orifice,
+    /// `orifice · (up − max(down, crest))^(1/2)`: continuous and monotone, so there is no jump
+    /// between the two laws. Coefficients include `√(2g)`: `weir = c_w P √(2g)`,
+    /// `orifice = c_o A √(2g)`.
+    Exchange {
+        /// Rim (crest) level, m.
+        crest: f64,
+        /// Weir coefficient `c_w P √(2g)`, m^(3/2)/s.
+        weir: f64,
+        /// Orifice coefficient `c_o A √(2g)`, m^(5/2)/s.
+        orifice: f64,
+    },
+}
+
+impl StructureKind {
+    /// Whether flow may only run from `from` to `to` (outlets and pumps); exchanges are
+    /// two-way.
+    #[must_use]
+    pub fn one_way(&self) -> bool {
+        !matches!(self, Self::Exchange { .. })
+    }
 }
 
 /// A structure joining `from` to `to`. Positive flow runs from `from` to `to`.
@@ -90,10 +120,21 @@ impl Structure {
     pub fn validate(&self) -> Result<(), String> {
         match &self.kind {
             StructureKind::Outlet { z_outlet, c, b } => {
-                if !(z_outlet.is_finite() && *c >= 0.0 && c.is_finite() && (0.0..=1.0).contains(b))
+                if !(z_outlet.is_finite() && *c >= 0.0 && c.is_finite() && (0.0..=3.0).contains(b))
                 {
                     return Err(format!(
-                        "outlet needs finite level, c ≥ 0 and 0 ≤ b ≤ 1: {self:?}"
+                        "outlet needs finite level, c ≥ 0 and 0 ≤ b ≤ 3: {self:?}"
+                    ));
+                }
+            }
+            StructureKind::Exchange {
+                crest,
+                weir,
+                orifice,
+            } => {
+                if !(crest.is_finite() && *weir > 0.0 && *orifice > 0.0) {
+                    return Err(format!(
+                        "exchange needs a finite crest and positive coefficients: {self:?}"
                     ));
                 }
             }
@@ -121,6 +162,58 @@ impl Structure {
         Ok(())
     }
 
+    /// The flow of an exchange in its free regime (the receiving side below the crest) with
+    /// the upstream level at `up`: the lesser of the weir and the orifice; zero for other
+    /// structures.
+    #[must_use]
+    pub fn free_flow(&self, up: f64) -> f64 {
+        let StructureKind::Exchange {
+            crest,
+            weir,
+            orifice,
+        } = self.kind
+        else {
+            return 0.0;
+        };
+        let over = up - crest;
+        if over <= 0.0 {
+            return 0.0;
+        }
+        let qo = if over >= EXCHANGE_H_REG {
+            orifice * over.sqrt()
+        } else {
+            orifice / EXCHANGE_H_REG.sqrt() * over
+        };
+        (weir * over.powf(1.5)).min(qo)
+    }
+
+    /// The slope of [`Self::free_flow`] at `up`.
+    #[must_use]
+    pub fn free_slope(&self, up: f64) -> f64 {
+        let StructureKind::Exchange {
+            crest,
+            weir,
+            orifice,
+        } = self.kind
+        else {
+            return 0.0;
+        };
+        let over = up - crest;
+        if over <= 0.0 {
+            return 0.0;
+        }
+        let (qw, dqw) = (weir * over.powf(1.5), 1.5 * weir * over.sqrt());
+        let (qo, dqo) = if over >= EXCHANGE_H_REG {
+            (orifice * over.sqrt(), 0.5 * orifice / over.sqrt())
+        } else {
+            (
+                orifice / EXCHANGE_H_REG.sqrt() * over,
+                orifice / EXCHANGE_H_REG.sqrt(),
+            )
+        };
+        if qw <= qo { dqw } else { dqo }
+    }
+
     /// The tangent linearization `Q ≈ a + k (η_from − η_to)` at the given levels: exact at
     /// those levels, with `k` the law's slope there (spec 6.1).
     #[must_use]
@@ -145,6 +238,31 @@ impl Structure {
                     (k_lin * h, k_lin)
                 };
                 (f - df * (eta_from - eta_to), df)
+            }
+            StructureKind::Exchange {
+                crest,
+                weir,
+                orifice,
+            } => {
+                let (up, down) = (eta_from.max(eta_to), eta_from.min(eta_to));
+                let sign = if eta_from >= eta_to { 1.0 } else { -1.0 };
+                let over = up - crest;
+                if over <= 0.0 {
+                    return (0.0, 0.0);
+                }
+                // Weir branch (depends on the higher level only).
+                let qw = weir * over.powf(1.5);
+                let dqw = 1.5 * weir * over.sqrt();
+                // Orifice branch on up − max(down, crest), regularized below EXCHANGE_H_REG.
+                let head = up - down.max(*crest);
+                let (qo, dqo) = if head >= EXCHANGE_H_REG {
+                    (orifice * head.sqrt(), 0.5 * orifice / head.sqrt())
+                } else {
+                    let k_lin = orifice / EXCHANGE_H_REG.sqrt();
+                    (k_lin * head, k_lin)
+                };
+                let (q, k) = if qw <= qo { (qw, dqw) } else { (qo, dqo) };
+                (sign * q - k * (eta_from - eta_to), k)
             }
             StructureKind::Pump { curve } => {
                 let rise = eta_to - eta_from;
@@ -269,6 +387,9 @@ pub struct StepReport {
     pub newton: NewtonStats,
     /// Volume that entered from fixed-head boundaries during the step, m³ (negative = left).
     pub boundary_inflow: f64,
+    /// Of that, the volume that left through fixed-head boundaries, m³ (≥ 0, link by link, so
+    /// inflow at one boundary and outflow at another are not netted).
+    pub boundary_outflow: f64,
     /// `ΣV(η^{n+1}) − ΣV(η^n) − Δt ΣP − boundary_inflow`, m³: the step's mass error.
     pub mass_error: f64,
     /// Largest advective Courant number `|u| Δt / L` over the links at time `n`.
@@ -455,8 +576,13 @@ pub fn step(
         let j = nc + s_idx;
         let (a, k) = st.linearize(lev(st.from), lev(st.to));
         // A structure's flow is set by the levels (it has no memory): its old flow is its law
-        // at the old levels. One-way: never negative.
-        let q_now = (a + k * (lev(st.from) - lev(st.to))).max(0.0);
+        // at the old levels; never negative for a one-way structure.
+        let q_lin = a + k * (lev(st.from) - lev(st.to));
+        let q_now = if st.kind.one_way() {
+            q_lin.max(0.0)
+        } else {
+            q_lin
+        };
         // Non-oscillatory weight: with stiffness z = k Δt Σ 1/A over the structure's volume
         // ends, θ = max(structure_theta, 1 − 1/z). Trapezoidal (second order) while z ≤ 2,
         // tending to fully implicit as z grows; fully implicit when an end is dry (A = 0).
@@ -506,6 +632,7 @@ pub fn step(
     Ok(StepReport {
         newton: sol.newton,
         boundary_inflow: sol.boundary_inflow,
+        boundary_outflow: sol.boundary_outflow,
         mass_error,
         max_courant,
         limited_links: sol.limited,
@@ -518,6 +645,7 @@ struct Solved {
     eta: Vec<f64>,
     q: Vec<f64>,
     boundary_inflow: f64,
+    boundary_outflow: f64,
     newton: NewtonStats,
     limited: usize,
     resolves: usize,
@@ -546,6 +674,28 @@ fn solve_links(
     let (nv, nl) = (net.volumes.len(), ends.len());
     let mut closed = vec![false; nl];
     let mut resolves = 0;
+    // Exchanges in their free regime (spec 7): the flow depends on the upstream level only.
+    // Pass A solves each as a clipped outflow of its upstream volume, exact inside the
+    // Newton solve; pass B moves the volumes pass A found, as fixed transfers, so the water
+    // arrives downstream and the step conserves mass exactly.
+    let lev_n = |e: End| match e {
+        End::Volume(i) => state.eta[i],
+        End::Head(h) => h,
+    };
+    let vol_ends = |j: usize| match ends[j] {
+        (End::Volume(f), End::Volume(t)) => Some((f, t)),
+        _ => None,
+    };
+    let mut free: Vec<Option<(bool, f64, f64)>> = (0..nl)
+        .map(|j| {
+            if (nc..nc + ns).contains(&j) && vol_ends(j).is_some() {
+                free_exchange(&net.structures[j - nc], lev_n(ends[j].0), lev_n(ends[j].1))
+            } else {
+                None
+            }
+        })
+        .collect();
+    let mut transfers: Option<Vec<(usize, f64, f64)>> = None;
     loop {
         let mut big_g = big_g.to_vec();
         let mut c = c.to_vec();
@@ -555,6 +705,24 @@ fn solve_links(
             c[j] = 0.0;
             q_old[j] = 0.0;
         }
+        let mut ends_eff = ends.to_vec();
+        for j in 0..nl {
+            let (Some((from_up, q, k)), Some((f, t))) = (free[j], vol_ends(j)) else {
+                continue;
+            };
+            if transfers.is_some() {
+                big_g[j] = 0.0;
+                c[j] = 0.0;
+                q_old[j] = 0.0;
+            } else {
+                let u = if from_up { f } else { t };
+                ends_eff[j] = (End::Volume(u), End::Head(state.eta[u]));
+                big_g[j] = q;
+                c[j] = k / (th[j] * dt);
+                q_old[j] = q;
+            }
+        }
+        let ends = &ends_eff[..];
 
         // Explicit-outflow limiter (spec 4.2): a volume cannot send away explicitly more than
         // it holds at time n plus its own inflow. Each link's explicit part (G and the old flow
@@ -563,8 +731,22 @@ fn solve_links(
         // A structure from a volume to a fixed head with k > 0 is "clipped": its new flow
         // max(0, G + k (η_from − H)) is solved exactly inside the nested Newton as a convex
         // term of its volume (spec 6.1), so only its (1 − θ) old-flow part is explicit.
+        let one_way = |j: usize| {
+            if (nc..nc + ns).contains(&j) {
+                net.structures[j - nc].kind.one_way()
+            } else if j < nc {
+                net.conduits[j].flap_gate
+            } else {
+                false
+            }
+        };
         let clipped: Vec<bool> = (0..nl)
-            .map(|j| j >= nc && c[j] > 0.0 && matches!(ends[j], (End::Volume(_), End::Head(_))))
+            .map(|j| {
+                (nc..nc + ns).contains(&j)
+                    && (one_way(j) || free[j].is_some())
+                    && c[j] > 0.0
+                    && matches!(ends[j], (End::Volume(_), End::Head(_)))
+            })
             .collect();
         let explicit_of = |j: usize, g: &[f64], q: &[f64]| {
             let implicit_part = if clipped[j] { 0.0 } else { th[j] * dt * g[j] };
@@ -606,6 +788,12 @@ fn solve_links(
         let mut b: Vec<f64> = (0..nv)
             .map(|i| net.volumes[i].volume(state.eta[i]) + dt * sources[i])
             .collect();
+        for &(j, moved, _) in transfers.iter().flatten() {
+            let ((f, t), (from_up, _, _)) = (vol_ends(j).expect("free"), free[j].expect("free"));
+            let (u, d) = if from_up { (f, t) } else { (t, f) };
+            b[u] -= moved;
+            b[d] += moved;
+        }
         let mut anchors = Vec::new();
         let mut edges = Vec::new();
         let mut extra: Vec<Vec<VolumeFn>> = vec![Vec::new(); nv];
@@ -667,6 +855,7 @@ fn solve_links(
         // New flows, and the volume exchanged with boundaries.
         let mut q_new = vec![0.0; nl];
         let mut boundary_inflow = 0.0;
+        let mut boundary_outflow = 0.0;
         for (j, &(from, to)) in ends.iter().enumerate() {
             let lev = |e: End| match e {
                 End::Volume(i) => eta[i],
@@ -677,15 +866,17 @@ fn solve_links(
                 q_new[j] = q_new[j].max(0.0);
             }
             let moved = dt * (th[j] * q_new[j] + (1.0 - th[j]) * q_old[j]);
-            match (from, to) {
-                (End::Head(_), End::Volume(_)) => boundary_inflow += moved,
-                (End::Volume(_), End::Head(_)) => boundary_inflow -= moved,
-                _ => {}
-            }
+            let entered = match (from, to) {
+                (End::Head(_), End::Volume(_)) => moved,
+                (End::Volume(_), End::Head(_)) => -moved,
+                _ => 0.0,
+            };
+            boundary_inflow += entered;
+            boundary_outflow += (-entered).max(0.0);
         }
 
-        let reversed: Vec<usize> = (nc..nc + ns)
-            .filter(|&j| !closed[j] && !clipped[j] && q_new[j] < -1e-12)
+        let reversed: Vec<usize> = (0..nc + ns)
+            .filter(|&j| one_way(j) && !closed[j] && !clipped[j] && q_new[j] < -1e-12)
             .collect();
         if !reversed.is_empty() {
             if resolves == MAX_ONE_WAY_RESOLVES {
@@ -700,15 +891,78 @@ fn solve_links(
             continue;
         }
 
+        if transfers.is_none() {
+            // A submerged exchange whose lower side fell below the crest during the step was
+            // linearized in the wrong regime: solve again with it free.
+            let mut switched = false;
+            for j in nc..nc + ns {
+                let Some((f, t)) = vol_ends(j) else { continue };
+                if free[j].is_some()
+                    || !matches!(net.structures[j - nc].kind, StructureKind::Exchange { .. })
+                {
+                    continue;
+                }
+                let st = &net.structures[j - nc];
+                if free_exchange(st, eta[f], eta[t]).is_some() {
+                    let from_up = state.eta[f] >= state.eta[t];
+                    let up = if from_up { state.eta[f] } else { state.eta[t] };
+                    let k = st.free_slope(up);
+                    if k > 0.0 {
+                        free[j] = Some((from_up, st.free_flow(up), k));
+                        switched = true;
+                    }
+                }
+            }
+            if switched && resolves < MAX_ONE_WAY_RESOLVES {
+                resolves += 1;
+                continue;
+            }
+            if free.iter().any(Option::is_some) {
+                transfers = Some(
+                    (0..nl)
+                        .filter_map(|j| {
+                            free[j].map(|(from_up, _, _)| {
+                                let moved = dt * (th[j] * q_new[j] + (1.0 - th[j]) * q_old[j]);
+                                (j, moved, if from_up { q_new[j] } else { -q_new[j] })
+                            })
+                        })
+                        .collect(),
+                );
+                continue;
+            }
+        }
+        for &(j, _, q) in transfers.iter().flatten() {
+            q_new[j] = q;
+        }
         return Ok(Solved {
             eta,
             q: q_new,
             boundary_inflow,
+            boundary_outflow,
             newton,
             limited,
             resolves,
         });
     }
+}
+
+/// The free regime of an exchange between two volumes (spec 7): with the lower level below
+/// the crest and the higher above it, the flow depends on the higher level only. Returns
+/// whether `from` is the upstream end, and the law's flow and slope at the upstream level.
+fn free_exchange(st: &Structure, l_from: f64, l_to: f64) -> Option<(bool, f64, f64)> {
+    let StructureKind::Exchange { crest, .. } = st.kind else {
+        return None;
+    };
+    let (from_up, up, down) = if l_from >= l_to {
+        (true, l_from, l_to)
+    } else {
+        (false, l_to, l_from)
+    };
+    if !(down < crest && up > crest) {
+        return None;
+    }
+    let (q, k) = (st.free_flow(up), st.free_slope(up));
+    (k > 0.0).then_some((from_up, q, k))
 }
 
 /// Free-surface width of a circular section at depth `h`; zero when dry or full.

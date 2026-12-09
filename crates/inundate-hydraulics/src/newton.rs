@@ -113,6 +113,10 @@ pub const ATOL_FLOOR: f64 = 1e-15;
 /// How far above its bed each volume's inner iteration starts, m.
 const START_ABOVE_BED: f64 = 1e-6;
 
+/// Relative offset at which the inner iteration reads the slope of `P` (just above the
+/// iterate, so at a kink it takes the right derivative).
+const SLOPE_PROBE: f64 = 1e-12;
+
 /// Relative slack when judging monotonicity, to ignore round-off.
 const MONO_SLACK: f64 = 1e-9;
 
@@ -234,6 +238,11 @@ pub fn solve(
     let mut grp_scale = vec![0.0; n];
     let mut grp_bottom = vec![f64::INFINITY; n];
     let mut grp_atol = vec![0.0; n];
+    // Every member within its own tolerance of empty: the outer test judges each volume by
+    // its own tolerance, so the group test must too (a group's summed tolerance let a cell
+    // holding 2.7e-12 m³, above its own 1e-12 m³, be emptied, and the outer iteration then
+    // could never pass; spec 5.2).
+    let mut grp_each_dry = vec![true; n];
     for &(i, w, _) in anchors {
         if w > 0.0 {
             grp_anchored[group[i]] = true;
@@ -245,12 +254,14 @@ pub fn solve(
         grp_scale[g] += b[i].abs();
         grp_atol[g] += atol[i];
         grp_bottom[g] = grp_bottom[g].min(bottom(i));
+        grp_each_dry[g] &= b[i].abs() <= atol[i];
     }
     let empty: Vec<usize> = (0..n)
         .filter(|&i| {
             let g = group[i];
             connected[i]
                 && !grp_anchored[g]
+                && grp_each_dry[g]
                 && grp_water[g].abs() <= grp_atol[g] + opts.rtol * grp_scale[g]
         })
         .collect();
@@ -349,7 +360,12 @@ pub fn solve(
             let d: Vec<f64> = (0..n)
                 .map(|i| {
                     if connected[i] {
-                        (p_slope(i, x[i]) - qm[i]).max(0.0)
+                        // The slope just above the iterate: the right derivative of P at a
+                        // kink. Any subgradient keeps the step at or above the solution
+                        // (convexity), and the right one keeps a cell that has just reached
+                        // its bed from getting a zero diagonal, which made Newton cycle on
+                        // near-dry cells (spec 5.2.1).
+                        (p_slope(i, x[i] + SLOPE_PROBE * (1.0 + x[i].abs())) - qm[i]).max(0.0)
                     } else {
                         1.0 // decoupled identity row; its residual is zero
                     }

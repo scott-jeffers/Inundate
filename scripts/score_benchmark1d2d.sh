@@ -35,3 +35,18 @@ cargo run --release -q -p inundate-mesh --example a2a001_thacker -- "$OUT/a2a001
   --refinement "$OUT/a2a001/A2A-001_dx0.1.csv" "$OUT/a2a001/A2A-001_dx0.05.csv" \
   "$OUT/a2a001/A2A-001_dx0.025.csv" "$OUT/a2a001/A2A-001_dx0.0125.csv" \
   --solver-name Inundate --solver-version "$VERSION")
+
+# Coupled 1D-2D cases.
+coupled=(
+  "A12-010 track_a/coupled_1d2d/A12-010_manhole_surcharge_onto_street"
+  "A12-011 track_a/coupled_1d2d/A12-011_flood_draining_into_pipe"
+  "A12-012 track_a/coupled_1d2d/A12-012_surcharge_and_return"
+)
+for c in "${coupled[@]}"; do
+  set -- $c
+  "$INUNDATE" couple "$BENCH/test_catalog/$2/inputs/coupling.json" --out "$OUT/$1.csv"
+  (cd "$BENCH" && PYTHONPATH=runner/python:. python3 -c \
+    "import sys; from benchmark1d2d.cli.main import main; sys.exit(main())" \
+    score "$1" --results "$OUT/$1.csv" --solver-name Inundate \
+    --solver-version "$VERSION")
+done

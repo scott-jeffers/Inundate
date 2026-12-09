@@ -8,6 +8,8 @@
 
 #![forbid(unsafe_code)]
 
+pub mod coupled;
+
 use inundate_geom::{Circular, Prismatic, VolumeFn};
 use inundate_hydraulics::newton::SolveError;
 use inundate_hydraulics::section::{critical_depth, normal_depth};
@@ -61,6 +63,9 @@ struct RawOutfall {
     #[serde(rename = "type")]
     kind: String,
     stage: Option<f64>,
+    /// A flap gate on the link into the outfall: no flow back from it.
+    #[serde(default)]
+    gated: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -118,8 +123,11 @@ struct RawPump {
 #[serde(deny_unknown_fields)]
 struct RawInflow {
     node: String,
+    /// A constant inflow, m³/s.
     #[serde(rename = "Q")]
-    q: f64,
+    q: Option<f64>,
+    /// Or a hydrograph: `[t, Q]` points, linear between them, held at the ends.
+    series: Option<Vec<[f64; 2]>>,
 }
 
 /// How an outfall sets its level.
@@ -165,8 +173,10 @@ pub struct Model {
     pub link_ids: Vec<String>,
     /// Outfalls.
     pub outfalls: Vec<Outfall>,
-    /// Constant point inflow per junction, m³/s.
+    /// Constant point inflow per node, m³/s.
     pub sources: Vec<f64>,
+    /// Hydrographs: a node and its `(t, Q)` points (added to `sources`).
+    pub hydrographs: Vec<(usize, Vec<(f64, f64)>)>,
     /// Simulation length from the file, s.
     pub duration_s: Option<f64>,
 }
@@ -203,6 +213,10 @@ impl std::error::Error for ModelError {}
 pub fn parse_network(json: &str) -> Result<Model, ModelError> {
     let raw: RawNetwork =
         serde_json::from_str(json).map_err(|e| ModelError::Parse(e.to_string()))?;
+    build_model(raw)
+}
+
+fn build_model(raw: RawNetwork) -> Result<Model, ModelError> {
     let bad = |m: String| Err(ModelError::Unsupported(m));
     if let Some(u) = &raw.units
         && !u.starts_with("SI")
@@ -282,6 +296,7 @@ pub fn parse_network(json: &str) -> Result<Model, ModelError> {
             n: c.n,
             z_from,
             z_to,
+            flap_gate: false,
         });
         link_ids.push(c.id.clone());
         link_ends.push((c.from.clone(), c.to.clone()));
@@ -356,6 +371,17 @@ pub fn parse_network(json: &str) -> Result<Model, ModelError> {
             ));
         };
         let _ = o;
+        if raw_o.gated {
+            if link < conduits.len() && at_to_end {
+                conduits[link].flap_gate = true;
+            } else if link < conduits.len() {
+                return bad(format!(
+                    "gated outfall {} must be the downstream (to) end of its conduit",
+                    raw_o.id
+                ));
+            }
+            // A structure is already one-way.
+        }
         outfalls.push(Outfall {
             id: raw_o.id.clone(),
             invert: raw_o.invert,
@@ -398,11 +424,31 @@ pub fn parse_network(json: &str) -> Result<Model, ModelError> {
         .collect();
 
     let mut sources = vec![0.0; node_ids.len()];
+    let mut hydrographs = Vec::new();
     for f in &raw.inflows {
         let &i = node_index
             .get(f.node.as_str())
             .ok_or_else(|| ModelError::Unsupported(format!("inflow at unknown node {}", f.node)))?;
-        sources[i] += f.q;
+        match (f.q, &f.series) {
+            (Some(q), None) => sources[i] += q,
+            (None, Some(pts)) => {
+                let pts: Vec<(f64, f64)> = pts.iter().map(|&[t, q]| (t, q)).collect();
+                let ordered = pts.windows(2).all(|w| w[1].0 > w[0].0);
+                if pts.is_empty() || !ordered || pts.iter().any(|p| !p.1.is_finite()) {
+                    return bad(format!(
+                        "inflow at {}: series needs points with increasing times",
+                        f.node
+                    ));
+                }
+                hydrographs.push((i, pts));
+            }
+            _ => {
+                return bad(format!(
+                    "inflow at {}: give exactly one of Q and series",
+                    f.node
+                ));
+            }
+        }
     }
     let _ = raw.report_step_s;
     Ok(Model {
@@ -418,8 +464,39 @@ pub fn parse_network(json: &str) -> Result<Model, ModelError> {
         link_ids,
         outfalls,
         sources,
+        hydrographs,
         duration_s: raw.duration_s,
     })
+}
+
+/// Mean of the piecewise-linear series `pts` (held constant beyond its ends) over
+/// `[t0, t1]`, exactly: the integral of the line, divided by the interval.
+#[must_use]
+pub fn series_mean(pts: &[(f64, f64)], t0: f64, t1: f64) -> f64 {
+    let at = |t: f64| {
+        if t <= pts[0].0 {
+            return pts[0].1;
+        }
+        for w in pts.windows(2) {
+            if t <= w[1].0 {
+                return w[0].1 + (w[1].1 - w[0].1) * (t - w[0].0) / (w[1].0 - w[0].0);
+            }
+        }
+        pts[pts.len() - 1].1
+    };
+    if t1 <= t0 {
+        return at(t0);
+    }
+    // Integrate between consecutive breakpoints inside [t0, t1] by the trapezoid rule,
+    // which is exact for a linear piece.
+    let mut cuts: Vec<f64> = vec![t0];
+    cuts.extend(pts.iter().map(|p| p.0).filter(|&t| t > t0 && t < t1));
+    cuts.push(t1);
+    let area: f64 = cuts
+        .windows(2)
+        .map(|w| 0.5 * (at(w[0]) + at(w[1])) * (w[1] - w[0]))
+        .sum();
+    area / (t1 - t0)
 }
 
 impl Model {
@@ -482,6 +559,17 @@ impl Model {
                 *ends.0 = End::Head(head);
             }
         }
+    }
+
+    /// Inflow per node averaged over `[t0, t1]`, m³/s: constant inflows plus the exact mean
+    /// of each hydrograph over the interval.
+    #[must_use]
+    pub fn sources_over(&self, t0: f64, t1: f64) -> Vec<f64> {
+        let mut s = self.sources.clone();
+        for (i, pts) in &self.hydrographs {
+            s[*i] += series_mean(pts, t0, t1);
+        }
+        s
     }
 
     /// Current level of each outfall, m.
@@ -553,7 +641,8 @@ pub fn simulate(
             sum.courant_limited += 1;
         }
         let before = state.eta.clone();
-        let r = step(&model.net, state, &model.sources, dt, opts).map_err(ModelError::Solve)?;
+        let sources = model.sources_over(sum.time, sum.time + dt);
+        let r = step(&model.net, state, &sources, dt, opts).map_err(ModelError::Solve)?;
         sum.mass_error += r.mass_error.abs();
         sum.last_change = state
             .eta

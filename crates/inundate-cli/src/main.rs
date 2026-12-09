@@ -3,18 +3,26 @@
 //! ```text
 //! inundate run <network.json> [--duration S] [--dt-max S] [--courant C]
 //!                             [--local-inertial] [--out results.csv]
+//! inundate couple <coupling.json> [--dt-max S] [--courant C] [--local-inertial]
+//!                             [--out results.csv]
 //! ```
+//!
+//! `run` writes the final state; `couple` writes every output interval of a coupled 1D–2D
+//! model, with exchange flows and volume accounts.
 
 #![forbid(unsafe_code)]
 
 use inundate_hydraulics::step::{Momentum, StepOptions};
+use inundate_io::coupled::{parse_coupling, simulate_coupled};
 use inundate_io::{parse_network, results_csv, simulate};
 use std::process::ExitCode;
 
 const USAGE: &str = "usage: inundate run <network.json> [--duration S] [--dt-max S] \
-[--courant C] [--local-inertial] [--out results.csv]";
+[--courant C] [--local-inertial] [--out results.csv]\n       inundate couple <coupling.json> \
+[--dt-max S] [--courant C] [--local-inertial] [--out results.csv]";
 
 struct Args {
+    coupled: bool,
     network: String,
     duration: Option<f64>,
     dt_max: f64,
@@ -24,11 +32,14 @@ struct Args {
 }
 
 fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
-    if it.next().as_deref() != Some("run") {
-        return Err(USAGE.into());
-    }
+    let coupled = match it.next().as_deref() {
+        Some("run") => false,
+        Some("couple") => true,
+        _ => return Err(USAGE.into()),
+    };
     let network = it.next().ok_or(USAGE)?;
     let mut a = Args {
+        coupled,
         network,
         duration: None,
         dt_max: 10.0,
@@ -54,21 +65,58 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
     Ok(a)
 }
 
-fn run(a: &Args) -> Result<(), String> {
-    let text = std::fs::read_to_string(&a.network).map_err(|e| format!("{}: {e}", a.network))?;
-    let mut model = parse_network(&text).map_err(|e| e.to_string())?;
-    let duration = a
-        .duration
-        .or(model.duration_s)
-        .ok_or("no duration in the file; pass --duration")?;
-    let opts = StepOptions {
+fn options(a: &Args) -> StepOptions {
+    StepOptions {
         momentum: if a.local_inertial {
             Momentum::LocalInertial
         } else {
             Momentum::Full
         },
         ..StepOptions::default()
-    };
+    }
+}
+
+fn couple(a: &Args) -> Result<(), String> {
+    let text = std::fs::read_to_string(&a.network).map_err(|e| format!("{}: {e}", a.network))?;
+    let mut cm = parse_coupling(&text).map_err(|e| e.to_string())?;
+    if a.duration.is_some() {
+        return Err("couple takes its duration from the file".into());
+    }
+    let mut state = cm.initial_state();
+    let (csv, sum) = simulate_coupled(&mut cm, &mut state, a.dt_max, a.courant, &options(a))
+        .map_err(|e| e.to_string())?;
+    let (network, surface) = cm.stored(&state);
+    eprintln!(
+        "inundate: {} s in {} steps ({} Courant-limited); total |mass error| {:.3e} m³; \
+in {:.6} m³, out {:.6} m³, stored {:.6} m³ (network {:.6}, surface {:.6})",
+        cm.duration_s,
+        sum.steps,
+        sum.courant_limited,
+        sum.mass_error,
+        sum.inflow,
+        sum.outflow,
+        network + surface,
+        network,
+        surface
+    );
+    match &a.out {
+        Some(p) => std::fs::write(p, csv).map_err(|e| format!("{p}: {e}"))?,
+        None => print!("{csv}"),
+    }
+    Ok(())
+}
+
+fn run(a: &Args) -> Result<(), String> {
+    if a.coupled {
+        return couple(a);
+    }
+    let text = std::fs::read_to_string(&a.network).map_err(|e| format!("{}: {e}", a.network))?;
+    let mut model = parse_network(&text).map_err(|e| e.to_string())?;
+    let duration = a
+        .duration
+        .or(model.duration_s)
+        .ok_or("no duration in the file; pass --duration")?;
+    let opts = options(a);
     let mut state = model.initial_state();
     let sum = simulate(&mut model, &mut state, duration, a.dt_max, a.courant, &opts)
         .map_err(|e| e.to_string())?;

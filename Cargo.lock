@@ -32,6 +32,7 @@ version = "0.0.1"
 dependencies = [
  "inundate-geom",
  "inundate-hydraulics",
+ "inundate-mesh",
  "serde",
  "serde_json",
 ]

@@ -59,3 +59,19 @@ done
   "import sys; from benchmark1d2d.cli.main import main; sys.exit(main())" \
   score B-EXTRAN-001 --results "$OUT/B-EXTRAN-001.csv" --solver-name Inundate \
   --solver-version "$VERSION") || true
+
+# A2A-010 (MacDonald 2D): four grids from the case's own bed, scored with convergence. The
+# case holds the outlet at 0.748 m where its exact solution has 0.74832 m, which caps the
+# observable order on fine grids (docs/results/stage2a-boundaries.md); a failure here does
+# not stop the script.
+mkdir -p "$OUT/a2a010"
+PYTHONPATH="$BENCH" python3 scripts/a2a010_inputs.py "$OUT/a2a010"
+for dx in 50.0 25.0 12.5 6.25; do
+  "$INUNDATE" couple "$OUT/a2a010/A2A-010_dx$dx.json" --out "$OUT/a2a010/A2A-010_dx$dx.csv"
+done
+(cd "$BENCH" && PYTHONPATH=runner/python:. python3 -c \
+  "import sys; from benchmark1d2d.cli.main import main; sys.exit(main())" \
+  score A2A-010 --results "$OUT/a2a010/A2A-010_dx6.25.csv" \
+  --refinement "$OUT/a2a010/A2A-010_dx50.0.csv" "$OUT/a2a010/A2A-010_dx25.0.csv" \
+  "$OUT/a2a010/A2A-010_dx12.5.csv" "$OUT/a2a010/A2A-010_dx6.25.csv" \
+  --solver-name Inundate --solver-version "$VERSION") || true

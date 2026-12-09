@@ -304,6 +304,11 @@ pub struct Face {
     pub prev: Option<usize>,
     /// The face on the far side of the `to` cell along the same axis, if any.
     pub next: Option<usize>,
+    /// Known flows across the far sides of the `from` and `to` cells where there is no face
+    /// (`prev`, `next` absent): an inflow edge's discharge, in this face's direction, m³/s.
+    /// `None` is a wall (no flow). A side beyond a fixed head continues the face's own flow
+    /// (zero gradient) whatever this says (spec 4.3).
+    pub beyond: [Option<f64>; 2],
 }
 
 /// The momentum model (spec 4.3).
@@ -552,10 +557,19 @@ pub fn step(
             // difference of cell-centre fluxes Q̄ u, with Q̄ the mean of a cell's two faces on
             // this axis and u from the upwind one. For steady flow (equal discharges) this is
             // the conduit form Q² (1/A_to − 1/A_from) / L.
-            let q_prev = f.prev.map_or(0.0, |k| state.q[nf0 + k]);
-            let q_next = f.next.map_or(0.0, |k| state.q[nf0 + k]);
-            let u_prev = f.prev.map_or(0.0, face_u);
-            let u_next = f.next.map_or(0.0, face_u);
+            // Beyond the last face: a fixed head continues this face's flow (zero gradient);
+            // a known edge inflow enters at this face's area; a wall carries nothing.
+            let beyond = |side: usize, end: End| match (end, f.beyond[side]) {
+                (End::Head(_), _) => (q, u),
+                (End::Volume(_), Some(b)) => (b, b / area),
+                (End::Volume(_), None) => (0.0, 0.0),
+            };
+            let (q_prev, u_prev) = f
+                .prev
+                .map_or_else(|| beyond(0, f.from), |k| (state.q[nf0 + k], face_u(k)));
+            let (q_next, u_next) = f
+                .next
+                .map_or_else(|| beyond(1, f.to), |k| (state.q[nf0 + k], face_u(k)));
             let qbar_from = 0.5 * (q_prev + q);
             let qbar_to = 0.5 * (q + q_next);
             let flux_from = qbar_from * if qbar_from >= 0.0 { u_prev } else { u };

@@ -71,3 +71,7 @@ EXP_B=1 EXP_C=1 target/release/inundate run network.inp --swmm5 --out results.cs
 ```
 
 For the 30 s runs, set `REPORT_STEP 0:00:30` in a copy of the file, and run EPA SWMM 5.2.4 on that copy through `swmm.toolkit.solver.swmm_run`.
+
+## Decision (owner, 2026-12-09)
+
+None of the variants is ported. The owner's aim is the strongest engine rather than the closest copy of EPA SWMM. `--swmm5` is frozen as it is in `main`, in its own module, with the differences above recorded in spec 8 as intended. The surge transition at a junction that pressurises is to be tested against an analytic or laboratory reference, not against EPA SWMM.

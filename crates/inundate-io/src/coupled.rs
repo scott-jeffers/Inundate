@@ -132,9 +132,15 @@ enum RawBoundary {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawBoundarySpec {
-    /// `unit_inflow` (needs `q`), `level` (needs `level`) or `depth` (needs `depth`).
+    /// `unit_inflow` (needs `q`), `level` (needs `level`), `depth` (needs `depth`) or
+    /// `inflow` (needs `series`, optionally `span`).
     #[serde(rename = "type")]
     kind: String,
+    /// Total inflow hydrograph `[t (s), Q (m³/s)]`, linear between points, held beyond.
+    series: Option<Vec<[f64; 2]>>,
+    /// The stretch of the edge the inflow enters through, `[from, to]` along the edge (m);
+    /// the whole edge if absent. Cells whose centres lie inside share the inflow equally.
+    span: Option<[f64; 2]>,
     /// Unit discharge into the domain, m²/s.
     q: Option<f64>,
     /// Water level held at the edge, m.
@@ -165,6 +171,10 @@ struct RawManhole {
     co: f64,
 }
 
+/// An edge inflow into one cell: the cell, its share of the hydrograph, and the hydrograph
+/// `(t, Q)` points.
+pub type CellHydrograph = (usize, f64, Vec<(f64, f64)>);
+
 /// A coupled model: a drainage [`super::Model`] whose network also holds the surface.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CoupledModel {
@@ -182,6 +192,9 @@ pub struct CoupledModel {
     pub boundary_links: Vec<usize>,
     /// Point inflow per volume, m³/s (nodes, then cells).
     pub sources: Vec<f64>,
+    /// Edge inflow hydrographs: a cell, its share of the hydrograph, and the hydrograph
+    /// `(t, Q)`.
+    pub cell_hydrographs: Vec<CellHydrograph>,
     /// Initial water level on the surface, m (dry if `None`).
     pub initial_level: Option<f64>,
     /// Initial depth above each cell's bed, m.
@@ -345,6 +358,7 @@ pub fn parse_coupling(json: &str) -> Result<CoupledModel, ModelError> {
     let mut boundary_links = Vec::new();
     let mut edge_inflow: Vec<(usize, f64)> = Vec::new();
     let mut boundary_face_along_x: Vec<bool> = Vec::new();
+    let mut cell_hydrographs: Vec<CellHydrograph> = Vec::new();
     let nxf = (nx - 1) * ny;
     let xf = |i: usize, j: usize| nf0 + j * (nx - 1) + i;
     let yf = |i: usize, j: usize| nf0 + nxf + j * nx + i;
@@ -383,6 +397,52 @@ pub fn parse_coupling(json: &str) -> Result<CoupledModel, ModelError> {
             RawBoundary::Name(n) => (n.as_str(), None, None, None),
             RawBoundary::Spec(b) => (b.kind.as_str(), b.q, b.level, b.depth),
         };
+        if let RawBoundary::Spec(b) = spec
+            && b.kind == "inflow"
+        {
+            let Some(pts) = &b.series else {
+                return bad(format!("{side} boundary: inflow needs a series"));
+            };
+            if b.q.is_some() || b.level.is_some() || b.depth.is_some() {
+                return bad(format!(
+                    "{side} boundary: inflow takes only series and span"
+                ));
+            }
+            let pts: Vec<(f64, f64)> = pts.iter().map(|&[t, q]| (t, q)).collect();
+            if pts.is_empty()
+                || !pts.windows(2).all(|w| w[1].0 > w[0].0)
+                || pts.iter().any(|p| !p.1.is_finite())
+            {
+                return bad(format!(
+                    "{side} boundary: inflow series needs points with increasing times"
+                ));
+            }
+            let (lo, hi) = b.span.map_or((f64::NEG_INFINITY, f64::INFINITY), |[a, c]| {
+                (a.min(c), a.max(c))
+            });
+            let cells: Vec<usize> = edge
+                .iter()
+                .map(|&(c, _, _)| c)
+                .filter(|&c| {
+                    let (x, y) = grid.centre(c % nx, c / nx);
+                    let a = if matches!(side, "left" | "right") {
+                        y
+                    } else {
+                        x
+                    };
+                    a > lo && a < hi
+                })
+                .collect();
+            if cells.is_empty() {
+                return bad(format!("{side} boundary: inflow span holds no cell centre"));
+            }
+            #[allow(clippy::cast_precision_loss)]
+            let share = 1.0 / cells.len() as f64;
+            for c in cells {
+                cell_hydrographs.push((c, share, pts.clone()));
+            }
+            continue;
+        }
         match (kind, q, level, depth) {
             ("wall", None, None, None) => {}
             ("normal_depth", None, None, None) => {
@@ -527,6 +587,7 @@ pub fn parse_coupling(json: &str) -> Result<CoupledModel, ModelError> {
     let initial_level = sf.initial_level;
     let initial_depth = sf.initial_depth;
     Ok(CoupledModel {
+        cell_hydrographs,
         initial_level,
         initial_depth,
         initial_cell_level,
@@ -770,6 +831,9 @@ pub fn simulate_coupled(
         for (s, &c) in sources.iter_mut().zip(&cm.sources).skip(cm.nodes) {
             *s += c;
         }
+        for (c, share, pts) in &cm.cell_hydrographs {
+            sources[cm.nodes + c] += share * super::series_mean(pts, t, t + dt);
+        }
         let r = step(&cm.model.net, state, &sources, dt, opts).map_err(|e| {
             ModelError::Unsupported(format!("step from t = {t} s, dt = {dt} s failed: {e}"))
         })?;
@@ -984,5 +1048,37 @@ mod strip_tests {
           "duration_s": 1, "output_interval_s": 1
         }"#;
         assert!(parse_coupling(json).is_err());
+    }
+}
+
+#[cfg(test)]
+mod hydrograph_tests {
+    use super::*;
+
+    /// A hydrograph entering through part of an edge: the stored volume is its exact
+    /// integral, and only the cells in the span receive it.
+    #[test]
+    fn edge_hydrograph_volume_is_exact() {
+        let json = r#"{
+          "surface": {"x0": 0.0, "x1": 100.0, "y0": 0.0, "y1": 100.0, "cell_size": 10.0,
+                      "manning_n": 0.05, "bed": {"type": "flat", "z": 0.0},
+                      "boundaries": {"left": {"type": "inflow", "span": [40.0, 60.0],
+                                              "series": [[0, 0], [60, 2], [120, 2], [180, 0]]},
+                                     "right": "wall", "top": "wall", "bottom": "wall"}},
+          "duration_s": 300, "output_interval_s": 300
+        }"#;
+        let mut cm = parse_coupling(json).expect("parses");
+        assert_eq!(cm.cell_hydrographs.len(), 2);
+        assert!(
+            cm.cell_hydrographs
+                .iter()
+                .all(|(c, share, _)| *share == 0.5 && c % 10 == 0)
+        );
+        let mut st = cm.initial_state();
+        let (_, sum) =
+            simulate_coupled(&mut cm, &mut st, 7.0, 0.9, &StepOptions::default()).expect("runs");
+        // 60 s ramp to 2, 60 s at 2, 60 s ramp down: 60 + 120 + 60 = 240 m³.
+        assert!((sum.inflow - 240.0).abs() < 1e-9, "{}", sum.inflow);
+        assert!((cm.stored(&st).1 - 240.0).abs() < 1e-8);
     }
 }

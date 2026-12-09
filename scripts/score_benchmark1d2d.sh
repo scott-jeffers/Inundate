@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Runs Inundate on the Benchmark1D2D drainage cases it supports and scores each result with
-# Benchmark1D2D's own scorer.
+# Runs Inundate on the Benchmark1D2D cases it supports, scores each result with
+# Benchmark1D2D's own scorer, and ends with the gate (scripts/check_scorecards.py), whose exit
+# status is the script's.
 #   scripts/score_benchmark1d2d.sh /path/to/benchmark1d2d [out_dir]
 set -euo pipefail
 BENCH=${1:?path to a benchmark1d2d checkout}
@@ -24,7 +25,7 @@ for c in "${cases[@]}"; do
   (cd "$BENCH" && PYTHONPATH=runner/python:. python3 -c \
     "import sys; from benchmark1d2d.cli.main import main; sys.exit(main())" \
     score "$1" --results "$OUT/$1.csv" --solver-name Inundate \
-    --solver-version "$VERSION")
+    --solver-version "$VERSION") || true
 done
 
 # A2A-001 (2D): four grids, scored with convergence.
@@ -34,7 +35,7 @@ cargo run --release -q -p inundate-mesh --example a2a001_thacker -- "$OUT/a2a001
   score A2A-001 --results "$OUT/a2a001/A2A-001_dx0.0125.csv" \
   --refinement "$OUT/a2a001/A2A-001_dx0.1.csv" "$OUT/a2a001/A2A-001_dx0.05.csv" \
   "$OUT/a2a001/A2A-001_dx0.025.csv" "$OUT/a2a001/A2A-001_dx0.0125.csv" \
-  --solver-name Inundate --solver-version "$VERSION")
+  --solver-name Inundate --solver-version "$VERSION") || true
 
 # Coupled 1D-2D cases.
 coupled=(
@@ -48,7 +49,7 @@ for c in "${coupled[@]}"; do
   (cd "$BENCH" && PYTHONPATH=runner/python:. python3 -c \
     "import sys; from benchmark1d2d.cli.main import main; sys.exit(main())" \
     score "$1" --results "$OUT/$1.csv" --solver-name Inundate \
-    --solver-version "$VERSION")
+    --solver-version "$VERSION") || true
 done
 
 # Track B: EXTRAN Example 1 against EPA SWMM 5.2.4. Not yet within the parity gate
@@ -95,3 +96,16 @@ score_grids A1F-001 40.0 20.0 10.0 5.0
 score_grids A1F-040 0.2 0.1 0.05
 score_grids A1F-043 0.2 0.1 0.05
 score_grids A1F-010 10.0 5.0 2.5 1.25
+
+# EA Test 4 (A2C-EA4): 80,000 cells for 5 hours, several minutes. Set SKIP_SLOW=1 to skip.
+if [ -z "${SKIP_SLOW:-}" ]; then
+  python3 scripts/ea4_inputs.py "$BENCH" "$OUT/ea4"
+  "$INUNDATE" couple "$OUT/ea4/A2C-EA4.json" --out "$OUT/ea4/A2C-EA4.csv"
+  (cd "$BENCH" && PYTHONPATH=runner/python:. python3 -c \
+    "import sys; from benchmark1d2d.cli.main import main; sys.exit(main())" \
+    score A2C-EA4 --results "$OUT/ea4/A2C-EA4.csv" --solver-name Inundate \
+    --solver-version "$VERSION") || true
+fi
+
+# The gate: every expected pass passed (known failures are listed in the script).
+python3 scripts/check_scorecards.py "$OUT"

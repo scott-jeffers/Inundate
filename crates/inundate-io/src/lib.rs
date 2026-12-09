@@ -15,7 +15,7 @@ use inundate_geom::{AreaCurve, Prismatic, Section, StorageVolume, VolumeFn};
 use inundate_hydraulics::newton::SolveError;
 use inundate_hydraulics::section::{critical_depth, normal_depth};
 use inundate_hydraulics::step::{
-    Conduit, End, Network, State, StepOptions, Structure, StructureKind, stable_dt, step,
+    Conduit, End, Network, State, StepOptions, Structure, StructureKind, Weir, stable_dt, step,
 };
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -50,6 +50,9 @@ struct RawNetwork {
     /// EPA SWMM orifices, from the `.inp` reader (spec 6.1).
     #[serde(skip)]
     orifices: Vec<RawOrifice>,
+    /// EPA SWMM weirs, from the `.inp` reader (spec 6.1).
+    #[serde(skip)]
+    weirs: Vec<RawWeir>,
     #[serde(default)]
     pumps: Vec<RawPump>,
     duration_s: Option<f64>,
@@ -138,6 +141,18 @@ struct RawOrifice {
     c_orif: f64,
     /// A bottom orifice's critical head, m.
     h_crit: Option<f64>,
+}
+
+/// An EPA SWMM weir (spec 6.1), in SI.
+#[derive(Debug)]
+struct RawWeir {
+    id: String,
+    from: String,
+    to: String,
+    /// Crest height above the `from` node's invert, m (≥ 0).
+    offset: f64,
+    /// The law; its crest is set when the model is built.
+    weir: Weir,
 }
 
 #[derive(Debug, Deserialize)]
@@ -522,6 +537,23 @@ fn build_model(mut raw: RawNetwork) -> Result<Model, ModelError> {
         structures.push(st);
         link_ids.push(o.id.clone());
         link_ends.push((o.from.clone(), o.to.clone()));
+    }
+    for w in &raw.weirs {
+        let (Some(z_from), Some(z_to)) = (invert_of(&w.from), invert_of(&w.to)) else {
+            return bad(format!("weir {} names an unknown node", w.id));
+        };
+        // EPA SWMM (link.c, link_validate) raises a crest below the downstream invert to it.
+        let crest = (z_from + w.offset).max(z_to);
+        let st = Structure {
+            from: end(&w.from, &w.id)?,
+            to: end(&w.to, &w.id)?,
+            kind: StructureKind::Weir(Weir { crest, ..w.weir }),
+        };
+        st.validate()
+            .map_err(|e| ModelError::Unsupported(format!("weir {}: {e}", w.id)))?;
+        structures.push(st);
+        link_ids.push(w.id.clone());
+        link_ends.push((w.from.clone(), w.to.clone()));
     }
     for p in &raw.pumps {
         let mut curve: Vec<(f64, f64)> = p.curve.iter().map(|&[h, q]| (h, q)).collect();

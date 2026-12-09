@@ -111,6 +111,151 @@ pub enum StructureKind {
         /// orifice.
         h_crit: Option<f64>,
     },
+    /// EPA SWMM weir (spec 6.1): transverse, side-flow, V-notch or trapezoidal; two-way.
+    Weir(Weir),
+}
+
+/// An EPA SWMM weir's law (spec 6.1; EPA SWMM 5.2.4 `link.c`, `weir_getInflow`,
+/// `weir_getFlow`, `weir_validate`), in SI. With `h` the head over the crest:
+/// - central section `Q₁ = c1 · max(L − 0.1 n h, 0)^m · h^p`, with `(m, p) = (1, 3/2)`, or
+///   `(0.83, 1.67)` for a side-flow weir in its forward direction;
+/// - end sections `Q₂ = c2 · h^{5/2}` (a V-notch, or a trapezoid's sloping sides).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Weir {
+    /// Crest level, m.
+    pub crest: f64,
+    /// Opening height, crest to crown, m.
+    pub height: f64,
+    /// Central-section coefficient `c1`, in SI (EPA SWMM's `C_d` converted).
+    pub c1: f64,
+    /// Crest length `L`, m.
+    pub length: f64,
+    /// Number of end contractions `n`.
+    pub end_con: f64,
+    /// A side-flow weir: `(m, p) = (0.83, 1.67)` forwards, a transverse weir backwards.
+    pub side_flow: bool,
+    /// Villemonte's exponent for the central section: 3/2, or 5/3 for a side-flow weir.
+    pub villemonte: f64,
+    /// End-section coefficient `c2`, m^(1/2)/s.
+    pub c2: f64,
+    /// Whether the weir surcharges: above its crown it becomes an equivalent orifice;
+    /// otherwise its head is capped at its height.
+    pub surcharge: bool,
+}
+
+impl Weir {
+    /// The free weir flow at head `h ≥ 0` and its slope: the sections' sum. With end
+    /// contractions the central section's flow peaks where `∂Q₁/∂h = 0`, at
+    /// `h* = p L / (0.1 n (p + m))`, and is held there (spec 6.1): EPA SWMM's formula falls
+    /// beyond it, which a monotone law cannot.
+    fn free(&self, h: f64, forward: bool) -> (f64, f64) {
+        if h <= 0.0 {
+            return (0.0, 0.0);
+        }
+        let (m, p) = if forward && self.side_flow {
+            (0.83, 1.67)
+        } else {
+            (1.0, 1.5)
+        };
+        let a = 0.1 * self.end_con;
+        let h_star = if a > 0.0 {
+            p * self.length / (a * (p + m))
+        } else {
+            f64::INFINITY
+        };
+        let he = h.min(h_star);
+        let l_eff = (self.length - a * he).max(0.0);
+        let q1 = self.c1 * l_eff.powf(m) * he.powf(p);
+        let dq1 = if h < h_star && l_eff > 0.0 {
+            self.c1
+                * (p * l_eff.powf(m) * he.powf(p - 1.0) - a * m * l_eff.powf(m - 1.0) * he.powf(p))
+        } else {
+            0.0
+        };
+        let q2 = self.c2 * h.powf(2.5);
+        (q1 + q2, dq1 + 2.5 * q2 / h)
+    }
+
+    /// The equivalent orifice coefficient of a surcharged weir, EPA SWMM's `cSurcharge`: the
+    /// free flow at the crown over `√(height/2)`.
+    fn c_surcharge(&self) -> f64 {
+        self.free(self.height, true).0 / (self.height / 2.0).sqrt()
+    }
+
+    /// The law without the regularization near equal levels: `(Q, ∂Q/∂up, ∂Q/∂down)`.
+    fn raw(&self, up: f64, down: f64, forward: bool) -> (f64, f64, f64) {
+        let u = up - self.crest;
+        if u <= 0.0 {
+            return (0.0, 0.0, 0.0);
+        }
+        let (h, dh) = if self.surcharge || u < self.height {
+            (u, 1.0)
+        } else {
+            (self.height, 0.0)
+        };
+        // Sections, each with its own Villemonte exponent when `down` is above the crest.
+        let (q_all, dq_all) = self.free(h, forward);
+        let q2 = if h > 0.0 { self.c2 * h.powf(2.5) } else { 0.0 };
+        let dq2 = if h > 0.0 { 2.5 * q2 / h } else { 0.0 };
+        let (q1, dq1) = (q_all - q2, dq_all - dq2);
+        let w = down - self.crest;
+        let factor = |pw: f64| -> (f64, f64) {
+            if w <= 0.0 {
+                return (1.0, 0.0);
+            }
+            let r = w / u;
+            let s = r.powf(pw);
+            if s >= 1.0 {
+                return (0.0, 0.0);
+            }
+            let f = (1.0 - s).powf(VILLEMONTE.1);
+            let df_dr = -VILLEMONTE.1 * pw * r.powf(pw - 1.0) * (1.0 - s).powf(VILLEMONTE.1 - 1.0);
+            (f, df_dr)
+        };
+        let (f1, df1) = factor(self.villemonte);
+        let (f2, df2) = factor(2.5);
+        let r_u = if w > 0.0 { -w / (u * u) } else { 0.0 };
+        let r_w = if w > 0.0 { 1.0 / u } else { 0.0 };
+        let weir = (
+            q1 * f1 + q2 * f2,
+            (dq1 * f1 + dq2 * f2) * dh + (q1 * df1 + q2 * df2) * r_u,
+            (q1 * df1 + q2 * df2) * r_w,
+        );
+        if !(self.surcharge && u >= self.height) {
+            return weir;
+        }
+        // Surcharged: the equivalent orifice on the head over the higher of mid-opening and
+        // `down`; the lesser of it and the weir, continued, as for orifices (spec 6.1).
+        let mid = self.crest + self.height / 2.0;
+        let (head, dh_dd) = if down > mid {
+            (up - down, -1.0)
+        } else {
+            (up - mid, 0.0)
+        };
+        let c_s = self.c_surcharge();
+        let orifice = if head <= 0.0 {
+            (0.0, 0.0, 0.0)
+        } else if head >= ORIFICE_H_REG {
+            let q = c_s * head.sqrt();
+            (q, 0.5 * q / head, 0.5 * q / head * dh_dd)
+        } else {
+            let k = c_s / ORIFICE_H_REG.sqrt();
+            (k * head, k, k * dh_dd)
+        };
+        if weir.0 < orifice.0 { weir } else { orifice }
+    }
+
+    /// The law with the regularization of spec 6.1 near equal levels: `(Q, ∂Q/∂up,
+    /// ∂Q/∂down)` for flow from `up` to `down`, `forward` when that is `from` to `to`.
+    fn law(&self, up: f64, down: f64, forward: bool) -> (f64, f64, f64) {
+        let diff = up - down;
+        if down > self.crest && diff < ORIFICE_H_REG {
+            let (q, du, dd) = self.raw(up, up - ORIFICE_H_REG, forward);
+            let r = diff / ORIFICE_H_REG;
+            return (q * r, (du + dd) * r + q / ORIFICE_H_REG, -q / ORIFICE_H_REG);
+        }
+        self.raw(up, down, forward)
+    }
 }
 
 impl StructureKind {
@@ -118,7 +263,10 @@ impl StructureKind {
     /// two-way.
     #[must_use]
     pub fn one_way(&self) -> bool {
-        !matches!(self, Self::Exchange { .. } | Self::Orifice { .. })
+        !matches!(
+            self,
+            Self::Exchange { .. } | Self::Orifice { .. } | Self::Weir(_)
+        )
     }
 }
 
@@ -282,6 +430,24 @@ positive critical head: {self:?}"
                     ));
                 }
             }
+            StructureKind::Weir(w) => {
+                let finite_pos = |x: f64| x.is_finite() && x >= 0.0;
+                if !(w.crest.is_finite()
+                    && w.height.is_finite()
+                    && w.height > 0.0
+                    && finite_pos(w.c1)
+                    && finite_pos(w.length)
+                    && finite_pos(w.end_con)
+                    && finite_pos(w.c2)
+                    && w.c1 * w.length + w.c2 > 0.0
+                    && [1.5, 5.0 / 3.0, 2.5].contains(&w.villemonte))
+                {
+                    return Err(format!(
+                        "weir needs a finite crest, a positive height, non-negative \
+coefficients with some flow, and a Villemonte exponent of 3/2, 5/3 or 5/2: {self:?}"
+                    ));
+                }
+            }
             StructureKind::Pump { curve } => {
                 if curve.is_empty() {
                     return Err("pump curve is empty".into());
@@ -315,17 +481,22 @@ positive critical head: {self:?}"
             StructureKind::Exchange { crest, .. } | StructureKind::Orifice { crest, .. } => {
                 Some(crest)
             }
+            StructureKind::Weir(w) => Some(w.crest),
             StructureKind::Pump { .. } => None,
         }
     }
 
     /// The flow in the free regime (the receiving side at or below the control level) with
-    /// the upstream level at `up`: an outlet's regularized rating, or the lesser of an
-    /// exchange's weir and orifice; zero for a pump.
+    /// the upstream level at `up`: an outlet's regularized rating, the lesser of an
+    /// exchange's weir and orifice, an orifice's or weir's law; zero for a pump. `forward` is
+    /// whether `up` is the `from` end (a side-flow weir's law depends on the direction).
     #[must_use]
-    pub fn free_flow(&self, up: f64) -> f64 {
+    pub fn free_flow(&self, up: f64, forward: bool) -> f64 {
         if let StructureKind::Outlet { z_outlet, c, b } = self.kind {
             return outlet_rating(up - z_outlet, c, b).0;
+        }
+        if let StructureKind::Weir(w) = self.kind {
+            return w.law(up, w.crest, forward).0;
         }
         if let StructureKind::Orifice {
             crest,
@@ -356,11 +527,14 @@ positive critical head: {self:?}"
         (weir * over.powf(1.5)).min(qo)
     }
 
-    /// The slope of [`Self::free_flow`] at `up`.
+    /// The slope of [`Self::free_flow`] at `up`, in the direction `forward`.
     #[must_use]
-    pub fn free_slope(&self, up: f64) -> f64 {
+    pub fn free_slope(&self, up: f64, forward: bool) -> f64 {
         if let StructureKind::Outlet { z_outlet, c, b } = self.kind {
             return outlet_rating(up - z_outlet, c, b).1;
+        }
+        if let StructureKind::Weir(w) = self.kind {
+            return w.law(up, w.crest, forward).1;
         }
         if let StructureKind::Orifice {
             crest,
@@ -454,6 +628,14 @@ positive critical head: {self:?}"
                 // Free (the lower side at or below the crest): the law depends on `up` alone.
                 // Submerged: the symmetric link's single slope is the mean of the two (spec 6.1).
                 let k = if down <= crest { du } else { 0.5 * (du - dd) };
+                (sign * q - k * (eta_from - eta_to), k)
+            }
+            StructureKind::Weir(w) => {
+                let forward = eta_from >= eta_to;
+                let (up, down) = (eta_from.max(eta_to), eta_from.min(eta_to));
+                let sign = if forward { 1.0 } else { -1.0 };
+                let (q, du, dd) = w.law(up, down, forward);
+                let k = if down <= w.crest { du } else { 0.5 * (du - dd) };
                 (sign * q - k * (eta_from - eta_to), k)
             }
             StructureKind::Pump { curve } => {
@@ -1431,9 +1613,9 @@ fn solve_links(
                         // during the step, so the tangent was in the wrong regime.
                         let from_up = st.kind.one_way() || state.eta[f] >= state.eta[t];
                         let up = if from_up { state.eta[f] } else { state.eta[t] };
-                        let k = st.free_slope(up);
+                        let k = st.free_slope(up, from_up);
                         if k > 0.0 {
-                            let q = st.free_flow(up);
+                            let q = st.free_flow(up, from_up);
                             regime[j] = Regime::Free {
                                 from_up,
                                 q0: q,
@@ -1504,7 +1686,9 @@ fn outlet_rating(h: f64, c: f64, b: f64) -> (f64, f64) {
 /// flow and slope at the upstream level.
 fn free_regime(st: &Structure, l_from: f64, l_to: f64) -> Option<(bool, f64, f64)> {
     let (from_up, up) = match st.kind {
-        StructureKind::Exchange { crest, .. } | StructureKind::Orifice { crest, .. } => {
+        StructureKind::Exchange { crest, .. }
+        | StructureKind::Orifice { crest, .. }
+        | StructureKind::Weir(Weir { crest, .. }) => {
             let (from_up, up, down) = if l_from >= l_to {
                 (true, l_from, l_to)
             } else {
@@ -1523,7 +1707,7 @@ fn free_regime(st: &Structure, l_from: f64, l_to: f64) -> Option<(bool, f64, f64
         }
         StructureKind::Pump { .. } => return None,
     };
-    let (q, k) = (st.free_flow(up), st.free_slope(up));
+    let (q, k) = (st.free_flow(up, from_up), st.free_slope(up, from_up));
     (k > 0.0).then_some((from_up, q, k))
 }
 

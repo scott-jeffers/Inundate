@@ -307,7 +307,7 @@ A12-011's 3.1 mm is the weir's tail, not an error. With `dh/dt = −a h^{3/2}`, 
 - **Open channels** are closed at their full depth, as EPA SWMM treats a full conduit: area and volume stop growing, and the convex split is that of Section 5.2.1 with `p` the running maximum of the top width.
 - **Flooding** (`ALLOW_PONDING NO`): water above a junction's rim (full depth plus surcharge depth; a zero full depth means the highest connecting crown, as in SWMM) leaves the system through a clipped outflow of conductance 10³ m²/s, solved exactly. A flooding junction sits within millimetres of its rim.
 - **`INERTIAL_DAMPING`:** `PARTIAL` (default) and `NONE` are honoured for conduits.
-- **Conduit splitting** (`--max-segment M`): conduits longer than `M` become equal segments with interior volumes that have no shaft (Section 3.1). The default is one link per conduit.
+- **Conduit splitting** (`--max-segment M`, default 150 m): conduits longer than `M` become equal segments with interior volumes that have no shaft (Section 3.1). The run lists the split as a note. `--max-segment none` keeps one link per conduit.
 
 **Measured (B-EXTRAN-001, `docs/results/stage1b-extran.md`): not yet within the 1 % parity gate.** One link per long steep conduit, with link areas at the mean end depth, oscillates at steady inflow and admits a second, surcharged state; segments of 150 m or less remove both. With segments, the remaining differences are SWMM's numerical diffusion (single-link fronts arrive early, recessions tail late), which refinement cannot match. The open decisions are listed in the results file.
 
@@ -384,7 +384,7 @@ Speed and accuracy figures in any document come only from recorded runs: commit,
 The owner delegated these decisions. The recommended option was adopted in each case, and any of them can be reopened by a spec change.
 
 1. **Default momentum model:** full momentum with the conservative advection of Section 4.3, option 1. Local inertial and diffusion wave are options.
-2. **Conduit segmentation:** one segment per conduit by default (SWMM's layout). Splitting long conduits is an option.
+2. **Conduit segmentation:** conduits longer than 150 m are split into equal segments by default (`--max-segment`, owner decision 2026-12-09, issue #13). One link per conduit, SWMM's layout, is `--max-segment none`. It was the default until the EXTRAN runs showed that one link per long, steep conduit, with mean-depth areas, oscillates at steady inflow and admits a second, surcharged state. Segments of 150 m or less removed both (`docs/results/stage1b-extran.md`). A SWMM compatibility mode for parity runs (one link per conduit, with SWMM's rules) is planned (Section 8).
 3. **Units:** SI internally. SWMM's US units are converted when input is read and output written.
 4. **GPU backend:** deferred to Stage 2. Stage 1 is CPU only.
 5. **Rust and platforms:** the latest stable Rust (1.97 at adoption), edition 2024. CI on Linux, Windows and macOS.

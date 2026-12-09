@@ -56,3 +56,14 @@ Decided once per step, the limit switches on and off from step to step; with ful
 - Decide in the spec how a SWMM conduit is discretized by default: one link (SWMM's layout, needed for parity) or segments (needed for accuracy). Finding 1 says one link per long conduit is not safe with mean-depth areas; the options are an upwind-weighted area near the crown, or splitting by default.
 - Model `NORMAL_FLOW_LIMITED` as SWMM defines it, behind the option, for parity runs.
 - Make conduit advection upwind (or always damp it above Froude 1) so `NONE` cannot destabilize a run.
+
+## Default since issue #13: conduits split at 150 m
+
+The command line now splits conduits longer than 150 m by default (spec 12.2), and `--max-segment none` restores one link per conduit. The run prints the split as a note: on EXTRAN, 9 conduits become 63 segments. Scored on benchmark1d2d `f6151cf`, the file as is (`NONE`):
+
+| Run | Worst node peak depth | Worst link volume |
+| :--- | :--- | :--- |
+| default (150 m segments) | +55.2 % | −12.2 % |
+| `--max-segment none` (previous default) | +155.6 % | −59.1 % |
+
+Both match the table above. The case still fails the 1 % gate, for the reasons recorded there.

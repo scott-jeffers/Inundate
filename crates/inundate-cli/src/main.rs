@@ -2,10 +2,13 @@
 //!
 //! ```text
 //! inundate run <network.json | model.inp> [--duration S] [--dt-max S] [--courant C]
-//!                             [--local-inertial] [--max-segment M] [--out results.csv]
+//!                             [--local-inertial] [--max-segment M|none] [--out results.csv]
 //! inundate couple <coupling.json> [--dt-max S] [--courant C] [--local-inertial]
 //!                             [--out results.csv]
 //! ```
+//!
+//! `--max-segment` (default 150 m) splits longer conduits into equal segments (spec 3.1);
+//! `--max-segment none` keeps one link per conduit, SWMM's layout.
 //!
 //! `run` writes the final state of a `network.json`, or every report step of an EPA SWMM 5
 //! `.inp` file (in the file's units); `couple` writes every output interval of a coupled
@@ -16,11 +19,11 @@
 use inundate_hydraulics::step::{Momentum, StepOptions};
 use inundate_io::coupled::{parse_coupling, simulate_coupled};
 use inundate_io::inp::{parse_inp, simulate_inp};
-use inundate_io::{parse_network_with, results_csv, simulate};
+use inundate_io::{DEFAULT_MAX_SEGMENT_M, parse_network_with, results_csv, simulate};
 use std::process::ExitCode;
 
 const USAGE: &str = "usage: inundate run <network.json | model.inp> [--duration S] \
-[--dt-max S] [--courant C] [--local-inertial] [--max-segment M] [--out results.csv]\n       inundate couple <coupling.json> \
+[--dt-max S] [--courant C] [--local-inertial] [--max-segment M|none] [--out results.csv]\n       inundate couple <coupling.json> \
 [--dt-max S] [--courant C] [--local-inertial] [--out results.csv]";
 
 struct Args {
@@ -48,7 +51,7 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
         dt_max: 10.0,
         courant: 0.9,
         local_inertial: false,
-        max_segment: None,
+        max_segment: Some(DEFAULT_MAX_SEGMENT_M),
         out: None,
     };
     let num = |v: Option<String>, flag: &str| -> Result<f64, String> {
@@ -62,7 +65,14 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
             "--dt-max" => a.dt_max = num(it.next(), "--dt-max")?,
             "--courant" => a.courant = num(it.next(), "--courant")?,
             "--local-inertial" => a.local_inertial = true,
-            "--max-segment" => a.max_segment = Some(num(it.next(), "--max-segment")?),
+            "--max-segment" => {
+                let v = it.next();
+                a.max_segment = if v.as_deref() == Some("none") {
+                    None
+                } else {
+                    Some(num(v, "--max-segment")?)
+                };
+            }
             "--out" => a.out = Some(it.next().ok_or("--out needs a path")?),
             other => return Err(format!("unknown option {other}\n{USAGE}")),
         }
@@ -179,5 +189,30 @@ fn main() -> ExitCode {
             eprintln!("{e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(v: &[&str]) -> Args {
+        parse_args(v.iter().map(|s| (*s).to_string())).expect("arguments")
+    }
+
+    #[test]
+    fn conduits_are_split_by_default() {
+        assert_eq!(
+            args(&["run", "m.inp"]).max_segment,
+            Some(DEFAULT_MAX_SEGMENT_M)
+        );
+        assert_eq!(
+            args(&["run", "m.inp", "--max-segment", "75"]).max_segment,
+            Some(75.0)
+        );
+        assert_eq!(
+            args(&["run", "m.inp", "--max-segment", "none"]).max_segment,
+            None
+        );
     }
 }

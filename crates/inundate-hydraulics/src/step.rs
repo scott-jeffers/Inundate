@@ -11,6 +11,7 @@
 //! `n`. These choices were measured on Benchmark1D2D A1D-005; see spec 4.3.
 
 use crate::newton::{Edge, NewtonOptions, NewtonStats, SolveError, solve};
+use crate::section::critical_depth;
 use inundate_geom::{Pixels, Prismatic, Section, VolumeFn};
 
 /// Standard gravity, m/s² (the value Benchmark1D2D's references use).
@@ -562,14 +563,33 @@ pub fn step(
         c[j] = g * area / (k.length * denom);
         let mut adv = 0.0;
         if opts.momentum == Momentum::Full {
-            let (af, at) = (k.section.area(h_from), k.section.area(h_to));
             let sigma = if opts.conduit_damping {
                 inertial_damping(u, area, k.section.top_width(h), g)
             } else {
                 1.0
             };
-            if af > 0.0 && at > 0.0 && sigma > 0.0 {
-                adv = sigma * dt * q * q * (1.0 / at - 1.0 / af) / k.length;
+            if sigma > 0.0 && q != 0.0 {
+                // An end shallower than the flow's critical depth passes it at critical depth
+                // (a free overfall or inlet control): the momentum flux there is at most
+                // Q²/A_c. Without this floor, Q²/A grows without bound as an end's depth goes
+                // to zero, and can hold a conduit's flow out of a nearly dry node (spec 4.3).
+                // As in EPA SWMM 5's UP_CRITICAL and DN_CRITICAL ends (dwflow.c, public
+                // domain), which it applies only where the conduit is offset.
+                let mut a_crit = None;
+                let mut end_area = |h: f64| {
+                    let a = k.section.area(h.max(0.0));
+                    if q * q * k.section.top_width(h.max(0.0)) >= g * a * a * a {
+                        *a_crit.get_or_insert_with(|| {
+                            k.section.area(critical_depth(&k.section, q.abs(), g))
+                        })
+                    } else {
+                        a
+                    }
+                };
+                let (af, at) = (end_area(h_from), end_area(h_to));
+                if af > 0.0 && at > 0.0 {
+                    adv = sigma * dt * q * q * (1.0 / at - 1.0 / af) / k.length;
+                }
             }
         }
         big_g[j] = (q - adv - g * dt * (1.0 - theta) * area / k.length * (eta_t - eta_f)) / denom;

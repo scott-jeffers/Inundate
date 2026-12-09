@@ -597,3 +597,48 @@ fn a1d005_backwater_through_manholes() {
         assert!((q - qin).abs() < 1e-8, "flow {q}");
     }
 }
+
+/// A conduit's advection at a nearly dry end (spec 4.3). A large storage, 1 mm deep, is
+/// joined by a pipe to a fixed head 0.3 m above its floor. Backflow must fill it: an end below
+/// critical depth passes the flow at critical depth. With `Q²/A` at the raw 1 mm depth, the
+/// momentum flux held the flow out of the storage, uphill into the head, and the storage
+/// stayed dry (found on an EPA SWMM deck with a 75 m² unit).
+#[test]
+fn backflow_fills_a_nearly_dry_storage() {
+    let (head, z_out) = (0.3048, -0.3048);
+    let net = Network {
+        volumes: vec![VolumeFn::Prismatic(Prismatic::new(0.0, 75.0))],
+        conduits: vec![Conduit {
+            from: End::Volume(0),
+            to: End::Head(head),
+            section: Section::circular(0.4572),
+            length: 122.0,
+            n: 0.013,
+            z_from: 0.0,
+            z_to: z_out,
+            flap_gate: false,
+        }],
+        structures: Vec::new(),
+        faces: Vec::new(),
+    };
+    let mut s = State {
+        eta: vec![0.001],
+        q: vec![0.0],
+        face_area: Vec::new(),
+    };
+    let opts = StepOptions::default();
+    let mut highest = 0.0_f64;
+    for _ in 0..360 {
+        let below = s.eta[0] < head;
+        step(&net, &mut s, &[0.0], 5.0, &opts).expect("steps");
+        // While the storage is below the head, flow out of it would run uphill. Once it is
+        // above, the inertia of the pipe's flow may carry it on (a U-tube swing).
+        if below && highest < head {
+            assert!(s.q[0] <= 0.0, "flow out of the storage, uphill: {}", s.q[0]);
+        }
+        highest = highest.max(s.eta[0]);
+    }
+    // It reached the head, and after 30 minutes it is within 5 cm of it.
+    assert!(highest >= head, "highest storage level {highest}");
+    assert!((s.eta[0] - head).abs() < 0.05, "storage level {}", s.eta[0]);
+}

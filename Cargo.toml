@@ -1,0 +1,26 @@
+[workspace]
+resolver = "3"
+members = ["crates/inundate-testkit", "crates/inundate-geom", "crates/inundate-linalg", "crates/inundate-hydraulics", "crates/inundate-mesh", "crates/inundate-io", "crates/inundate-cli"]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+rust-version = "1.97"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/scott-jeffers/Inundate"
+authors = ["Scott Jeffers and the Inundate contributors"]
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+float_cmp = "allow"
+needless_range_loop = "allow"
+
+[profile.release]
+overflow-checks = true
+debug-assertions = false
+
+[profile.test]
+opt-level = 2

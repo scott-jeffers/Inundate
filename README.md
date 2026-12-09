@@ -2,7 +2,16 @@
 
 **An open, fast, verified engine for urban drainage and flood modelling: pipe networks (1D) and overland flow (2D) solved together.**
 
-> **Status: design stage.** There is no engine code yet. The design spec is being written and reviewed first. Nothing here is ready for engineering use.
+> **Status: Stage 1a under review.** The hydraulic core exists:
+> - volume functions and the nested Newton water-level solver;
+> - a semi-implicit time step for pipe networks, with circular conduits, prismatic storage units, power-law outlets and head–flow pumps;
+> - a reader for Benchmark1D2D drainage networks.
+>
+> - **2D:** a first 2D model on Cartesian grids with subgrid terrain.
+>
+> On Benchmark1D2D's own scorer ([results](docs/results/stage1a-benchmark1d2d.md)) it passes all five drainage cases (A1D-001 to A1D-005) and the 2D Thacker bowl (A2A-001), including the convergence-order test.
+>
+> Not built yet: other cross-sections, weirs and orifices, 1D–2D coupling, 2D input files and boundaries, hydrology and SWMM `.inp` input. **Nothing here is ready for engineering use.**
 
 ## Aims
 
@@ -21,6 +30,14 @@
 | 2 | 2D subgrid surface flow, solved together with the network. Gate: Benchmark1D2D 2D and coupled cases. |
 | 3 | Hydrology ported from EPA SWMM 5 (runoff, infiltration, groundwater, LID). Gate: parity tests. |
 | 4 | Water quality, controls, Python bindings, tooling. |
+
+## Try it
+
+```bash
+cargo test --workspace                       # unit, property and benchmark tests
+cargo run --release -p inundate-cli -- run path/to/network.json --out results.csv
+scripts/score_benchmark1d2d.sh /path/to/benchmark1d2d   # score with Benchmark1D2D's scorer
+```
 
 ## Licence
 

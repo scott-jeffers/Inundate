@@ -45,6 +45,15 @@ Unknowns sit on a staggered arrangement:
 
 Each link `j` joins two volumes `l(j)` and `r(j)`. This is SWMM's link–node layout for the network, and the Arakawa C-grid for 2D, written as one graph.
 
+**Conduit storage with one segment per conduit.** With no interior volume, a conduit's water is held by its two end junctions. Each end's volume function includes the conduit's own volume function over half its length, measured from the conduit's invert at that end. This matches EPA SWMM, which gives each node half the surface area of every connected conduit. It also keeps every junction's volume function a sum of functions that already have the convex split of Section 5.2.1.
+
+**Link flow area (Stage 1a, measured).** A link is dry when its upwind end is dry. Otherwise its flow area and hydraulic radius at time `n` are taken at the mean of its two end depths, each end's level above that end's invert. Uniform and fully surcharged flow come out exact either way (Benchmark1D2D A1D-001 to 1e-6 m, A1D-002 to 1e-7 m). The choice was settled on A1D-005, the gradually varied backwater case: its worst manhole depth error against the reference was
+
+| Flow area from | Without advection | With advection (Section 4.3) |
+| :--- | :--- | :--- |
+| upwind end depth | 24.35 mm | 7.87 mm |
+| **mean of end depths** | 17.44 mm | **0.30 mm** |
+
 ### 3.2 Subgrid geometry
 
 Each volume has a **volume function** `V_i(η)`. Each link has a **wet cross-section** `A_j(η)` and a hydraulic radius.
@@ -52,6 +61,13 @@ Each volume has a **volume function** `V_i(η)`. Each link has a **wet cross-sec
 - **For 2D cells,** both are computed from a fine terrain grid (pixels) inside a coarser computational cell: `V_i(η) = Σ_pixels max(0, η − z_p) · a_p`. Face areas are computed from the pixels along the face, with the conveyance treatment of Volp et al. (2013). See Casulli (2009), Casulli & Stelling (2011) and Casulli (2019).
 - **Speed and fidelity.** Coarse cells keep the solve small, while the pixels keep the terrain detail in storage and conveyance.
 - **Shape of the 2D volume function.** For a 2D cell, `V_i` is piecewise linear, non-decreasing and convex.
+
+**Stage 2a implementation (Cartesian).** `inundate-mesh` builds a grid of square cells of side `dx`, each with `sub × sub` pixels sampled from a bed function at their centres.
+- **Faces:** each face between neighbours has `sub` pixel segments of width `dx/sub`. A segment's level is the higher of the two pixels that meet across it, so a ridge narrower than a cell still blocks flow.
+- **Flow area:** a face's flow area is taken at the higher of its two cells' levels (as in Bates et al.'s local inertial scheme). The face is dry when its upwind cell's level does not reach it.
+- **Edges:** the domain edge is a wall.
+
+Unstructured meshes, DEM input and boundary conditions on the 2D domain come later.
 
 ### 3.3 Conduit geometry and pressurization
 
@@ -80,6 +96,20 @@ With `θ ∈ [1/2, 1]`, the momentum equation of link `j` is advanced as
 - `G_j^n` collects the explicit terms (advection, and the `(1 − θ)` part of the gradient), divided by `1 + Δt γ_j^n`.
 - Friction is implicit through the factor `1 + Δt γ`, so it never makes the step unstable.
 - Wetted areas are taken at time level `n`; a dry face has `c_j = 0`.
+- A face that is dry at time `n` carries no flow in the step, explicit part included. Its old flow is treated as zero, the same at both ends, so mass is still conserved. A volume isolated by dry faces then receives no explicit flux.
+- **Choice of `θ` (Stage 1a finding).** Before the explicit-outflow limiter of Section 4.2 existed, `θ < 1` failed under wetting and drying. The explicit `(1 − θ) Q^n` part could demand water that a drying volume no longer held. The implicit part then pulled that volume's level far below its bed and drove large spurious flows, while mass stayed conserved, so a mass check did not reveal it. The `theta_sweep` test (seed 4242, 200 random networks of 300 steps each, local inertial) measured, without the limiter:
+
+  | `θ` | max step 60 s: failures, levels > 100 m below bed, max \|Q\| | max step 600 s |
+  | :--- | :--- | :--- |
+  | 0.5 | 2, 109, 17 442 m³/s | 3, 94, 75 101 m³/s |
+  | 0.55 | 0, 31, 10 564 m³/s | 0, 3, 5 219 m³/s |
+  | 0.6 | 0, 3, 544 m³/s | 0, 0, 0.83 m³/s |
+  | 0.75 | 1, 1, 642 m³/s | 0, 0, 0.83 m³/s |
+  | 1 | 0, 0, 0.83 m³/s | 0, 0, 0.83 m³/s |
+
+  With the limiter, the same sweep has **no failures and no levels below the bed** for every `θ` from 0.5 to 1, for both momentum models (full momentum under its Courant limit). Run it with `cargo test --release -p inundate-hydraulics --test step -- --ignored --nocapture`. The largest flows are now 0.83 to 1.8 m³/s, except one full-momentum run at `θ = 1` with 7.95 m³/s. That is plausibly a real transient: the networks start with up to 4.5 m of head difference across 1.5 m pipes.
+
+  **`θ = 1` remains the only value accepted without the research flag.** Admitting `θ < 1` is a review decision for Stage 1b, now backed by this evidence rather than blocked by a known failure.
 
 ### 4.2 The system for the water levels
 
@@ -96,11 +126,24 @@ Substituting the momentum update gives one **mildly nonlinear system**:
   - Properties: symmetric, positive semi-definite, with non-positive off-diagonals (a Stieltjes matrix). Each fixed-head boundary makes it positive definite on its connected component.
 - **Mass conservation:** because `V` is evaluated exactly, the solution conserves mass to the tolerance of the nonlinear solve (Section 5). That tolerance is reported every step.
 
+#### Explicit-outflow limiter
+
+Every explicit part of a link's flux, `θ Δt G_j + (1 − θ) Δt Q_j^n`, is checked against the volume it leaves. If a volume's explicit outflows add up to more than it holds at time `n` (plus its own inflow over the step), each of those outflows is scaled by `available / outflow`. The scaled flux is used at both ends of the link and in the new discharge, so mass is conserved exactly. This removes the failure behind the `θ < 1` and advection blow-ups described in Sections 4.1 and 4.3: an explicit term can no longer ask a volume for water it does not have. Each step reports how many links were limited.
+
 ### 4.3 Advection and the model hierarchy
 
 `G_j^n` is explicit. There are three options, all in the same framework:
 
-1. **Full momentum, conservative upwind.** Uses the momentum-conservative scheme of Stelling & Duinmeijer (2003), which gives correct jump conditions in rapidly varied flow (hydraulic jumps, bores). Its Courant limit is on flow velocity only, `|u| Δt / Δx ≤ 1`, not on wave celerity.
+1. **Full momentum.**
+   - **Target:** the momentum-conservative scheme of Stelling & Duinmeijer (2003), which gives correct jump conditions in rapidly varied flow (hydraulic jumps, bores). Its Courant limit is on flow velocity only, `|u| Δt / Δx ≤ 1`, not on wave celerity.
+   - **Stage 1a implements a simpler conservative form for conduits:** `Δt σ (Q²/A_to − Q²/A_from) / L`, with the end areas at time `n`. The factor `σ` is EPA SWMM's partial inertial damping (Rossman 2017): 1 for `Fr ≤ 1/2`, `2 (1 − Fr)` up to `Fr = 1`, and 0 above.
+   - **Test results:** with the explicit-outflow limiter, this form passes the random-network tests and gives 0.30 mm on A1D-005.
+   - **What it does not do:** it does not resolve hydraulic jumps; damping simply removes advection in supercritical flow. Replacing it with Stelling & Duinmeijer is Stage 1b work, gated on the Bélanger and SWASHES cases.
+   - **Without the limiter,** this advection blew up on one random network, with flows reaching 10⁸ m³/s. Damping alone did not prevent it.
+   - **2D faces (Stage 2a)** use the momentum-conservative upwind form along the face normal. A face's advection is the difference of the cell-centre fluxes `Q̄ u` of its two cells, where `Q̄` is the mean of the cell's two faces on that axis and `u` is the velocity of the upwind one. For steady flow this reduces to the conduit form.
+     - **Damping:** faces at `Fr ≥ 1`, which include the thin films at a moving shoreline, carry no advection, feed no velocity to their neighbours, and do not limit the time step.
+     - **Cross terms:** the cross terms (`∂(qv)/∂y` for x-faces) are not yet included.
+   - **Why 2D needs advection (measured).** The local-inertial model drops `∂(h u²)/∂x`. In Thacker's bowl the velocity is uniform, so `u ∂u/∂x` vanishes but `∂(h u²)/∂x = u² ∂h/∂x` does not. Without it, the depth error stayed at 0.1 mm on every grid and time step: a model error of order `Fr²`, which would fail Benchmark1D2D's convergence-order test. With it, the error converges at first order (below).
 2. **Local inertial.** No advection term, so there is no advective limit.
 3. **Diffusion wave.** No inertia: `Q` follows from the gradient and friction alone. This is HEC-RAS's default 2D model.
 
@@ -108,7 +151,10 @@ The default is a review decision (Section 12).
 
 ### 4.4 Time-step control
 
-The user sets the maximum step. The engine reduces it only when an explicit constraint binds: the advective Courant number under option 1, or a control-rule or structure event. Every reduction is logged with its cause.
+The user sets the maximum step. The engine reduces it only when an explicit constraint binds: the advective Courant number under option 1, or a control-rule or structure event. Every reduction is logged with its cause. Stage 1a implements the Courant part:
+- `stable_dt` gives the largest step that keeps every wet link at or under a chosen Courant number.
+- `advance` steps over an interval with it and counts the reduced steps.
+- A single step that would exceed Courant number 1 under full momentum is refused, not taken.
 
 ## 5. Solvers
 
@@ -131,7 +177,12 @@ The user sets the maximum step. The engine reduces it only when an explicit cons
   - the outer and inner iterations converge monotonically;
   - every volume stays non-negative, `V_i(η_i) ≥ 0`, and continuity holds exactly. So no volume is drained below empty, and no depth clipping is needed. (A dry volume's `η` may sit below its bed; its depth is `0`.)
 - **Where the textbook guarantees can fail:** Inundate's code must meet those hypotheses exactly, so any departure is a spec change. A known trap, found in related work, is a volume function that returns a non-zero slope below the bed. That breaks finite termination while monotone convergence still holds.
-- **Tolerance and reporting:** the stopping test is on the volume residual, in m³. The per-step mass error is reported in the run summary.
+- **Tolerance and reporting:** the stopping test is on each volume's residual, in m³. It is at most `atol_level · A_i + rtol · scale_i + 10⁻¹⁵ m³`, where:
+  - `A_i` is the volume's full plan area;
+  - `atol_level` is 10⁻¹² m;
+  - `scale_i` is the size of the residual's terms, including the rounding from representing levels (`rtol = 10⁻¹²`).
+
+  A fixed absolute tolerance in m³ was tried first. It let a 12.5 mm cell drift 6 μm per step and spoiled Thacker's convergence on the finest grid. The per-step mass error is reported in the run summary.
 
 #### 5.2.1 The iteration as implemented
 
@@ -141,7 +192,7 @@ This is written from the method as understood here. Checking it line by line aga
    - Open terrain and prismatic storage: `Q_i = 0`.
    - A closed conduit: `p_i` is the running maximum of the top width (times length), and `q_i = p_i − V_i'`.
 2. **Outer iteration (`m`).** `Q` is replaced by its tangent at `η^m`. Because `Q` is convex, the tangent lies below `Q`, so the linearized volume function lies at or above `V`. Each outer solution is therefore at or below the true solution, and the outer iterates increase monotonically. The first outer iterate starts from each volume's lowest point, where `q = 0`.
-3. **Inner iteration (`k`).** Newton's method on `P(η) − Q(η^m) − q(η^m)(η − η^m) + T η = b`, which is convex in `η`. Each step solves the symmetric system `(diag(p(η^{m,k}) − q(η^m)) + T) η^{m,k+1} = right-hand side`. After the first step the iterates lie at or above the outer solution and decrease monotonically. For piecewise-linear volume functions, such as subgrid pixels, Newton's method terminates in finitely many steps in exact arithmetic.
+3. **Inner iteration (`k`).** Starting from `max(η^m, starting level)`, where the starting level is normally the previous time level, Newton's method is applied to `P(η) − Q(η^m) − q(η^m)(η − η^m) + T η = b`, which is convex in `η`. Each step solves the symmetric system `(diag(p(η^{m,k}) − q(η^m)) + T) η^{m,k+1} = right-hand side`. After the first step the iterates lie at or above the outer solution and decrease monotonically. For piecewise-linear volume functions, such as subgrid pixels, Newton's method terminates in finitely many steps in exact arithmetic.
 4. **Isolated volumes.** A volume with no conducting link in the step (all `c_j = 0`) is solved on its own as the scalar equation `V_i(η_i) = b_i`. If `b_i = 0`, its level is left unchanged.
 5. **Singular systems.** These are prevented by the condition of Section 3.4, which the input checker enforces. The solver reports, rather than hides, a singular or non-convergent system.
 
@@ -157,7 +208,50 @@ Weirs, orifices, outlets, pumps and gates are links. Each is linearized at the s
 - **Pumps:** linearized on their curve. Curve types follow SWMM's types 1 to 5.
 - **Control rules:** evaluated between steps, as in SWMM. Their effect starts on the next step.
 
-The exact linearization of every structure type is a Stage 1 sub-spec, checked against EPA SWMM's formulas.
+### 6.1 Structure links (Stage 1b sub-spec, first part)
+
+A structure link from volume `l` to `r` (a volume or a fixed head) has an algebraic law `Q = f(η_l, η_r)`; it holds no momentum of its own. Each step uses the law's **tangent at time `n`**,
+
+    Q ≈ a + k (η_l − η_r),    k = the law's slope ≥ 0,  exact at the time-n levels
+
+in a **linearly implicit trapezoidal** update:
+- the volume moved over the step is `Δt (θ_j Q^{n+1} + (1 − θ_j) Q^n)`;
+- `Q^n` is the law at the time-`n` levels (a structure has no memory);
+- `Q^{n+1} = Q^n + k Δ(η_l − η_r)`.
+
+The weight is non-oscillatory: `θ_j = max(1/2, 1 − 1/z)`, with stiffness `z = k Δt (1/A_l + 1/A_r)` and `A` the storage slope of each volume end. A dry end makes `z` infinite and `θ_j = 1`. The scheme is trapezoidal, second order, while `z ≤ 2`, and tends to fully implicit as `z` grows. The trapezoidal factor `(1 − z/2)/(1 + z/2)` would turn negative, oscillating, for `z > 2`.
+
+**One-way flow.**
+- **To a fixed head:** a structure discharging to a fixed head is **clipped**, with `Q^{n+1} = max(0, Q^n + k Δη_l)`. This is convex and non-decreasing in `η_l`, so it is solved exactly inside the nested Newton. It is added to that volume's function as `θ_j Δt k · max(0, η_l − level)`, which keeps the solver's hypotheses intact. A draining tank therefore empties exactly, and never overshoots into reverse flow.
+- **Between two volumes:** a structure whose new flow comes out negative is closed, and the step is solved again (at most 8 times, reported per step).
+
+**Outlet with a power-law rating** `Q = C h^b`, `0 ≤ b ≤ 1`:
+- The head `h` is measured above the control level `z* = max(z_outlet, η_r^n)`, with `z_outlet` the upstream invert plus the outlet's offset.
+- If the downstream level controls (submerged), the law acts on the head difference.
+- The rating is regularized below `h_r = 1 mm` by the line through zero and `(h_r, C h_r^b)`. This bounds the slope `C b h^{b−1}`, which is unbounded at `h = 0` for `b < 1`, and changes the flow only for heads under a millimetre.
+- The outlet carries no reverse flow.
+
+**Pump with a head–flow curve** (SWMM type 3):
+- The curve is given as points `(H_i, Q_i)`, with `Q` not increasing in `H`, interpolated linearly and clipped at the ends.
+- Its tangent on the segment containing the time-`n` head rise is the segment itself, so the update is exact while the operating point stays on that segment.
+
+**Storage units:** prismatic storage (constant plan area) is read in Stage 1b. Functional and tabular curves come later.
+
+**Outfalls joined by a structure:** a fixed outfall holds its stage. Free and normal outfalls sit at their invert, because there is no conduit section to set a normal or critical depth from.
+
+**Evidence and rejected alternatives**, all measured on a tank draining through `Q = 0.5 h^b` (A = 100 m², h0 = 2 m, 300 s, exact solution known) and on 100 random networks of storages, outlets and pumps:
+
+| Approach | Result |
+| :--- | :--- |
+| Secant conductance `C h^{b−1}` at time `n`, fully implicit | first order, 3.6 cm at 10 s steps (gate 5 mm); unbounded `k` as `h → 0` let a 0.4 m³ residual pass the tolerance |
+| Secant, iterated to the new level (Picard), relaxed | many random networks never settled: cycling between curve segments and open/closed |
+| Exact law, trapezoidal, iterated | exact for `b = 1/2`, but a stiff tank (1 m², large outlet, 60 s steps) stayed full forever |
+| Tangent, trapezoidal, closing reversed outlets | the stiff tank again stayed full: the tangent overshot, the outlet was closed every step |
+| **Tangent, linearly implicit trapezoidal, stiffness weight, clipped outflow solved exactly** | **second order (error ratio 4.0 per halving for b = 0.5, 0.7, 1); A1D-003 within 0.16 mm at 10 s steps; the stiff tank empties in one step; every random network conservative** |
+
+Moving every structure law into the nonlinear solve, not only those that discharge to a fixed head, is the remaining improvement. It would remove the close-and-re-solve rule.
+
+Weirs, orifices, gates and the remaining pump types follow in Stage 1b, each checked against EPA SWMM's formulas.
 
 ## 7. 1D–2D coupling
 

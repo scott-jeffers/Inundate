@@ -291,3 +291,131 @@ fn random_networks_with_structures_conserve_mass() {
         }
     }
 }
+
+fn exchange(crest: f64) -> StructureKind {
+    StructureKind::Exchange {
+        crest,
+        weir: 0.5 * 1.884_956 * (2.0 * 9.806_65_f64).sqrt(),
+        orifice: 0.6 * 0.282_743 * (2.0 * 9.806_65_f64).sqrt(),
+    }
+}
+
+/// The exchange law (spec 7) is antisymmetric, zero with both levels at or below the crest,
+/// non-decreasing in the `from` level, continuous where it switches between weir and orifice,
+/// and its tangent matches a central difference in the higher level away from the switch.
+#[test]
+fn exchange_law_is_antisymmetric_monotone_and_continuous() {
+    let st = |a: f64, b: f64| Structure {
+        from: End::Head(a),
+        to: End::Head(b),
+        kind: exchange(1.0),
+    };
+    assert!(st(0.0, 0.0).validate().is_ok());
+    let q = |a: f64, b: f64| {
+        let (c0, k) = st(a, b).linearize(a, b);
+        c0 + k * (a - b)
+    };
+    let mut rng = Rng::new(17);
+    for _ in 0..20_000 {
+        let a = rng.range(0.5, 1.6);
+        let b = rng.range(0.5, 1.6);
+        assert!((q(a, b) + q(b, a)).abs() <= 1e-14, "antisymmetric at {a} {b}");
+        if a <= 1.0 && b <= 1.0 {
+            assert_eq!(q(a, b), 0.0);
+        }
+        let da = 1e-7;
+        assert!(q(a + da, b) >= q(a, b) - 1e-15, "monotone at {a} {b}");
+        // Continuity: a small move changes the flow by a small amount (no jump).
+        assert!((q(a + da, b) - q(a, b)).abs() < 1e-3, "continuous at {a} {b}");
+        let (_, k) = st(a, b).linearize(a, b);
+        // The tangent is the slope with respect to the higher level (the conductance is
+        // symmetric in the solver's matrix, spec 7).
+        let fd = if a >= b {
+            (q(a + 1e-8, b) - q(a - 1e-8, b)) / 2e-8
+        } else {
+            -(q(a, b + 1e-8) - q(a, b - 1e-8)) / 2e-8
+        };
+        if (fd - k).abs() > 1e-4 * k.max(1.0) {
+            // Only allowed at the weir/orifice switch or the crest.
+            let up = a.max(b);
+            let down = a.min(b);
+            let p = 0.5 * 1.884_956 * (2.0 * 9.806_65_f64).sqrt();
+            let o = 0.6 * 0.282_743 * (2.0 * 9.806_65_f64).sqrt();
+            let gap = p * (up - 1.0).powf(1.5) - o * (up - down.max(1.0)).sqrt();
+            assert!(
+                gap.abs() < 1e-5 || (up - 1.0).abs() < 1e-6 || (up - down.max(1.0)) < 2e-3,
+                "tangent {k} vs difference {fd} at {a} {b}"
+            );
+        }
+    }
+}
+
+/// Two tanks joined by an exchange settle at a common level, in either direction, with mass
+/// conserved to round-off.
+#[test]
+fn exchange_equalizes_two_tanks_both_ways() {
+    for (h0, h1) in [(2.0, 1.2), (1.1, 1.9)] {
+        let net = Network {
+            volumes: vec![
+                VolumeFn::Prismatic(Prismatic::new(0.0, 4.0)),
+                VolumeFn::Prismatic(Prismatic::new(0.0, 9.0)),
+            ],
+            conduits: Vec::new(),
+            structures: vec![Structure {
+                from: End::Volume(0),
+                to: End::Volume(1),
+                kind: exchange(1.0),
+            }],
+            faces: Vec::new(),
+        };
+        let mut s = State {
+            eta: vec![h0, h1],
+            q: vec![0.0],
+        };
+        let v0 = 4.0 * h0 + 9.0 * h1;
+        for _ in 0..2000 {
+            step(&net, &mut s, &[0.0, 0.0], 1.0, &StepOptions::default()).expect("steps");
+        }
+        let v = 4.0 * s.eta[0] + 9.0 * s.eta[1];
+        assert!((v - v0).abs() < 1e-9 * v0, "mass {v} vs {v0}");
+        assert!((s.eta[0] - s.eta[1]).abs() < 1e-6, "levels {:?}", s.eta);
+    }
+}
+
+/// A flap-gated conduit passes flow forwards and none backwards.
+#[test]
+fn flap_gate_blocks_reverse_flow() {
+    for (gate, h_from, h_to) in [(true, 1.0, 2.0), (true, 2.0, 1.0), (false, 1.0, 2.0)] {
+        let net = Network {
+            volumes: vec![
+                VolumeFn::Prismatic(Prismatic::new(0.0, 50.0)),
+                VolumeFn::Prismatic(Prismatic::new(0.0, 50.0)),
+            ],
+            conduits: vec![Conduit {
+                from: End::Volume(0),
+                to: End::Volume(1),
+                d: 0.5,
+                length: 10.0,
+                n: 0.013,
+                z_from: 0.0,
+                z_to: 0.0,
+                flap_gate: gate,
+            }],
+            structures: Vec::new(),
+            faces: Vec::new(),
+        };
+        let mut s = State {
+            eta: vec![h_from, h_to],
+            q: vec![0.0],
+        };
+        for _ in 0..50 {
+            step(&net, &mut s, &[0.0, 0.0], 1.0, &StepOptions::default()).expect("steps");
+        }
+        if gate && h_to > h_from {
+            assert_eq!(s.q[0], 0.0);
+            assert_eq!(s.eta, vec![h_from, h_to]);
+        } else {
+            assert!(s.eta[0] != h_from, "flow should move water: {:?}", s.eta);
+        }
+    }
+}

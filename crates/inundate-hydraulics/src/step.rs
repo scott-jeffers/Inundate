@@ -42,12 +42,19 @@ pub struct Conduit {
     pub z_from: f64,
     /// Invert at the `to` end, m.
     pub z_to: f64,
+    /// A flap gate: flow only from `from` to `to`. A gated conduit whose flow would reverse
+    /// is closed for the step and the step solved again (spec 6.1).
+    pub flap_gate: bool,
 }
 
 /// Head below which an outlet's rating `c h^b` is replaced by the line through zero and
 /// `(h_r, c h_r^b)`, m (spec 6.1). It bounds the secant conductance for `b < 1`; the flow is
 /// changed only for heads under a millimetre.
 pub const OUTLET_H_REG: f64 = 1e-3;
+
+/// Head difference below which an exchange's orifice law is replaced by the line through zero,
+/// m (spec 7). It bounds the law's slope; the flow changes only for heads under a millimetre.
+pub const EXCHANGE_H_REG: f64 = 1e-3;
 
 /// A structure's discharge law (spec 6.1).
 #[derive(Debug, Clone, PartialEq)]
@@ -68,6 +75,29 @@ pub enum StructureKind {
         /// The curve.
         curve: Vec<(f64, f64)>,
     },
+    /// Two-way manhole–surface exchange (spec 7), from the manhole (`from`) to the surface
+    /// cell (`to`). With `up` and `down` the higher and lower of the two levels, the flow is
+    /// the lesser of a weir over the rim, `weir · (up − crest)^(3/2)`, and an orifice,
+    /// `orifice · (up − max(down, crest))^(1/2)`: continuous and monotone, so there is no jump
+    /// between the two laws. Coefficients include `√(2g)`: `weir = c_w P √(2g)`,
+    /// `orifice = c_o A √(2g)`.
+    Exchange {
+        /// Rim (crest) level, m.
+        crest: f64,
+        /// Weir coefficient `c_w P √(2g)`, m^(3/2)/s.
+        weir: f64,
+        /// Orifice coefficient `c_o A √(2g)`, m^(5/2)/s.
+        orifice: f64,
+    },
+}
+
+impl StructureKind {
+    /// Whether flow may only run from `from` to `to` (outlets and pumps); exchanges are
+    /// two-way.
+    #[must_use]
+    pub fn one_way(&self) -> bool {
+        !matches!(self, Self::Exchange { .. })
+    }
 }
 
 /// A structure joining `from` to `to`. Positive flow runs from `from` to `to`.
@@ -95,6 +125,11 @@ impl Structure {
                     return Err(format!(
                         "outlet needs finite level, c ≥ 0 and 0 ≤ b ≤ 1: {self:?}"
                     ));
+                }
+            }
+            StructureKind::Exchange { crest, weir, orifice } => {
+                if !(crest.is_finite() && *weir > 0.0 && *orifice > 0.0) {
+                    return Err(format!("exchange needs a finite crest and positive coefficients: {self:?}"));
                 }
             }
             StructureKind::Pump { curve } => {
@@ -145,6 +180,27 @@ impl Structure {
                     (k_lin * h, k_lin)
                 };
                 (f - df * (eta_from - eta_to), df)
+            }
+            StructureKind::Exchange { crest, weir, orifice } => {
+                let (up, down) = (eta_from.max(eta_to), eta_from.min(eta_to));
+                let sign = if eta_from >= eta_to { 1.0 } else { -1.0 };
+                let over = up - crest;
+                if over <= 0.0 {
+                    return (0.0, 0.0);
+                }
+                // Weir branch (depends on the higher level only).
+                let qw = weir * over.powf(1.5);
+                let dqw = 1.5 * weir * over.sqrt();
+                // Orifice branch on up − max(down, crest), regularized below EXCHANGE_H_REG.
+                let head = up - down.max(*crest);
+                let (qo, dqo) = if head >= EXCHANGE_H_REG {
+                    (orifice * head.sqrt(), 0.5 * orifice / head.sqrt())
+                } else {
+                    let k_lin = orifice / EXCHANGE_H_REG.sqrt();
+                    (k_lin * head, k_lin)
+                };
+                let (q, k) = if qw <= qo { (qw, dqw) } else { (qo, dqo) };
+                (sign * q - k * (eta_from - eta_to), k)
             }
             StructureKind::Pump { curve } => {
                 let rise = eta_to - eta_from;
@@ -455,8 +511,9 @@ pub fn step(
         let j = nc + s_idx;
         let (a, k) = st.linearize(lev(st.from), lev(st.to));
         // A structure's flow is set by the levels (it has no memory): its old flow is its law
-        // at the old levels. One-way: never negative.
-        let q_now = (a + k * (lev(st.from) - lev(st.to))).max(0.0);
+        // at the old levels; never negative for a one-way structure.
+        let q_lin = a + k * (lev(st.from) - lev(st.to));
+        let q_now = if st.kind.one_way() { q_lin.max(0.0) } else { q_lin };
         // Non-oscillatory weight: with stiffness z = k Δt Σ 1/A over the structure's volume
         // ends, θ = max(structure_theta, 1 − 1/z). Trapezoidal (second order) while z ≤ 2,
         // tending to fully implicit as z grows; fully implicit when an end is dry (A = 0).
@@ -563,8 +620,22 @@ fn solve_links(
         // A structure from a volume to a fixed head with k > 0 is "clipped": its new flow
         // max(0, G + k (η_from − H)) is solved exactly inside the nested Newton as a convex
         // term of its volume (spec 6.1), so only its (1 − θ) old-flow part is explicit.
+        let one_way = |j: usize| {
+            if (nc..nc + ns).contains(&j) {
+                net.structures[j - nc].kind.one_way()
+            } else if j < nc {
+                net.conduits[j].flap_gate
+            } else {
+                false
+            }
+        };
         let clipped: Vec<bool> = (0..nl)
-            .map(|j| j >= nc && c[j] > 0.0 && matches!(ends[j], (End::Volume(_), End::Head(_))))
+            .map(|j| {
+                (nc..nc + ns).contains(&j)
+                    && one_way(j)
+                    && c[j] > 0.0
+                    && matches!(ends[j], (End::Volume(_), End::Head(_)))
+            })
             .collect();
         let explicit_of = |j: usize, g: &[f64], q: &[f64]| {
             let implicit_part = if clipped[j] { 0.0 } else { th[j] * dt * g[j] };
@@ -684,8 +755,8 @@ fn solve_links(
             }
         }
 
-        let reversed: Vec<usize> = (nc..nc + ns)
-            .filter(|&j| !closed[j] && !clipped[j] && q_new[j] < -1e-12)
+        let reversed: Vec<usize> = (0..nc + ns)
+            .filter(|&j| one_way(j) && !closed[j] && !clipped[j] && q_new[j] < -1e-12)
             .collect();
         if !reversed.is_empty() {
             if resolves == MAX_ONE_WAY_RESOLVES {

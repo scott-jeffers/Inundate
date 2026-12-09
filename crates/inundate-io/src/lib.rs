@@ -281,8 +281,7 @@ pub fn parse_network(json: &str) -> Result<Model, ModelError> {
             length: c.length,
             n: c.n,
             z_from,
-            z_to,
-        });
+            z_to, flap_gate: false });
         link_ids.push(c.id.clone());
         link_ends.push((c.from.clone(), c.to.clone()));
     }

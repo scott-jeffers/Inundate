@@ -1031,6 +1031,20 @@ pub struct StepOptions {
     /// wet face, `h` its hydraulic depth (spec 4.4). Not needed for stability; for rapidly
     /// varied flow and refinement studies at a fixed Courant number.
     pub wave_courant: Option<f64>,
+    /// EPA SWMM's `NORMAL_FLOW_LIMITED` for conduits, in the SWMM 5 compatibility mode only
+    /// (spec 8). `None`: no limit (the default engine).
+    pub normal_flow_limit: Option<NormalFlowLimit>,
+}
+
+/// EPA SWMM's tests for limiting a conduit to its normal flow (`NORMAL_FLOW_LIMITED`; spec 8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NormalFlowLimit {
+    /// The water surface slopes less than the conduit (upstream depth below downstream).
+    Slope,
+    /// The upstream end is at or above Froude 1.
+    Froude,
+    /// Either test.
+    Both,
 }
 
 /// The advection scheme of 2D faces (spec 4.3).
@@ -1064,6 +1078,57 @@ fn face_velocity(state: &State, nf0: usize, k: usize, area: f64) -> f64 {
     if a > 0.0 { state.q[nf0 + k] / a } else { 0.0 }
 }
 
+/// EPA SWMM 5's normal flow limit for a conduit (`dwflow.c`, `checkNormalFlow`; public
+/// domain; spec 8): `Some((Q_N, dQ_N/dh₁))` when the conduit, flowing forwards at `q_dyn`, is
+/// to carry its normal flow at the upstream depth `h_from` instead.
+fn normal_flow_limit(
+    k: &Conduit,
+    rule: NormalFlowLimit,
+    q_dyn: f64,
+    h_from: f64,
+    h_to: f64,
+    g: f64,
+) -> Option<(f64, f64)> {
+    let full = k.section.depth();
+    if q_dyn <= 0.0 || h_from <= 0.0 || h_from >= full {
+        return None;
+    }
+    let outfall = matches!(k.from, End::Head(_)) || matches!(k.to, End::Head(_));
+    let slope_test = matches!(rule, NormalFlowLimit::Slope | NormalFlowLimit::Both) || outfall;
+    let mut check = slope_test && h_from < h_to;
+    if !check
+        && matches!(rule, NormalFlowLimit::Froude | NormalFlowLimit::Both)
+        && !outfall
+        && h_to > 0.0
+    {
+        // SWMM's link_getFroude: v / √(g · A/T) at the upstream depth.
+        let (a1, t1) = (k.section.area(h_from), k.section.top_width(h_from));
+        check = t1 > 0.0 && (q_dyn / a1) / (g * a1 / t1).sqrt() >= 1.0;
+    }
+    if !check {
+        return None;
+    }
+    let s0 = ((k.z_from - k.z_to) / k.length).abs();
+    let q_norm = |h: f64| {
+        let a = k.section.area(h);
+        let p = k.section.perimeter(h);
+        if a > 0.0 && p > 0.0 {
+            s0.sqrt() / k.n * a * (a / p).powf(2.0 / 3.0)
+        } else {
+            0.0
+        }
+    };
+    let q_n = q_norm(h_from);
+    if q_n >= q_dyn {
+        return None;
+    }
+    let dh = 1e-6 * full;
+    let lo = (h_from - dh).max(0.0);
+    let hi = (h_from + dh).min(full);
+    let dq_n = ((q_norm(hi) - q_norm(lo)) / (hi - lo)).max(0.0);
+    Some((q_n, dq_n))
+}
+
 /// Whether a wet face with this area, wet width and velocity carries advection.
 fn face_advects(scheme: FaceAdvection, u: f64, area: f64, width: f64, g: f64) -> bool {
     area > 0.0
@@ -1084,6 +1149,7 @@ impl Default for StepOptions {
             g: STANDARD_GRAVITY,
             face_advection: FaceAdvection::StellingDuinmeijer,
             wave_courant: None,
+            normal_flow_limit: None,
             newton: NewtonOptions::default(),
         }
     }
@@ -1268,6 +1334,16 @@ pub fn step(
             }
         }
         big_g[j] = (q - adv - g * dt * (1.0 - theta) * area / k.length * (eta_t - eta_f)) / denom;
+        if let Some(rule) = opts.normal_flow_limit {
+            // EPA SWMM 5's normal flow limit (dwflow.c, checkNormalFlow; public domain),
+            // decided at time n against the dynamic flow at time-n levels (spec 8).
+            let q_dyn = big_g[j] - theta * dt * c[j] * (eta_t - eta_f);
+            if let Some((q_n, dq_n)) = normal_flow_limit(k, rule, q_dyn, h_from, h_to, g) {
+                th[j] = 1.0;
+                big_g[j] = q_n - dq_n * (eta_f - eta_t);
+                c[j] = dq_n / dt;
+            }
+        }
     }
     for st in &net.structures {
         st.validate().map_err(SolveError::BadInput)?;

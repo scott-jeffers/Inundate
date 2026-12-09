@@ -78,3 +78,15 @@ Both match the table above. The case still fails the 1 % gate, for the reasons r
 | `--max-segment none` | +27.3 % (81309) | −5.9 % (8040) |
 
 Finding 4 (unbounded advection at the free outfall) is resolved. The case still fails the 1 % gate.
+
+## SWMM 5 compatibility mode: `NORMAL_FLOW_LIMITED` (`--swmm5`)
+
+`--swmm5` keeps one link per conduit and applies the file's `NORMAL_FLOW_LIMITED` (`BOTH` here) as EPA SWMM 5's `checkNormalFlow` does (spec 8). The default engine is unchanged: its gate outputs are bitwise identical with and without this change. Same file and scorer, on top of the critical-depth floor:
+
+| Run | Worst node peak depth | Worst link volume |
+| :--- | :--- | :--- |
+| `--max-segment none` (one link, no normal flow limit) | +27.3 % (81309) | −5.9 % (8040) |
+| **`--swmm5`** (one link, `NORMAL_FLOW_LIMITED BOTH`) | **+17.0 % (81009)** | **+2.9 % (1602)** |
+| `--swmm5` without the critical-depth floor | +157.3 % (16009) | −7.1 % (1630) |
+
+The normal flow limit and the critical-depth floor are both needed: either one alone leaves EXTRAN far off. Finding 3 above (the upstream junction 81009) is now the worst node. The case still fails the 1 % gate. The next SWMM rules in the plan (spec 8) are its momentum terms, then its end conditions.

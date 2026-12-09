@@ -3,13 +3,15 @@
 //! ```text
 //! inundate run <network.json | model.inp> [--duration S] [--dt-max S] [--courant C]
 //!                             [--local-inertial] [--damped-advection] [--wave-courant C] [--theta T]
-//!                             [--max-segment M|none] [--out results.csv]
+//!                             [--max-segment M|none] [--swmm5] [--out results.csv]
 //! inundate couple <coupling.json> [--dt-max S] [--courant C] [--local-inertial]
 //!                             [--damped-advection] [--wave-courant C] [--theta T] [--out results.csv]
 //! ```
 //!
 //! `--max-segment` (default 150 m) splits longer conduits into equal segments (spec 3.1);
-//! `--max-segment none` keeps one link per conduit, SWMM's layout.
+//! `--max-segment none` keeps one link per conduit, SWMM's layout. `--swmm5` is the SWMM 5
+//! compatibility mode for parity runs of a `.inp` file (spec 8): one link per conduit and the
+//! file's `NORMAL_FLOW_LIMITED`.
 //!
 //! `run` writes the final state of a `network.json`, or every report step of an EPA SWMM 5
 //! `.inp` file (in the file's units); `couple` writes every output interval of a coupled
@@ -24,7 +26,7 @@ use inundate_io::{DEFAULT_MAX_SEGMENT_M, parse_network_with, results_csv, simula
 use std::process::ExitCode;
 
 const USAGE: &str = "usage: inundate run <network.json | model.inp> [--duration S] \
-[--dt-max S] [--courant C] [--local-inertial] [--damped-advection] [--wave-courant C] [--theta T] [--max-segment M|none] [--out results.csv]\n       inundate couple <coupling.json> \
+[--dt-max S] [--courant C] [--local-inertial] [--damped-advection] [--wave-courant C] [--theta T] [--max-segment M|none] [--swmm5] [--out results.csv]\n       inundate couple <coupling.json> \
 [--dt-max S] [--courant C] [--local-inertial] [--damped-advection] [--wave-courant C] [--theta T] [--out results.csv]";
 
 struct Args {
@@ -34,6 +36,7 @@ struct Args {
     dt_max: f64,
     courant: f64,
     local_inertial: bool,
+    swmm5: bool,
     damped: bool,
     wave_courant: Option<f64>,
     theta: f64,
@@ -55,6 +58,7 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
         dt_max: 10.0,
         courant: 0.9,
         local_inertial: false,
+        swmm5: false,
         damped: false,
         wave_courant: None,
         theta: 1.0,
@@ -76,6 +80,7 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
             // The default since spec 4.3 adopted it; still accepted.
             "--stelling-duinmeijer" => a.damped = false,
             "--wave-courant" => a.wave_courant = Some(num(it.next(), "--wave-courant")?),
+            "--swmm5" => a.swmm5 = true,
             "--theta" => a.theta = num(it.next(), "--theta")?,
             "--max-segment" => {
                 let v = it.next();
@@ -142,7 +147,15 @@ in {:.6} m³, out {:.6} m³, stored {:.6} m³ (network {:.6}, surface {:.6})",
 
 fn run_inp(a: &Args) -> Result<(), String> {
     let text = std::fs::read_to_string(&a.network).map_err(|e| format!("{}: {e}", a.network))?;
-    let mut im = parse_inp(&text, a.max_segment).map_err(|e| e.to_string())?;
+    // The SWMM 5 compatibility mode keeps one link per conduit (spec 8).
+    let max_segment = if a.swmm5 { None } else { a.max_segment };
+    let mut im = parse_inp(&text, max_segment).map_err(|e| e.to_string())?;
+    if a.swmm5 {
+        im.options.normal_flow_limit = im.swmm_normal_flow;
+    } else if im.swmm_normal_flow.is_some() {
+        im.notes
+            .push("option NORMAL_FLOW_LIMITED: applied only under --swmm5 (spec 8)".to_string());
+    }
     for n in &im.notes {
         eprintln!("inundate: note: {n}");
     }
@@ -171,6 +184,9 @@ inflow {:.6} m³, outflow (outfalls and flooding) {:.6} m³",
 
 fn run(a: &Args) -> Result<(), String> {
     if a.coupled {
+        if a.swmm5 {
+            return Err("--swmm5 applies to a .inp model".into());
+        }
         return couple(a);
     }
     if std::path::Path::new(&a.network)
@@ -178,6 +194,9 @@ fn run(a: &Args) -> Result<(), String> {
         .is_some_and(|e| e.eq_ignore_ascii_case("inp"))
     {
         return run_inp(a);
+    }
+    if a.swmm5 {
+        return Err("--swmm5 applies to a .inp model".into());
     }
     let text = std::fs::read_to_string(&a.network).map_err(|e| format!("{}: {e}", a.network))?;
     let mut model = parse_network_with(&text, a.max_segment).map_err(|e| e.to_string())?;

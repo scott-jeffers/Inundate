@@ -22,7 +22,8 @@ use super::{
 };
 use inundate_geom::{AreaCurve, Section, Shape, ShapeKind};
 use inundate_hydraulics::step::{
-    End, Rating, RatingCurve, State, StepOptions, Structure, StructureKind, Weir, stable_dt, step,
+    End, NormalFlowLimit, Rating, RatingCurve, State, StepOptions, Structure, StructureKind, Weir,
+    stable_dt, step,
 };
 use std::collections::HashMap;
 
@@ -61,7 +62,6 @@ const SOLVER_OPTIONS: &[&str] = &[
     "DRY_DAYS",
     "WET_STEP",
     "DRY_STEP",
-    "NORMAL_FLOW_LIMITED",
     "FORCE_MAIN_EQUATION",
     "VARIABLE_STEP",
     "LENGTHENING_STEP",
@@ -92,6 +92,9 @@ pub struct InpModel {
     pub options: StepOptions,
     /// Number of links in the file (flooding overflows follow them in the network).
     pub file_links: usize,
+    /// The file's `NORMAL_FLOW_LIMITED` (EPA SWMM's default `BOTH` when absent; `None` for
+    /// `NONE`). Applied only in the SWMM 5 compatibility mode (spec 8).
+    pub swmm_normal_flow: Option<NormalFlowLimit>,
     /// Options and settings read but not used, with the reason.
     pub notes: Vec<String>,
     /// Control rules and pump switches, with their state (spec 6.2).
@@ -318,6 +321,18 @@ pub fn parse_inp(text: &str, max_segment: Option<f64>) -> Result<InpModel, Model
         Some("NONE") => options.conduit_damping = false,
         Some(o) => return Err(bad(format!("INERTIAL_DAMPING {o} is not supported"))),
     }
+    // EPA SWMM 5.2 reads NORMAL_FLOW_LIMITED as SLOPE, FROUDE, BOTH or NONE, BOTH by default
+    // (keywords.c, NormalFlowWords; project.c).
+    let swmm_normal_flow = match opt("NORMAL_FLOW_LIMITED")
+        .map(str::to_ascii_uppercase)
+        .as_deref()
+    {
+        None | Some("BOTH") => Some(NormalFlowLimit::Both),
+        Some("SLOPE") => Some(NormalFlowLimit::Slope),
+        Some("FROUDE") => Some(NormalFlowLimit::Froude),
+        Some("NONE") => None,
+        Some(o) => return Err(bad(format!("NORMAL_FLOW_LIMITED {o} is not supported"))),
+    };
     let when = |d: &str, t: &str| -> Result<f64, ModelError> {
         let days = date_days(opt(d).ok_or_else(|| bad(format!("{d} missing")))?)
             .ok_or_else(|| parse(format!("{d}: expected MM/DD/YYYY")))?;
@@ -371,6 +386,7 @@ pub fn parse_inp(text: &str, max_segment: Option<f64>) -> Result<InpModel, Model
             "ALLOW_PONDING",
             "LINK_OFFSETS",
             "INERTIAL_DAMPING",
+            "NORMAL_FLOW_LIMITED",
             "START_DATE",
             "START_TIME",
             "END_DATE",
@@ -1308,6 +1324,7 @@ conduits in the file, {} segments; --max-segment none keeps one link per conduit
         routing_step_s,
         options,
         file_links,
+        swmm_normal_flow,
         notes,
         controls,
     })
@@ -2473,6 +2490,22 @@ J1 0 0
     }
 
     #[test]
+    fn reads_normal_flow_limited_as_epa_swmm_does() {
+        for (line, rule) in [
+            ("HEAD_TOLERANCE 0.005", Some(NormalFlowLimit::Both)),
+            ("NORMAL_FLOW_LIMITED BOTH", Some(NormalFlowLimit::Both)),
+            ("NORMAL_FLOW_LIMITED slope", Some(NormalFlowLimit::Slope)),
+            ("NORMAL_FLOW_LIMITED FROUDE", Some(NormalFlowLimit::Froude)),
+            ("NORMAL_FLOW_LIMITED NONE", None),
+        ] {
+            let im = parse_inp(&TWO_PIPES.replace("HEAD_TOLERANCE 0.005", line), None).unwrap();
+            assert_eq!(im.swmm_normal_flow, rule, "{line}");
+            // Read for the SWMM 5 compatibility mode only: the default engine ignores it.
+            assert_eq!(im.options.normal_flow_limit, None, "{line}");
+        }
+    }
+
+    #[test]
     fn refuses_what_it_does_not_read() {
         for (from, to) in [
             ("[COORDINATES]", "[SUBCATCHMENTS]"),
@@ -2485,6 +2518,7 @@ J1 0 0
             ("C2 TRAPEZOIDAL 3 4 1 1 1", "C2 WIDGET 3 4 1 0 1"),
             ("O1 98 FREE NO", "O1 98 TIDAL T1 NO"),
             ("TS 0 0", "TS FILE ts.dat"),
+            ("HEAD_TOLERANCE 0.005", "NORMAL_FLOW_LIMITED NO"),
         ] {
             let text = TWO_PIPES.replace(from, to);
             assert!(

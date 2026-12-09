@@ -11,6 +11,7 @@
 pub mod controls;
 pub mod coupled;
 pub mod inp;
+pub mod mathexpr;
 
 use inundate_geom::{AreaCurve, Prismatic, Section, StorageVolume, VolumeFn};
 use inundate_hydraulics::newton::SolveError;
@@ -482,6 +483,9 @@ pub struct Model {
     /// EPA SWMM orifices and weirs, by structure index, with their laws at any setting
     /// (spec 6.2).
     pub gates: Vec<(usize, Gate)>,
+    /// Each storage unit's own volume function and full depth, m, by volume index (`None` for
+    /// junctions): what EPA SWMM's `VOLUME` premise reads (spec 6.2).
+    pub storage_volumes: Vec<Option<(VolumeFn, f64)>>,
 }
 
 /// Errors reading or running a model.
@@ -661,6 +665,15 @@ fn build_model(mut raw: RawNetwork) -> Result<Model, ModelError> {
         node_init.push(st.init_depth);
         node_own.push(Some(own));
     }
+    let storage_volumes: Vec<Option<(VolumeFn, f64)>> = (0..node_ids.len())
+        .map(|i| {
+            let st = i
+                .checked_sub(raw.junctions.len())
+                .map(|k| &raw.storages[k])?;
+            let own = node_own[i].clone()?;
+            Some((own, st.max_depth.unwrap_or(f64::INFINITY)))
+        })
+        .collect();
     let mut node_index: HashMap<&str, usize> = HashMap::new();
     for (i, id) in node_ids.iter().enumerate() {
         if node_index.insert(id.as_str(), i).is_some() {
@@ -1038,6 +1051,7 @@ fn build_model(mut raw: RawNetwork) -> Result<Model, ModelError> {
         duration_s: raw.duration_s,
         pump_switches,
         gates,
+        storage_volumes,
     })
 }
 

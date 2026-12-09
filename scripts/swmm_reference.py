@@ -18,6 +18,13 @@ Modes:
     (``t,element_id,element_type,h,Q``): node depth and link flow in the file's units. EPA
     SWMM saves only the elements its ``[REPORT]`` section names, so the deck needs
     ``NODES ALL`` and ``LINKS ALL`` there.
+
+``storage OUT.csv [--every S]``
+    Each storage unit's depth and stored volume at the end of every routing step (or of the
+    first step to end at or after each multiple of ``S`` seconds; EPA SWMM's first step is
+    shorter), in the file's units: ``t,node,depth,volume``.
+    EPA SWMM computes the volume from the depth with its own storage geometry (``node.c``,
+    ``storage_getVolume``), so the pairs record that geometry.
 """
 
 import argparse
@@ -59,6 +66,39 @@ def latflow(inp, out, every):
         w.writerows(rows)
 
 
+def storage(inp, out, every):
+    with tempfile.TemporaryDirectory() as tmp:
+        rpt, bout = os.path.join(tmp, "m.rpt"), os.path.join(tmp, "m.out")
+        solver.swmm_open(inp, rpt, bout)
+        solver.swmm_start(0)
+        n = solver.project_get_count(shared_enum.ObjectType.NODE)
+        units = [
+            (i, solver.project_get_id(shared_enum.ObjectType.NODE, i))
+            for i in range(n)
+            if solver.node_get_type(i) == shared_enum.NodeType.STORAGE
+        ]
+        rows, next_t = [], 0.0
+        while True:
+            after = solver.swmm_step()
+            if after == 0.0:
+                break
+            t = round(after * 86400.0, 3)
+            if every:
+                if t < next_t:
+                    continue
+                next_t = (t // every + 1) * every
+            for i, name in units:
+                d = solver.node_get_result(i, shared_enum.NodeResult.DEPTH)
+                v = solver.node_get_result(i, shared_enum.NodeResult.VOLUME)
+                rows.append((t, name, repr(d), repr(v)))
+        solver.swmm_end()
+        solver.swmm_close()
+    with open(out, "w", newline="") as f:
+        w = csv.writer(f, lineterminator="\n")
+        w.writerow(["t", "node", "depth", "volume"])
+        w.writerows(rows)
+
+
 def report(inp, out):
     with tempfile.TemporaryDirectory() as tmp:
         rpt, bout = os.path.join(tmp, "m.rpt"), os.path.join(tmp, "m.out")
@@ -91,15 +131,17 @@ def report(inp, out):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("mode", choices=["latflow", "report"])
+    ap.add_argument("mode", choices=["latflow", "report", "storage"])
     ap.add_argument("inp")
     ap.add_argument("out")
-    ap.add_argument("--every", type=float, default=0.0, help="latflow: keep steps starting on multiples of this many seconds")
+    ap.add_argument("--every", type=float, default=0.0, help="latflow, storage: keep steps starting on multiples of this many seconds")
     a = ap.parse_args()
     if solver.swmm_version_info() != "5.2.4":
         sys.exit(f"expected EPA SWMM 5.2.4, found {solver.swmm_version_info()}")
     if a.mode == "latflow":
         latflow(os.path.abspath(a.inp), a.out, a.every)
+    elif a.mode == "storage":
+        storage(os.path.abspath(a.inp), a.out, a.every)
     else:
         report(os.path.abspath(a.inp), a.out)
 

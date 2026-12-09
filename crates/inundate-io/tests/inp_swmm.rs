@@ -109,3 +109,302 @@ fn every_shape_carries_steady_flow_as_epa_swmm_does() {
     }
     assert_eq!(seen, 21);
 }
+
+/// Storage units of every EPA SWMM 5.2.4 shape (`storage_units.inp`): six units, one per shape
+/// (a tabular curve that narrows between 4 and 6 ft, functional, cylindrical, conical,
+/// paraboloid and pyramidal), each starting 1 ft deep, filled by a 12 cfs hydrograph and
+/// draining through a 1.5 ft pipe to an outfall held at 1 ft above the units' inverts.
+///
+/// - **Geometry:** EPA SWMM's own depth and volume at every unit every five minutes
+///   (`storage_units.storage.csv`) agree with Inundate's volume function to 1e-9: the
+///   closed forms differ only by EPA SWMM's π, 3.141592654 (1.3e-10).
+/// - **Routing:** peak depths agree within 0.02 ft and peak pipe flows within 0.3%. Over the
+///   whole run depths differ by at most 0.21 ft, on the rising limb; the cylinder, a constant
+///   area as Inundate stored before area curves, differs by 0.10 ft
+///   (`docs/results/inp-storage.md`).
+#[test]
+fn storage_units_hold_water_as_epa_swmm_does() {
+    use inundate_geom::VolumeFn;
+    use inundate_io::inp::simulate_inp;
+    use std::collections::BTreeMap;
+    const FT: f64 = 0.3048;
+    let mut im = parse_inp(include_str!("swmm/storage_units.inp"), None).expect("parses");
+    let mut pairs = 0;
+    for l in include_str!("swmm/storage_units.storage.csv")
+        .lines()
+        .skip(1)
+    {
+        let f: Vec<&str> = l.split(',').collect();
+        let (d, v): (f64, f64) = (f[2].parse().expect("depth"), f[3].parse().expect("volume"));
+        let i = im
+            .model
+            .node_ids
+            .iter()
+            .position(|n| n == f[1])
+            .expect("unit");
+        let VolumeFn::Sum(parts) = &im.model.net.volumes[i] else {
+            panic!("{}: storage and conduit end", f[1])
+        };
+        let ours = parts[0].volume(im.model.node_inverts[i] + d * FT) / FT.powi(3);
+        assert!(
+            (ours - v).abs() <= 1e-9 * v,
+            "{} at {d} ft: Inundate {ours} ft³, EPA SWMM {v} ft³",
+            f[1]
+        );
+        pairs += 1;
+    }
+    assert_eq!(pairs, 864);
+
+    let mut state = im.model.initial_state();
+    let (csv, sum) = simulate_inp(&mut im, &mut state, 5.0, 0.9).expect("runs");
+    assert!(sum.mass_error < 1e-5, "{sum:?}");
+    // Unit depths and pipe flows by (time, id).
+    let series = |text: &str| -> BTreeMap<(String, String), f64> {
+        let mut m = BTreeMap::new();
+        for l in text.lines().skip(1) {
+            let f: Vec<&str> = l.split(',').collect();
+            let col = if f[1].starts_with("SU_") {
+                3
+            } else if f[1].starts_with("C_") {
+                4
+            } else {
+                continue;
+            };
+            m.insert(
+                (f[1].to_string(), f[0].to_string()),
+                f[col].parse().expect("value"),
+            );
+        }
+        m
+    };
+    let ours = series(&csv);
+    let swmm = series(include_str!("swmm/storage_units.report.csv"));
+    let mut peaks: BTreeMap<&str, (f64, f64, f64)> = BTreeMap::new();
+    for ((id, t), v) in &swmm {
+        let o = ours[&(id.clone(), t.clone())];
+        let p = peaks.entry(id).or_insert((f64::MIN, f64::MIN, 0.0));
+        *p = (p.0.max(o), p.1.max(*v), p.2.max((o - v).abs()));
+    }
+    assert_eq!(peaks.len(), 12);
+    for (id, (o, s, worst)) in peaks {
+        if id.starts_with("C_") {
+            assert!((o - s).abs() < 3e-3 * s, "{id}: peak {o} vs {s} cfs");
+        } else {
+            assert!((o - s).abs() < 0.02, "{id}: peak {o} vs {s} ft");
+            assert!(worst < 0.25, "{id}: depths differ by {worst} ft");
+        }
+    }
+}
+
+/// Orifices of every kind EPA SWMM 5.2.4 reads (`orifices.inp`): a side orifice (closed
+/// rectangle) and a bottom orifice (circle) from tanks into junctions draining to free
+/// outfalls; a side orifice between two tanks whose flow reverses when the second tank is
+/// filled; a bottom orifice from that tank into a held outfall above its crest (submerged); and
+/// a side orifice into a held outfall above mid-opening.
+///
+/// Depths agree within 0.03 ft and orifice flows within 3 % of their peaks, except at `T4`.
+/// There the steady outflow of 15 cfs lies in the jump of EPA SWMM's submerged side-orifice
+/// law at the crown (13.2 cfs on the weir side, 15.6 on the orifice side). EPA SWMM reports
+/// the tank stuck at 2.5046 ft with 14.46 cfs leaving; Inundate's continuous law (spec 6.1)
+/// settles at 2.646 ft with the full 15 cfs (`docs/results/inp-orifices.md`).
+#[test]
+fn orifices_discharge_as_epa_swmm_does() {
+    use inundate_io::inp::simulate_inp;
+    use std::collections::BTreeMap;
+    let mut im = parse_inp(include_str!("swmm/orifices.inp"), None).expect("parses");
+    let mut state = im.model.initial_state();
+    let (csv, sum) = simulate_inp(&mut im, &mut state, 5.0, 0.9).expect("runs");
+    assert!(sum.mass_error < 1e-5, "{sum:?}");
+    let series = |text: &str| -> BTreeMap<(String, String), f64> {
+        let mut m = BTreeMap::new();
+        for l in text.lines().skip(1) {
+            let f: Vec<&str> = l.split(',').collect();
+            let col = if f[2] == "node" { 3 } else { 4 };
+            m.insert(
+                (f[1].to_string(), f[0].to_string()),
+                f[col].parse().expect("value"),
+            );
+        }
+        m
+    };
+    let ours = series(&csv);
+    let swmm = series(include_str!("swmm/orifices.report.csv"));
+    let mut worst: BTreeMap<&str, (f64, f64)> = BTreeMap::new();
+    for ((id, t), v) in &swmm {
+        let Some(o) = ours.get(&(id.clone(), t.clone())) else {
+            continue;
+        };
+        let w = worst.entry(id).or_insert((0.0, 0.0));
+        *w = (w.0.max((o - v).abs()), w.1.max(v.abs()));
+    }
+    for (id, (diff, peak)) in &worst {
+        match *id {
+            "T4" | "OR4" | "O1" | "O2" | "O3" | "O4" => {}
+            id if id.starts_with("OR") => {
+                assert!(*diff <= 0.03 * peak, "{id}: {diff} cfs of {peak}");
+            }
+            id if id.starts_with('C') => {}
+            id => assert!(*diff <= 0.03, "{id}: {diff} ft"),
+        }
+    }
+    assert_eq!(worst.keys().filter(|k| k.starts_with("OR")).count(), 5);
+    // T4 on the plateau (2 to 3 h): Inundate settles where its continuous law passes 15 cfs;
+    // EPA SWMM sticks at the crown (2.5 ft) with less leaving than entering.
+    let at =
+        |m: &BTreeMap<(String, String), f64>, id: &str, t: u32| m[&(id.to_string(), t.to_string())];
+    assert!(
+        (at(&ours, "OR4", 10_800) - 15.0).abs() < 1e-3,
+        "{}",
+        at(&ours, "OR4", 10_800)
+    );
+    assert!(
+        (at(&ours, "T4", 10_800) - 2.646).abs() < 1e-3,
+        "{}",
+        at(&ours, "T4", 10_800)
+    );
+    assert!((at(&swmm, "T4", 10_800) - 2.5046).abs() < 1e-3);
+    assert!((at(&swmm, "OR4", 10_800) - 14.46).abs() < 1e-2);
+}
+
+/// EPA SWMM weirs of every kind Inundate reads, against EPA SWMM 5.2.4
+/// (`docs/results/inp-weirs.md`): every depth within 0.03 ft and every weir flow within 3 % of
+/// its peak, except where EPA SWMM's surcharged law jumps (W5, and the tanks it drains).
+#[test]
+fn weirs_discharge_as_epa_swmm_does() {
+    use inundate_io::inp::simulate_inp;
+    use std::collections::BTreeMap;
+    let mut im = parse_inp(include_str!("swmm/weirs.inp"), None).expect("parses");
+    let mut state = im.model.initial_state();
+    let (csv, sum) = simulate_inp(&mut im, &mut state, 5.0, 0.9).expect("runs");
+    assert!(sum.mass_error < 1e-5, "{sum:?}");
+    let series = |text: &str| -> BTreeMap<(String, String), f64> {
+        let mut m = BTreeMap::new();
+        for l in text.lines().skip(1) {
+            let f: Vec<&str> = l.split(',').collect();
+            let col = if f[2] == "node" { 3 } else { 4 };
+            m.insert(
+                (f[1].to_string(), f[0].to_string()),
+                f[col].parse().expect("value"),
+            );
+        }
+        m
+    };
+    let ours = series(&csv);
+    let swmm = series(include_str!("swmm/weirs.report.csv"));
+    let mut worst: BTreeMap<&str, (f64, f64)> = BTreeMap::new();
+    for ((id, t), v) in &swmm {
+        let Some(o) = ours.get(&(id.clone(), t.clone())) else {
+            continue;
+        };
+        let w = worst.entry(id).or_insert((0.0, 0.0));
+        *w = (w.0.max((o - v).abs()), w.1.max(v.abs()));
+    }
+    for (id, (diff, peak)) in &worst {
+        match *id {
+            "W5" | "B3" | "T3" | "O1" | "O2" | "O3" | "O4" => {}
+            id if id.starts_with('W') => {
+                assert!(*diff <= 0.03 * peak, "{id}: {diff} cfs of {peak}");
+            }
+            id if id.starts_with('C') => {}
+            id => assert!(*diff <= 0.03, "{id}: {diff} ft"),
+        }
+    }
+    assert_eq!(worst.keys().filter(|k| k.starts_with('W')).count(), 5);
+    // B3 on its plateau (5.5 h): Inundate settles where the Villemonte weir, continued above
+    // the crown, passes 30 cfs (2.02938 ft, solved by hand); EPA SWMM chatters at the crown
+    // (2 ft) with less leaving than entering.
+    let at =
+        |m: &BTreeMap<(String, String), f64>, id: &str, t: u32| m[&(id.to_string(), t.to_string())];
+    assert!((at(&ours, "W5", 19_800) - 30.0).abs() < 1e-3);
+    assert!((at(&ours, "B3", 19_800) - 2.029_38).abs() < 1e-4);
+    assert!((at(&swmm, "B3", 19_800) - 2.0).abs() < 3e-3);
+    assert!(at(&swmm, "W5", 19_800) < 29.5);
+    // Away from that plateau T3 and B3 agree within 0.03 ft.
+    for id in ["T3", "B3"] {
+        for ((e, t), v) in &swmm {
+            let t: u32 = t.parse().expect("time");
+            if e == id && !(18_000..=21_600).contains(&t) {
+                assert!((at(&ours, id, t) - v).abs() <= 0.03, "{id} at {t} s");
+            }
+        }
+    }
+}
+
+/// EPA SWMM outlets of every kind, against EPA SWMM 5.2.4 (`docs/results/inp-outlets.md`):
+/// every depth within 0.03 ft and every outlet flow within 3 % of its peak, except R3 while
+/// the two tanks it joins are level: its depth rating then reverses with a jump, and EPA SWMM's
+/// flow alternates between large values of either sign from one report time to the next.
+#[test]
+fn outlets_discharge_as_epa_swmm_does() {
+    use inundate_io::inp::simulate_inp;
+    use std::collections::BTreeMap;
+    let mut im = parse_inp(include_str!("swmm/outlets.inp"), None).expect("parses");
+    let mut state = im.model.initial_state();
+    let (csv, sum) = simulate_inp(&mut im, &mut state, 5.0, 0.9).expect("runs");
+    assert!(sum.mass_error < 1e-5, "{sum:?}");
+    let series = |text: &str| -> BTreeMap<(String, String), f64> {
+        let mut m = BTreeMap::new();
+        for l in text.lines().skip(1) {
+            let f: Vec<&str> = l.split(',').collect();
+            let col = if f[2] == "node" { 3 } else { 4 };
+            m.insert(
+                (f[1].to_string(), f[0].to_string()),
+                f[col].parse().expect("value"),
+            );
+        }
+        m
+    };
+    let ours = series(&csv);
+    let swmm = series(include_str!("swmm/outlets.report.csv"));
+    let at = |m: &BTreeMap<(String, String), f64>, id: &str, t: &str| {
+        m[&(id.to_string(), t.to_string())]
+    };
+    let mut worst: BTreeMap<&str, (f64, f64)> = BTreeMap::new();
+    // T3 and B3 are level at the first report time and from 4 to 7.08 h.
+    let level = |t: u32| t <= 300 || (14_400..=25_500).contains(&t);
+    for ((id, t), v) in &swmm {
+        let Some(o) = ours.get(&(id.clone(), t.clone())) else {
+            continue;
+        };
+        if id == "R3" && level(t.parse().expect("time")) {
+            continue;
+        }
+        let w = worst.entry(id).or_insert((0.0, 0.0));
+        *w = (w.0.max((o - v).abs()), w.1.max(v.abs()));
+    }
+    for (id, (diff, peak)) in &worst {
+        match *id {
+            "O1" | "O2" | "O3" | "O4" => {}
+            id if id.starts_with('R') => {
+                assert!(*diff <= 0.03 * peak, "{id}: {diff} cfs of {peak}");
+            }
+            id if id.starts_with('C') => {}
+            id => assert!(*diff <= 0.03, "{id}: {diff} ft"),
+        }
+    }
+    assert_eq!(worst.keys().filter(|k| k.starts_with('R')).count(), 5);
+    // There EPA SWMM's R3 alternates between −16.9 and 11.3 cfs, while Inundate's follows the
+    // tanks: T3 fills from B3 at under 3 cfs.
+    let (lo, hi) = swmm
+        .iter()
+        .filter(|((id, t), _)| {
+            id == "R3" && (14_400..=25_500).contains(&t.parse::<u32>().expect("t"))
+        })
+        .fold((f64::MAX, f64::MIN), |(lo, hi), (_, &v)| {
+            (lo.min(v), hi.max(v))
+        });
+    assert!(lo < -16.0 && hi > 11.0, "{lo} {hi}");
+    assert!(
+        ours.iter()
+            .filter(|((id, t), _)| id == "R3"
+                && (14_400..=25_500).contains(&t.parse::<u32>().expect("t")))
+            .all(|(_, v)| v.abs() < 3.0)
+    );
+    // R2 is gated: T2 settles at the outfall's 1.5 ft and nothing flows back.
+    assert!((at(&ours, "T2", "43200") - 1.5).abs() < 1e-3);
+    assert!(
+        ours.iter()
+            .filter(|((id, _), _)| id == "R2")
+            .all(|(_, &v)| v >= 0.0)
+    );
+}

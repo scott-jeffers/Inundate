@@ -12,7 +12,7 @@ from pathlib import Path
 GATE = Path(__file__).with_name("check_scorecards.py")
 EXPECTED = [
     "A1D-001", "A1D-002", "A1D-003", "A1D-004", "A1D-005", "A2A-001", "A2A-010",
-    "A12-010", "A12-011", "A12-012", "A1F-001", "A1F-043",
+    "A12-010", "A12-011", "A12-012", "A1F-001", "A1F-043", "A1F-040",
 ]
 
 

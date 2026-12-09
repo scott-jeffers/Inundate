@@ -177,7 +177,7 @@ pub fn solve(
     // Absolute tolerance of each volume: a level tolerance over its full plan area.
     let atol: Vec<f64> = volumes
         .iter()
-        .map(|v| opts.atol_level * v.p_slope(1e300) + ATOL_FLOOR)
+        .map(|v| opts.atol_level * v.full_area() + ATOL_FLOOR)
         .collect();
 
     // Step 4: isolated volumes are scalar equations.

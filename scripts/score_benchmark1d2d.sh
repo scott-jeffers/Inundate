@@ -3,6 +3,7 @@
 # Benchmark1D2D's own scorer, and ends with the gate (scripts/check_scorecards.py), whose exit
 # status is the script's.
 #   scripts/score_benchmark1d2d.sh /path/to/benchmark1d2d [out_dir]
+# INUNDATE_FLAGS adds options to every 1D-2D run, e.g. INUNDATE_FLAGS=--damped-advection.
 set -euo pipefail
 BENCH=${1:?path to a benchmark1d2d checkout}
 OUT=${2:-target/benchmark1d2d}
@@ -33,7 +34,7 @@ for c in "${cases[@]}"; do
 done
 
 # A2A-001 (2D): four grids, scored with convergence.
-cargo run --release -q -p inundate-mesh --example a2a001_thacker -- "$OUT/a2a001"
+cargo run --release -q -p inundate-mesh --example a2a001_thacker -- "$OUT/a2a001" ${INUNDATE_FLAGS:-}
 (cd "$BENCH" && PYTHONPATH=runner/python:. python3 -c \
   "import sys; from benchmark1d2d.cli.main import main; sys.exit(main())" \
   score A2A-001 --results "$OUT/a2a001/A2A-001_dx0.0125.csv" \
@@ -49,7 +50,7 @@ coupled=(
 )
 for c in "${coupled[@]}"; do
   set -- $c
-  "$INUNDATE" couple "$BENCH/test_catalog/$2/inputs/coupling.json" --out "$OUT/$1.csv"
+  "$INUNDATE" couple "$BENCH/test_catalog/$2/inputs/coupling.json" ${INUNDATE_FLAGS:-} --out "$OUT/$1.csv"
   (cd "$BENCH" && PYTHONPATH=runner/python:. python3 -c \
     "import sys; from benchmark1d2d.cli.main import main; sys.exit(main())" \
     score "$1" --results "$OUT/$1.csv" --solver-name Inundate \
@@ -70,7 +71,7 @@ done
 mkdir -p "$OUT/a2a010"
 PYTHONPATH="$BENCH" python3 scripts/a2a010_inputs.py "$OUT/a2a010"
 for dx in 50.0 25.0 12.5 6.25; do
-  "$INUNDATE" couple "$OUT/a2a010/A2A-010_dx$dx.json" --out "$OUT/a2a010/A2A-010_dx$dx.csv"
+  "$INUNDATE" couple "$OUT/a2a010/A2A-010_dx$dx.json" ${INUNDATE_FLAGS:-} --out "$OUT/a2a010/A2A-010_dx$dx.csv"
 done
 (cd "$BENCH" && PYTHONPATH=runner/python:. python3 -c \
   "import sys; from benchmark1d2d.cli.main import main; sys.exit(main())" \
@@ -79,12 +80,18 @@ done
   "$OUT/a2a010/A2A-010_dx12.5.csv" "$OUT/a2a010/A2A-010_dx6.25.csv" \
   --solver-name Inundate --solver-version "$VERSION") || true
 
-# 1D free-surface cases as strips one cell wide (scripts/a1f_inputs.py). A1F-040's order and
-# A1F-010 do not pass yet (docs/results/stage2a-1d-cases.md); failures here do not stop the
-# script.
+# 1D free-surface cases as strips one cell wide (scripts/a1f_inputs.py). A1F-010's convergence
+# is not yet verified (docs/results/stage2a-wetting-front.md); the gate lists it as a known
+# failure.
 mkdir -p "$OUT/a1f"
 PYTHONPATH="$BENCH" python3 scripts/a1f_inputs.py "$OUT/a1f"
-for f in "$OUT"/a1f/*.json; do "$INUNDATE" couple "$f" --out "${f%.json}.csv"; done
+# A1F-010 fixes the Courant number across its refinement study (`fixed_courant: 0.5` in the
+# case); the wave limit of spec 4.4 does that.
+for f in "$OUT"/a1f/*.json; do
+  fixed=()
+  case $(basename "$f") in A1F-010_*) fixed=(--wave-courant 0.5) ;; esac
+  "$INUNDATE" couple "$f" "${fixed[@]}" ${INUNDATE_FLAGS:-} --out "${f%.json}.csv"
+done
 score_grids() {
   local id=$1; shift
   local files=()
@@ -102,7 +109,7 @@ score_grids A1F-010 10.0 5.0 2.5 1.25
 # EA Test 4 (A2C-EA4): 80,000 cells for 5 hours, several minutes. Set SKIP_SLOW=1 to skip.
 if [ -z "${SKIP_SLOW:-}" ]; then
   python3 scripts/ea4_inputs.py "$BENCH" "$OUT/ea4"
-  "$INUNDATE" couple "$OUT/ea4/A2C-EA4.json" --out "$OUT/ea4/A2C-EA4.csv"
+  "$INUNDATE" couple "$OUT/ea4/A2C-EA4.json" ${INUNDATE_FLAGS:-} --out "$OUT/ea4/A2C-EA4.csv"
   (cd "$BENCH" && PYTHONPATH=runner/python:. python3 -c \
     "import sys; from benchmark1d2d.cli.main import main; sys.exit(main())" \
     score A2C-EA4 --results "$OUT/ea4/A2C-EA4.csv" --solver-name Inundate \

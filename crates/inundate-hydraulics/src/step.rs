@@ -10,7 +10,7 @@
 //! that end's invert). Advection is `Δt (Q²/A_to − Q²/A_from) / L` with the end areas, at time
 //! `n`. These choices were measured on Benchmark1D2D A1D-005; see spec 4.3.
 
-use crate::newton::{Edge, NewtonOptions, NewtonStats, SolveError, solve};
+use crate::newton::{ATOL_FLOOR, Edge, NewtonOptions, NewtonStats, SolveError, solve};
 use crate::section::critical_depth;
 use inundate_geom::{Pixels, Prismatic, Section, VolumeFn};
 
@@ -57,6 +57,14 @@ pub const OUTLET_H_REG: f64 = 1e-3;
 /// m (spec 7). It bounds the law's slope; the flow changes only for heads under a millimetre.
 pub const EXCHANGE_H_REG: f64 = 1e-3;
 
+/// Head, and difference of levels, below which an orifice's law is regularized, m (spec 6.1):
+/// the flow changes only within a millimetre.
+pub const ORIFICE_H_REG: f64 = 1e-3;
+
+/// Villemonte's exponents for a submerged weir, as EPA SWMM 5.2.4 applies them to an orifice's
+/// weir branch (`link.c`, `orifice_getInflow`).
+const VILLEMONTE: (f64, f64) = (1.5, 0.385);
+
 /// A structure's discharge law (spec 6.1).
 #[derive(Debug, Clone, PartialEq)]
 pub enum StructureKind {
@@ -90,6 +98,266 @@ pub enum StructureKind {
         /// Orifice coefficient `c_o A √(2g)`, m^(5/2)/s.
         orifice: f64,
     },
+    /// EPA SWMM orifice (spec 6.1): a side or bottom opening, weir flow below its crown (side)
+    /// or critical head (bottom), orifice flow above; two-way, from the higher level.
+    Orifice {
+        /// Crest level, m.
+        crest: f64,
+        /// Opening height `D`, m.
+        height: f64,
+        /// `C_d A √(2g)`, m^(5/2)/s.
+        c_orif: f64,
+        /// A bottom orifice's critical head `h_c = (C_d/0.414) A/P`, m; `None` for a side
+        /// orifice.
+        h_crit: Option<f64>,
+    },
+    /// EPA SWMM weir (spec 6.1): transverse, side-flow, V-notch or trapezoidal; two-way.
+    Weir(Weir),
+    /// EPA SWMM outlet (spec 6.1): a rating curve on the depth or the head over a crest;
+    /// two-way unless gated.
+    Rating(Rating),
+}
+
+/// An EPA SWMM outlet's rating `Q = R(h)` (spec 6.1): a power law or a table, in SI.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RatingCurve {
+    /// `R(h) = c h^b`.
+    Power {
+        /// Coefficient, m^(3−b)/s.
+        c: f64,
+        /// Exponent, `0 ≤ b ≤ 3`.
+        b: f64,
+    },
+    /// `(h, Q)` points, `h` increasing and `Q` non-decreasing, interpolated linearly and held
+    /// at the first and last flows beyond them (EPA SWMM 5.2.4 `table.c`, `table_lookup`).
+    Table(Vec<(f64, f64)>),
+}
+
+impl RatingCurve {
+    /// `R(h)` and its slope for `h > 0`, without regularization. A table's slope at a point
+    /// is that of the segment below it.
+    fn eval(&self, h: f64) -> (f64, f64) {
+        match self {
+            Self::Power { c, b } => (c * h.powf(*b), c * b * h.powf(b - 1.0)),
+            Self::Table(t) => {
+                let (first, last) = (t[0], t[t.len() - 1]);
+                if h <= first.0 {
+                    return (first.1, 0.0);
+                }
+                if h > last.0 {
+                    return (last.1, 0.0);
+                }
+                let i = t.partition_point(|&(x, _)| x < h) - 1;
+                let ((x0, y0), (x1, y1)) = (t[i], t[i + 1]);
+                let s = (y1 - y0) / (x1 - x0);
+                (y0 + s * (h - x0), s)
+            }
+        }
+    }
+
+    /// `R(h)` regularized below `OUTLET_H_REG` by the line through zero and
+    /// `(h_r, R(h_r))`, and zero for `h ≤ 0`, with its slope: continuous at zero head however
+    /// the curve starts, and with a bounded slope.
+    fn regularized(&self, h: f64) -> (f64, f64) {
+        if h <= 0.0 {
+            (0.0, 0.0)
+        } else if h >= OUTLET_H_REG {
+            self.eval(h)
+        } else {
+            let k = self.eval(OUTLET_H_REG).0 / OUTLET_H_REG;
+            (k * h, k)
+        }
+    }
+}
+
+/// An EPA SWMM outlet (spec 6.1; EPA SWMM 5.2.4 `link.c`, `outlet_getInflow` and
+/// `outlet_getFlow`), in SI. With `up` and `down` the higher and lower levels, the flow runs
+/// from `up` and is `R(h)`, with `h = up − crest` for a depth rating, or
+/// `h = up − max(crest, down)` for a head rating.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Rating {
+    /// Crest level, m.
+    pub crest: f64,
+    /// The rating.
+    pub curve: RatingCurve,
+    /// A head rating (`/HEAD`); otherwise a depth rating (`/DEPTH`).
+    pub head: bool,
+    /// A flap gate: no flow from `to` to `from`.
+    pub gated: bool,
+}
+
+impl Rating {
+    /// The law without the regularization near equal levels: `(Q, ∂Q/∂up, ∂Q/∂down)`.
+    fn raw(&self, up: f64, down: f64) -> (f64, f64, f64) {
+        if self.head && down > self.crest {
+            let (q, dq) = self.curve.regularized(up - down);
+            (q, dq, -dq)
+        } else {
+            let (q, dq) = self.curve.regularized(up - self.crest);
+            (q, dq, 0.0)
+        }
+    }
+
+    /// The law with the regularization of spec 6.1 near equal levels: `(Q, ∂Q/∂up,
+    /// ∂Q/∂down)` for flow from `up` to `down`, `forward` when that is `from` to `to`. A depth
+    /// rating depends on `up` alone, so EPA SWMM's flow reverses with a jump when the two
+    /// levels cross above the crest; within 1 mm of equal levels the flow is the law at 1 mm
+    /// of difference scaled linearly to zero, as for weirs.
+    fn law(&self, up: f64, down: f64, forward: bool) -> (f64, f64, f64) {
+        if self.gated && !forward {
+            return (0.0, 0.0, 0.0);
+        }
+        let diff = up - down;
+        if down > self.crest && diff < OUTLET_H_REG {
+            let (q, du, dd) = self.raw(up, up - OUTLET_H_REG);
+            let r = diff / OUTLET_H_REG;
+            return (q * r, (du + dd) * r + q / OUTLET_H_REG, -q / OUTLET_H_REG);
+        }
+        self.raw(up, down)
+    }
+}
+
+/// An EPA SWMM weir's law (spec 6.1; EPA SWMM 5.2.4 `link.c`, `weir_getInflow`,
+/// `weir_getFlow`, `weir_validate`), in SI. With `h` the head over the crest:
+/// - central section `Q₁ = c1 · max(L − 0.1 n h, 0)^m · h^p`, with `(m, p) = (1, 3/2)`, or
+///   `(0.83, 1.67)` for a side-flow weir in its forward direction;
+/// - end sections `Q₂ = c2 · h^{5/2}` (a V-notch, or a trapezoid's sloping sides).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Weir {
+    /// Crest level, m.
+    pub crest: f64,
+    /// Opening height, crest to crown, m.
+    pub height: f64,
+    /// Central-section coefficient `c1`, in SI (EPA SWMM's `C_d` converted).
+    pub c1: f64,
+    /// Crest length `L`, m.
+    pub length: f64,
+    /// Number of end contractions `n`.
+    pub end_con: f64,
+    /// A side-flow weir: `(m, p) = (0.83, 1.67)` forwards, a transverse weir backwards.
+    pub side_flow: bool,
+    /// Villemonte's exponent for the central section: 3/2, or 5/3 for a side-flow weir.
+    pub villemonte: f64,
+    /// End-section coefficient `c2`, m^(1/2)/s.
+    pub c2: f64,
+    /// Whether the weir surcharges: above its crown it becomes an equivalent orifice;
+    /// otherwise its head is capped at its height.
+    pub surcharge: bool,
+}
+
+impl Weir {
+    /// The free weir flow at head `h ≥ 0` and its slope: the sections' sum. With end
+    /// contractions the central section's flow peaks where `∂Q₁/∂h = 0`, at
+    /// `h* = p L / (0.1 n (p + m))`, and is held there (spec 6.1): EPA SWMM's formula falls
+    /// beyond it, which a monotone law cannot.
+    fn free(&self, h: f64, forward: bool) -> (f64, f64) {
+        if h <= 0.0 {
+            return (0.0, 0.0);
+        }
+        let (m, p) = if forward && self.side_flow {
+            (0.83, 1.67)
+        } else {
+            (1.0, 1.5)
+        };
+        let a = 0.1 * self.end_con;
+        let h_star = if a > 0.0 {
+            p * self.length / (a * (p + m))
+        } else {
+            f64::INFINITY
+        };
+        let he = h.min(h_star);
+        let l_eff = (self.length - a * he).max(0.0);
+        let q1 = self.c1 * l_eff.powf(m) * he.powf(p);
+        let dq1 = if h < h_star && l_eff > 0.0 {
+            self.c1
+                * (p * l_eff.powf(m) * he.powf(p - 1.0) - a * m * l_eff.powf(m - 1.0) * he.powf(p))
+        } else {
+            0.0
+        };
+        let q2 = self.c2 * h.powf(2.5);
+        (q1 + q2, dq1 + 2.5 * q2 / h)
+    }
+
+    /// The equivalent orifice coefficient of a surcharged weir, EPA SWMM's `cSurcharge`: the
+    /// free flow at the crown over `√(height/2)`.
+    fn c_surcharge(&self) -> f64 {
+        self.free(self.height, true).0 / (self.height / 2.0).sqrt()
+    }
+
+    /// The law without the regularization near equal levels: `(Q, ∂Q/∂up, ∂Q/∂down)`.
+    fn raw(&self, up: f64, down: f64, forward: bool) -> (f64, f64, f64) {
+        let u = up - self.crest;
+        if u <= 0.0 {
+            return (0.0, 0.0, 0.0);
+        }
+        let (h, dh) = if self.surcharge || u < self.height {
+            (u, 1.0)
+        } else {
+            (self.height, 0.0)
+        };
+        // Sections, each with its own Villemonte exponent when `down` is above the crest.
+        let (q_all, dq_all) = self.free(h, forward);
+        let q2 = if h > 0.0 { self.c2 * h.powf(2.5) } else { 0.0 };
+        let dq2 = if h > 0.0 { 2.5 * q2 / h } else { 0.0 };
+        let (q1, dq1) = (q_all - q2, dq_all - dq2);
+        let w = down - self.crest;
+        let factor = |pw: f64| -> (f64, f64) {
+            if w <= 0.0 {
+                return (1.0, 0.0);
+            }
+            let r = w / u;
+            let s = r.powf(pw);
+            if s >= 1.0 {
+                return (0.0, 0.0);
+            }
+            let f = (1.0 - s).powf(VILLEMONTE.1);
+            let df_dr = -VILLEMONTE.1 * pw * r.powf(pw - 1.0) * (1.0 - s).powf(VILLEMONTE.1 - 1.0);
+            (f, df_dr)
+        };
+        let (f1, df1) = factor(self.villemonte);
+        let (f2, df2) = factor(2.5);
+        let r_u = if w > 0.0 { -w / (u * u) } else { 0.0 };
+        let r_w = if w > 0.0 { 1.0 / u } else { 0.0 };
+        let weir = (
+            q1 * f1 + q2 * f2,
+            (dq1 * f1 + dq2 * f2) * dh + (q1 * df1 + q2 * df2) * r_u,
+            (q1 * df1 + q2 * df2) * r_w,
+        );
+        if !(self.surcharge && u >= self.height) {
+            return weir;
+        }
+        // Surcharged: the equivalent orifice on the head over the higher of mid-opening and
+        // `down`; the lesser of it and the weir, continued, as for orifices (spec 6.1).
+        let mid = self.crest + self.height / 2.0;
+        let (head, dh_dd) = if down > mid {
+            (up - down, -1.0)
+        } else {
+            (up - mid, 0.0)
+        };
+        let c_s = self.c_surcharge();
+        let orifice = if head <= 0.0 {
+            (0.0, 0.0, 0.0)
+        } else if head >= ORIFICE_H_REG {
+            let q = c_s * head.sqrt();
+            (q, 0.5 * q / head, 0.5 * q / head * dh_dd)
+        } else {
+            let k = c_s / ORIFICE_H_REG.sqrt();
+            (k * head, k, k * dh_dd)
+        };
+        if weir.0 < orifice.0 { weir } else { orifice }
+    }
+
+    /// The law with the regularization of spec 6.1 near equal levels: `(Q, ∂Q/∂up,
+    /// ∂Q/∂down)` for flow from `up` to `down`, `forward` when that is `from` to `to`.
+    fn law(&self, up: f64, down: f64, forward: bool) -> (f64, f64, f64) {
+        let diff = up - down;
+        if down > self.crest && diff < ORIFICE_H_REG {
+            let (q, du, dd) = self.raw(up, up - ORIFICE_H_REG, forward);
+            let r = diff / ORIFICE_H_REG;
+            return (q * r, (du + dd) * r + q / ORIFICE_H_REG, -q / ORIFICE_H_REG);
+        }
+        self.raw(up, down, forward)
+    }
 }
 
 impl StructureKind {
@@ -97,8 +365,115 @@ impl StructureKind {
     /// two-way.
     #[must_use]
     pub fn one_way(&self) -> bool {
-        !matches!(self, Self::Exchange { .. })
+        match self {
+            Self::Exchange { .. } | Self::Orifice { .. } | Self::Weir(_) => false,
+            Self::Rating(r) => r.gated,
+            Self::Outlet { .. } | Self::Pump { .. } => true,
+        }
     }
+}
+
+/// An orifice's law (spec 6.1; EPA SWMM 5.2.4 `link.c`, `orifice_getInflow`,
+/// `orifice_getFlow`), without the regularization near equal levels: `(Q, ∂Q/∂up, ∂Q/∂down)`
+/// for the higher level `up` and the lower `down`. Above the switch from weir to orifice flow
+/// it is the lesser of the two, which is EPA SWMM's law when the lower side is below the crest
+/// and removes its jump at the switch when submerged (spec 6.1).
+#[allow(clippy::many_single_char_names)]
+fn orifice_raw(
+    crest: f64,
+    height: f64,
+    c_orif: f64,
+    h_crit: Option<f64>,
+    up: f64,
+    down: f64,
+) -> (f64, f64, f64) {
+    let u = up - crest;
+    if u <= 0.0 {
+        return (0.0, 0.0, 0.0);
+    }
+    // Weir branch: Q = cw (x/x_c)^1.5 on the head x, with Villemonte's factor when `down` is
+    // above the crest. A side orifice's head is u; a bottom orifice's is up − max(crest, down).
+    let (head, x_c, cw, dhead_ddown) = match h_crit {
+        None => (u, height, c_orif * (height / 2.0).sqrt(), 0.0),
+        Some(hc) => {
+            let (h, d) = if down > crest {
+                (up - down, -1.0)
+            } else {
+                (u, 0.0)
+            };
+            (h, hc, c_orif * hc.sqrt(), d)
+        }
+    };
+    if head <= 0.0 {
+        return (0.0, 0.0, 0.0);
+    }
+    let weir = {
+        let q0 = cw * (head / x_c).powf(1.5);
+        let dq0 = 1.5 * q0 / head;
+        let (mut q, mut du, mut dd) = (q0, dq0, dq0 * dhead_ddown);
+        let w = down - crest;
+        if w > 0.0 {
+            let (a, b) = VILLEMONTE;
+            let s = (w / u).powf(a);
+            let v = (1.0 - s).max(0.0).powf(b);
+            let dv_ds = if s < 1.0 {
+                -b * (1.0 - s).powf(b - 1.0)
+            } else {
+                0.0
+            };
+            let (ds_du, ds_dw) = (-a * s / u, a * s / w);
+            du = du * v + q0 * dv_ds * ds_du;
+            dd = dd * v + q0 * dv_ds * ds_dw;
+            q = q0 * v;
+        }
+        (q, du, dd)
+    };
+    if head < x_c {
+        return weir;
+    }
+    // Orifice branch. A side orifice's head is over the higher of mid-opening and `down`.
+    let (h, dh_ddown) = match h_crit {
+        None => {
+            let mid = crest + height / 2.0;
+            if down > mid {
+                (up - down, -1.0)
+            } else {
+                (up - mid, 0.0)
+            }
+        }
+        Some(_) => (head, dhead_ddown),
+    };
+    let orifice = if h <= 0.0 {
+        (0.0, 0.0, 0.0)
+    } else if h >= ORIFICE_H_REG {
+        let q = c_orif * h.sqrt();
+        let dq = 0.5 * q / h;
+        (q, dq, dq * dh_ddown)
+    } else {
+        let k = c_orif / ORIFICE_H_REG.sqrt();
+        (k * h, k, k * dh_ddown)
+    };
+    if weir.0 < orifice.0 { weir } else { orifice }
+}
+
+/// An orifice's law with the regularization of spec 6.1: within [`ORIFICE_H_REG`] of equal
+/// levels, with `down` above the crest, the law at that difference scaled linearly to zero.
+/// Returns `(Q, ∂Q/∂up, ∂Q/∂down)`.
+fn orifice_law(
+    crest: f64,
+    height: f64,
+    c_orif: f64,
+    h_crit: Option<f64>,
+    up: f64,
+    down: f64,
+) -> (f64, f64, f64) {
+    let diff = up - down;
+    if down > crest && diff < ORIFICE_H_REG {
+        let (q, du, dd) = orifice_raw(crest, height, c_orif, h_crit, up, up - ORIFICE_H_REG);
+        let r = diff / ORIFICE_H_REG;
+        return (q * r, (du + dd) * r + q / ORIFICE_H_REG, -q / ORIFICE_H_REG);
+    }
+    orifice_raw(crest, height, c_orif, h_crit, up, down)
 }
 
 /// A structure joining `from` to `to`. Positive flow runs from `from` to `to`.
@@ -139,6 +514,63 @@ impl Structure {
                     ));
                 }
             }
+            &StructureKind::Orifice {
+                crest,
+                height,
+                c_orif,
+                h_crit,
+            } => {
+                if !(crest.is_finite()
+                    && height.is_finite()
+                    && height > 0.0
+                    && c_orif.is_finite()
+                    && c_orif > 0.0
+                    && h_crit.is_none_or(|h| h.is_finite() && h > 0.0))
+                {
+                    return Err(format!(
+                        "orifice needs a finite crest, a positive height and coefficient, and a \
+positive critical head: {self:?}"
+                    ));
+                }
+            }
+            StructureKind::Weir(w) => {
+                let finite_pos = |x: f64| x.is_finite() && x >= 0.0;
+                if !(w.crest.is_finite()
+                    && w.height.is_finite()
+                    && w.height > 0.0
+                    && finite_pos(w.c1)
+                    && finite_pos(w.length)
+                    && finite_pos(w.end_con)
+                    && finite_pos(w.c2)
+                    && w.c1 * w.length + w.c2 > 0.0
+                    && [1.5, 5.0 / 3.0, 2.5].contains(&w.villemonte))
+                {
+                    return Err(format!(
+                        "weir needs a finite crest, a positive height, non-negative \
+coefficients with some flow, and a Villemonte exponent of 3/2, 5/3 or 5/2: {self:?}"
+                    ));
+                }
+            }
+            StructureKind::Rating(r) => {
+                let ok = match &r.curve {
+                    RatingCurve::Power { c, b } => {
+                        c.is_finite() && *c > 0.0 && (0.0..=3.0).contains(b)
+                    }
+                    RatingCurve::Table(t) => {
+                        !t.is_empty()
+                            && t.iter()
+                                .all(|(h, q)| h.is_finite() && q.is_finite() && *q >= 0.0)
+                            && t.windows(2).all(|w| w[1].0 > w[0].0 && w[1].1 >= w[0].1)
+                            && t[t.len() - 1].1 > 0.0
+                    }
+                };
+                if !(r.crest.is_finite() && ok) {
+                    return Err(format!(
+                        "rating needs a finite crest and a power law with c > 0 and 0 ≤ b ≤ 3, \
+or a table with increasing heads, non-decreasing non-negative flows and some flow: {self:?}"
+                    ));
+                }
+            }
             StructureKind::Pump { curve } => {
                 if curve.is_empty() {
                     return Err("pump curve is empty".into());
@@ -169,18 +601,38 @@ impl Structure {
     pub fn control_level(&self) -> Option<f64> {
         match self.kind {
             StructureKind::Outlet { z_outlet, .. } => Some(z_outlet),
-            StructureKind::Exchange { crest, .. } => Some(crest),
+            StructureKind::Exchange { crest, .. } | StructureKind::Orifice { crest, .. } => {
+                Some(crest)
+            }
+            StructureKind::Weir(w) => Some(w.crest),
+            StructureKind::Rating(Rating { crest, .. }) => Some(crest),
             StructureKind::Pump { .. } => None,
         }
     }
 
     /// The flow in the free regime (the receiving side at or below the control level) with
-    /// the upstream level at `up`: an outlet's regularized rating, or the lesser of an
-    /// exchange's weir and orifice; zero for a pump.
+    /// the upstream level at `up`: an outlet's regularized rating, the lesser of an
+    /// exchange's weir and orifice, an orifice's or weir's law; zero for a pump. `forward` is
+    /// whether `up` is the `from` end (a side-flow weir's law depends on the direction).
     #[must_use]
-    pub fn free_flow(&self, up: f64) -> f64 {
+    pub fn free_flow(&self, up: f64, forward: bool) -> f64 {
         if let StructureKind::Outlet { z_outlet, c, b } = self.kind {
             return outlet_rating(up - z_outlet, c, b).0;
+        }
+        if let StructureKind::Weir(w) = self.kind {
+            return w.law(up, w.crest, forward).0;
+        }
+        if let StructureKind::Rating(r) = &self.kind {
+            return r.law(up, r.crest, forward).0;
+        }
+        if let StructureKind::Orifice {
+            crest,
+            height,
+            c_orif,
+            h_crit,
+        } = self.kind
+        {
+            return orifice_law(crest, height, c_orif, h_crit, up, crest).0;
         }
         let StructureKind::Exchange {
             crest,
@@ -202,11 +654,26 @@ impl Structure {
         (weir * over.powf(1.5)).min(qo)
     }
 
-    /// The slope of [`Self::free_flow`] at `up`.
+    /// The slope of [`Self::free_flow`] at `up`, in the direction `forward`.
     #[must_use]
-    pub fn free_slope(&self, up: f64) -> f64 {
+    pub fn free_slope(&self, up: f64, forward: bool) -> f64 {
         if let StructureKind::Outlet { z_outlet, c, b } = self.kind {
             return outlet_rating(up - z_outlet, c, b).1;
+        }
+        if let StructureKind::Weir(w) = self.kind {
+            return w.law(up, w.crest, forward).1;
+        }
+        if let StructureKind::Rating(r) = &self.kind {
+            return r.law(up, r.crest, forward).1;
+        }
+        if let StructureKind::Orifice {
+            crest,
+            height,
+            c_orif,
+            h_crit,
+        } = self.kind
+        {
+            return orifice_law(crest, height, c_orif, h_crit, up, crest).1;
         }
         let StructureKind::Exchange {
             crest,
@@ -279,6 +746,36 @@ impl Structure {
                 let (q, k) = if qw <= qo { (qw, dqw) } else { (qo, dqo) };
                 (sign * q - k * (eta_from - eta_to), k)
             }
+            &StructureKind::Orifice {
+                crest,
+                height,
+                c_orif,
+                h_crit,
+            } => {
+                let (up, down) = (eta_from.max(eta_to), eta_from.min(eta_to));
+                let sign = if eta_from >= eta_to { 1.0 } else { -1.0 };
+                let (q, du, dd) = orifice_law(crest, height, c_orif, h_crit, up, down);
+                // Free (the lower side at or below the crest): the law depends on `up` alone.
+                // Submerged: the symmetric link's single slope is the mean of the two (spec 6.1).
+                let k = if down <= crest { du } else { 0.5 * (du - dd) };
+                (sign * q - k * (eta_from - eta_to), k)
+            }
+            StructureKind::Weir(w) => {
+                let forward = eta_from >= eta_to;
+                let (up, down) = (eta_from.max(eta_to), eta_from.min(eta_to));
+                let sign = if forward { 1.0 } else { -1.0 };
+                let (q, du, dd) = w.law(up, down, forward);
+                let k = if down <= w.crest { du } else { 0.5 * (du - dd) };
+                (sign * q - k * (eta_from - eta_to), k)
+            }
+            StructureKind::Rating(r) => {
+                let forward = eta_from >= eta_to;
+                let (up, down) = (eta_from.max(eta_to), eta_from.min(eta_to));
+                let sign = if forward { 1.0 } else { -1.0 };
+                let (q, du, dd) = r.law(up, down, forward);
+                let k = if down <= r.crest { du } else { 0.5 * (du - dd) };
+                (sign * q - k * (eta_from - eta_to), k)
+            }
             StructureKind::Pump { curve } => {
                 let rise = eta_to - eta_from;
                 let first = curve[0];
@@ -301,7 +798,7 @@ impl Structure {
 /// A 2D face between two cells (spec 3.2). Its flow area at level `η` is
 /// `Σ w_p max(0, η − z_p)` over the pixels along the face, and its wet width `Σ_{z_p ≤ η} w_p`.
 /// Under full momentum, advection along the face normal is momentum-conservative and upwind
-/// (spec 4.3); the cross terms are later work.
+/// (spec 4.3); under Stelling–Duinmeijer the cross terms are included too.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Face {
     /// One cell (or a fixed head).
@@ -324,6 +821,13 @@ pub struct Face {
     /// `None` is a wall (no flow). A side beyond a fixed head continues the face's own flow
     /// (zero gradient) whatever this says (spec 4.3).
     pub beyond: [Option<f64>; 2],
+    /// The parallel faces on the low and high transverse side, if any: on an x-face, the
+    /// x-faces south and north of it. Used by the cross terms (spec 4.3).
+    pub side: [Option<usize>; 2],
+    /// The transverse faces bounding this face's momentum control volume: `[low, high]`
+    /// sides, each `[from cell's, to cell's]`. Their positive direction must run from the low
+    /// side to the high side. Absent faces carry no flow.
+    pub corner: [[Option<usize>; 2]; 2],
 }
 
 /// The momentum model (spec 4.3).
@@ -359,6 +863,10 @@ pub struct StepOptions {
     pub newton: NewtonOptions,
     /// The advection scheme of 2D faces (spec 4.3).
     pub face_advection: FaceAdvection,
+    /// An optional accuracy limit on 2D faces: `(|u| + √(g h)) Δt / L ≤ wave_courant` on every
+    /// wet face, `h` its hydraulic depth (spec 4.4). Not needed for stability; for rapidly
+    /// varied flow and refinement studies at a fixed Courant number.
+    pub wave_courant: Option<f64>,
     /// EPA SWMM's `NORMAL_FLOW_LIMITED` for conduits, in the SWMM 5 compatibility mode only
     /// (spec 8). `None`: no limit (the default engine).
     pub normal_flow_limit: Option<NormalFlowLimit>,
@@ -379,12 +887,14 @@ pub enum NormalFlowLimit {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum FaceAdvection {
     /// Momentum-conservative upwind flux difference on the discharge, with SWMM's partial
-    /// damping between Froude 1/2 and 1 and no advection at or above 1 (Stage 2a).
-    #[default]
+    /// damping between Froude 1/2 and 1 and no advection at or above 1, and no cross terms
+    /// (Stage 2a; the default until the Stelling–Duinmeijer scheme replaced it).
     Damped,
     /// Stelling & Duinmeijer (2003), in full: the face velocity is the momentum unknown, the
     /// momentum flux is divided by the mean cross-section of the two cells, and advection is
-    /// active at every Froude number on faces deeper than [`SD_FILM_DEPTH`].
+    /// active at every Froude number on faces deeper than [`SD_FILM_DEPTH`], with the cross
+    /// terms. The default (spec 4.3).
+    #[default]
     StellingDuinmeijer,
 }
 
@@ -473,7 +983,8 @@ impl Default for StepOptions {
             conduit_damping: true,
             structure_theta: 0.5,
             g: STANDARD_GRAVITY,
-            face_advection: FaceAdvection::Damped,
+            face_advection: FaceAdvection::StellingDuinmeijer,
+            wave_courant: None,
             normal_flow_limit: None,
             newton: NewtonOptions::default(),
         }
@@ -797,7 +1308,32 @@ pub fn step(
                         0.0
                     }
                 };
-                explicit -= dt * area * adv_u;
+                // The cross terms: transverse advection of u through the two sides of the
+                // momentum control volume, in the same conservative upwind form (spec 4.3).
+                let corner_q = |s: usize| {
+                    f.corner[s]
+                        .iter()
+                        .flatten()
+                        .map(|&c| 0.5 * state.q[nf0 + c])
+                        .sum::<f64>()
+                };
+                let side_u = |s: usize| f.side[s].map_or(0.0, face_u);
+                let (q_lo, q_hi) = (corner_q(0), corner_q(1));
+                let cross = if q_lo == 0.0 && q_hi == 0.0 {
+                    0.0
+                } else {
+                    let u_lo = if q_lo > 0.0 { side_u(0) } else { u };
+                    let u_hi = if q_hi >= 0.0 { u } else { side_u(1) };
+                    let hbar = 0.5
+                        * (cross_section(f.from, f.length, area)
+                            + cross_section(f.to, f.length, area));
+                    if hbar > 0.0 {
+                        ((q_hi * u_hi - q_lo * u_lo) - u * (q_hi - q_lo)) / (f.length * hbar)
+                    } else {
+                        0.0
+                    }
+                };
+                explicit -= dt * area * (adv_u + cross);
             } else {
                 explicit -= sigma * dt * (flux_to - flux_from) / f.length;
             }
@@ -1072,9 +1608,23 @@ fn solve_links(
             let implicit_part = if clipped[j] { 0.0 } else { th[j] * dt * g[j] };
             implicit_part + (1.0 - th[j]) * dt * q[j]
         };
+        // A structure in its tangent regime is G + k (η_from − η_to) with
+        // G = Q^n − k (η_from^n − η_to^n): G alone may be far larger than the flow and of the
+        // other sign (a law convex in its head). Its explicit outflow is Q^n, which the limiter
+        // scales, keeping the restoring part k Δ(η_from − η_to) (spec 6.1).
+        let tangent_structure = |j: usize| {
+            (nc..nc + ns).contains(&j) && matches!(regime[j], Regime::Tangent) && !clipped[j]
+        };
+        let outflow_of = |j: usize, g: &[f64], q: &[f64]| {
+            if tangent_structure(j) {
+                dt * q[j]
+            } else {
+                explicit_of(j, g, q)
+            }
+        };
         let mut out = vec![0.0; nv];
         for (j, &(from, to)) in ends.iter().enumerate() {
-            let e = explicit_of(j, &big_g, &q_old);
+            let e = outflow_of(j, &big_g, &q_old);
             match (from, to) {
                 (End::Volume(a), _) if e > 0.0 => out[a] += e,
                 (_, End::Volume(bb)) if e < 0.0 => out[bb] -= e,
@@ -1089,14 +1639,16 @@ fn solve_links(
             .collect();
         let mut limited = 0;
         for (j, &(from, to)) in ends.iter().enumerate() {
-            let e = explicit_of(j, &big_g, &q_old);
+            let e = outflow_of(j, &big_g, &q_old);
             let f = match (from, to) {
                 (End::Volume(a), _) if e > 0.0 => factor[a],
                 (_, End::Volume(bb)) if e < 0.0 => factor[bb],
                 _ => 1.0,
             };
             if f < 1.0 {
-                if !clipped[j] {
+                if tangent_structure(j) {
+                    big_g[j] -= (1.0 - f) * q_old[j];
+                } else if !clipped[j] {
                     big_g[j] *= f;
                 }
                 q_old[j] *= f;
@@ -1291,9 +1843,9 @@ fn solve_links(
                         // during the step, so the tangent was in the wrong regime.
                         let from_up = st.kind.one_way() || state.eta[f] >= state.eta[t];
                         let up = if from_up { state.eta[f] } else { state.eta[t] };
-                        let k = st.free_slope(up);
+                        let k = st.free_slope(up, from_up);
                         if k > 0.0 {
-                            let q = st.free_flow(up);
+                            let q = st.free_flow(up, from_up);
                             regime[j] = Regime::Free {
                                 from_up,
                                 q0: q,
@@ -1314,17 +1866,42 @@ fn solve_links(
             continue;
         }
         if transfers.is_none() && regime.iter().any(|r| matches!(r, Regime::Free { .. })) {
-            transfers = Some(
-                (0..nl)
-                    .filter_map(|j| {
-                        let Regime::Free { from_up, .. } = regime[j] else {
-                            return None;
-                        };
-                        let moved = dt * (th[j] * q_new[j] + (1.0 - th[j]) * q_old[j]);
-                        Some((j, moved, if from_up { q_new[j] } else { -q_new[j] }))
-                    })
-                    .collect(),
-            );
+            let mut t: Vec<(usize, f64, f64)> = (0..nl)
+                .filter_map(|j| {
+                    let Regime::Free { from_up, .. } = regime[j] else {
+                        return None;
+                    };
+                    let moved = dt * (th[j] * q_new[j] + (1.0 - th[j]) * q_old[j]);
+                    Some((j, moved, if from_up { q_new[j] } else { -q_new[j] }))
+                })
+                .collect();
+            // Pass A drains a volume only to within its solver tolerance, so what it moved can
+            // exceed what the volume held at time n plus its own inflow by that much, which
+            // pass B could not take from it. Such an excess, within twice the tolerance, is
+            // removed; a larger one is water the volume received from other links.
+            let upstream = |j: usize| {
+                let (f, to) = vol_ends(j).expect("free");
+                match regime[j] {
+                    Regime::Free { from_up: true, .. } => f,
+                    _ => to,
+                }
+            };
+            let mut sent = vec![0.0; nv];
+            for &(j, moved, _) in &t {
+                sent[upstream(j)] += moved;
+            }
+            for (j, moved, _) in &mut t {
+                let u = upstream(*j);
+                let avail = net.volumes[u].volume(state.eta[u]) + dt * sources[u].max(0.0);
+                let n_opts = &opts.newton;
+                let tol = n_opts.atol_level * net.volumes[u].full_area()
+                    + n_opts.rtol * (avail + sent[u])
+                    + ATOL_FLOOR;
+                if sent[u] > avail && sent[u] <= avail + 2.0 * tol {
+                    *moved *= avail / sent[u];
+                }
+            }
+            transfers = Some(t);
             continue;
         }
         for &(j, _, q) in transfers.iter().flatten() {
@@ -1358,19 +1935,32 @@ fn outlet_rating(h: f64, c: f64, b: f64) -> (f64, f64) {
 
 /// The free regime of a structure between two volumes (spec 6.1, 7): the receiving level at
 /// or below the control level, the source level above it, so the flow depends on the source
-/// level only. An exchange receives on its lower side, strictly below the crest; an outlet
+/// level only. An exchange or orifice receives on its lower side, strictly below the crest; an outlet
 /// always discharges from `from`, and is free with `to` at or below `z_outlet` (its control
 /// level is then `z* = z_outlet`). Returns whether `from` is the upstream end, and the law's
 /// flow and slope at the upstream level.
 fn free_regime(st: &Structure, l_from: f64, l_to: f64) -> Option<(bool, f64, f64)> {
     let (from_up, up) = match st.kind {
-        StructureKind::Exchange { crest, .. } => {
+        StructureKind::Exchange { crest, .. }
+        | StructureKind::Orifice { crest, .. }
+        | StructureKind::Weir(Weir { crest, .. }) => {
             let (from_up, up, down) = if l_from >= l_to {
                 (true, l_from, l_to)
             } else {
                 (false, l_to, l_from)
             };
             if !(down < crest && up > crest) {
+                return None;
+            }
+            (from_up, up)
+        }
+        StructureKind::Rating(Rating { crest, gated, .. }) => {
+            let (from_up, up, down) = if l_from >= l_to {
+                (true, l_from, l_to)
+            } else {
+                (false, l_to, l_from)
+            };
+            if !(down < crest && up > crest) || (gated && !from_up) {
                 return None;
             }
             (from_up, up)
@@ -1383,7 +1973,7 @@ fn free_regime(st: &Structure, l_from: f64, l_to: f64) -> Option<(bool, f64, f64
         }
         StructureKind::Pump { .. } => return None,
     };
-    let (q, k) = (st.free_flow(up), st.free_slope(up));
+    let (q, k) = (st.free_flow(up, from_up), st.free_slope(up, from_up));
     (k > 0.0).then_some((from_up, q, k))
 }
 
@@ -1449,14 +2039,30 @@ fn inertial_damping(u: f64, area: f64, top_width: f64, g: f64) -> f64 {
 /// when nothing flows.
 #[must_use]
 pub fn stable_dt(net: &Network, state: &State, opts: &StepOptions, courant: f64) -> f64 {
-    if opts.momentum == Momentum::LocalInertial {
-        return f64::INFINITY;
-    }
     let level = |e: End| match e {
         End::Volume(i) => state.eta[i],
         End::Head(h) => h,
     };
+    let nf0 = net.conduits.len() + net.structures.len();
     let mut dt = f64::INFINITY;
+    // The optional gravity-wave limit on wet faces (spec 4.4), for every momentum model.
+    if let Some(cw) = opts.wave_courant {
+        for (k, f) in net.faces.iter().enumerate() {
+            let lev = level(f.from).max(level(f.to));
+            let (area, width) = (f.section.volume(lev), f.section.slope(lev));
+            if area > 0.0 && width > 0.0 {
+                let u = match opts.face_advection {
+                    FaceAdvection::Damped => state.q[nf0 + k] / area,
+                    FaceAdvection::StellingDuinmeijer => face_velocity(state, nf0, k, area),
+                };
+                let speed = u.abs() + (opts.g * area / width).sqrt();
+                dt = dt.min(cw * f.length / speed);
+            }
+        }
+    }
+    if opts.momentum == Momentum::LocalInertial {
+        return dt;
+    }
     for (j, k) in net.conduits.iter().enumerate() {
         let (h_from, h_to) = (level(k.from) - k.z_from, level(k.to) - k.z_to);
         let area = k.section.area(0.5 * (h_from.max(0.0) + h_to.max(0.0)));
@@ -1467,7 +2073,6 @@ pub fn stable_dt(net: &Network, state: &State, opts: &StepOptions, courant: f64)
     // Faces where advection is active, as in `step`. Explicit upwind advection
     // in 2D is bounded by the sum over each cell's outflowing faces, Δt Σ_out |u_f| / L_f
     // (spec 4.4); a single face's own number is the special case of a cell with one outflow.
-    let nf0 = net.conduits.len() + net.structures.len();
     let mut rate = vec![0.0_f64; net.volumes.len()];
     for (k, f) in net.faces.iter().enumerate() {
         let lev = level(f.from).max(level(f.to));

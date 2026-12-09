@@ -147,6 +147,8 @@ Substituting the momentum update gives one **mildly nonlinear system**:
 
 Every explicit part of a link's flux, `θ Δt G_j + (1 − θ) Δt Q_j^n`, is checked against the volume it leaves. If a volume's explicit outflows add up to more than it holds at time `n` (plus its own inflow over the step), each of those outflows is scaled by `available / outflow`. The scaled flux is used at both ends of the link and in the new discharge, so mass is conserved exactly. This removes the failure behind the `θ < 1` and advection blow-ups described in Sections 4.1 and 4.3: an explicit term can no longer ask a volume for water it does not have. Each step reports how many links were limited.
 
+A structure on its tangent (Section 6.1) is the exception. Its `G = Q^n − k (η_l^n − η_r^n)` is not a flow: for a law convex in its head it can be several times the flow and of the other sign. A reversed head rating with `b = 1.66` had `G = +31.8 m³/s` against a flow of −2.2 m³/s. Scaling that `G` scaled the wrong volume and the wrong amount, and the step moved 32.6 m³ where the law allowed 16.2. So a tangent structure's explicit outflow is its flow, `Δt Q^n`. The limiter scales that and keeps the restoring part `k Δ(η_l − η_r)` whole.
+
 ### 4.3 Advection and the model hierarchy
 
 `G_j^n` is explicit. There are three options, all in the same framework:
@@ -157,15 +159,17 @@ Every explicit part of a link's flux, `θ Δt G_j + (1 − θ) Δt Q_j^n`, is ch
    - **Test results:** with the explicit-outflow limiter, this form passes the random-network tests and gives 0.30 mm on A1D-005.
    - **What it does not do:** it does not resolve hydraulic jumps; damping simply removes advection in supercritical flow. Replacing it with Stelling & Duinmeijer is Stage 1b work, gated on the Bélanger and SWASHES cases.
    - **Without the limiter,** this advection blew up on one random network, with flows reaching 10⁸ m³/s. Damping alone did not prevent it.
-   - **2D faces (Stage 2a)** use the momentum-conservative upwind form along the face normal. A face's advection is the difference of the cell-centre fluxes `Q̄ u` of its two cells, where `Q̄` is the mean of the cell's two faces on that axis and `u` is the velocity of the upwind one. For steady flow this reduces to the conduit form.
+   - **2D faces, damped scheme (Stage 2a; now the option `face_advection = Damped`, CLI `--damped-advection`)** use the momentum-conservative upwind form along the face normal. A face's advection is the difference of the cell-centre fluxes `Q̄ u` of its two cells, where `Q̄` is the mean of the cell's two faces on that axis and `u` is the velocity of the upwind one. For steady flow this reduces to the conduit form.
      - **Damping:** faces at `Fr ≥ 1`, which include the thin films at a moving shoreline, carry no advection, feed no velocity to their neighbours, and do not limit the time step.
-     - **Cross terms:** the cross terms (`∂(qv)/∂y` for x-faces) are not yet included.
+     - **Cross terms:** under the damped scheme the cross terms (`∂(qv)/∂y` for x-faces) are not included; Stelling–Duinmeijer includes them (below).
      - **Measured limits (`docs/results/stage2a-1d-cases.md`).** The partial damping between Froude 1/2 and 1 is a model error on faces: the subcritical bump (A1F-040) keeps a 1.7 cm error at its crest on every grid. Removing it fixes that case but lets the sheet flow below a surcharging manhole (A12-010) oscillate. With advection off at Froude 1 and above, a dry-bed dam-break front (A1F-010) runs 240 m behind. Both point to the Stelling–Duinmeijer scheme above as the next step for faces.
-     - **Stelling–Duinmeijer for faces (Stage 2a, option `face_advection = StellingDuinmeijer`, CLI `--stelling-duinmeijer`; not yet the default).** The adopted direction for faces (owner decision, 2026-12-09; `docs/results/stage2a-stelling-duinmeijer.md`):
+     - **Stelling–Duinmeijer for faces (the default for 2D faces; `face_advection = StellingDuinmeijer`).** The adopted direction for faces (owner decision, 2026-12-09; `docs/results/stage2a-stelling-duinmeijer.md`, made the default in `docs/results/stage2a-sd-default.md`):
        - *Velocity as the momentum unknown* (Casulli 1990; Stelling & Duinmeijer 2003). The state keeps each face's area from the step that produced its discharge, so `u^n = Q^n / A^{n−1}`. The update is `G = [A^n (u^n − Δt a_u) − (1 − θ) …] / (1 + Δt γ)`, and `Q^{n+1} = A^n u^{n+1}`. The water-level system is unchanged. With `Q` as the unknown instead, a conservative flux difference spreads a face's momentum over its flow area rather than over its control volume. At a wetting front the two differ by a factor of 2, and A1F-010's front lag halves when the state is `u`.
        - *Two depths.* The face's area (subgrid conveyance, Section 3.2) carries continuity and the pressure term. `h̄`, the mean of the two cells' cross-sections (volume over the distance between centres), is the mass of the momentum control volume (Zijlema 2019, eqs. 23–25).
        - *Advection `a_u`.* Where the speed rises towards the face from upstream (a contraction), the energy-head form `u ∂u/∂x`, upwind. Elsewhere the momentum-conservative form `[Δ(q̄ u*) − u Δq̄] / (Δx h̄)`: `q̄` is the mean of a cell's two face discharges on the axis, and `u*` the velocity of the upwind face. It is active at every Froude number on faces with hydraulic depth of at least 1e-8 m (`SD_FILM_DEPTH`, Zijlema 2019). There is no damping. A 1 mm threshold left a grid-independent error at Thacker's moving shoreline: the convergence order was 0.63, against 0.85 at 1e-8 m.
-       - *Open before it can be the default:* the dry-bed tip (A1F-010 volume front −52 m against 9.8 m), the cross terms, and EA4 under this scheme. With S–D the gate passes all twelve expected cases, and A1F-040 passes as well.
+       - *Dry-bed front.* A1F-010's remaining lag was the step size, not the scheme: at `u = 0` nothing limits the first steps, and the semi-implicit pressure lets them be long. With the case's fixed Courant number 0.5 (the wave limit of Section 4.4), the volume front errors are −18.8, −10.9, −5.3 and −2.4 m on the four grids, within 9.8 m on the finest, with a convergence verdict that is still inconclusive (order 0.79, interval 0.72 to 0.86 against 0.8; `docs/results/stage2a-wetting-front.md`). Under the damped scheme the same limit leaves −115 m.
+       - *Cross terms.* The transverse advection of `u` (`∂(q_y u)/∂y` on an x-face) in the same momentum-conservative upwind form: `[Δ_y(Q_c u*) − u Δ_y Q_c] / (L h̄)`. `Q_c` is the transverse discharge through each side of the face's momentum control volume: the mean of the from- and to-cells' transverse faces on that side. `u*` is the velocity of the upwind parallel face, or of this face where the flow leaves the control volume. With the face's control volume `L` long and `W` wide, `L h̄` is the depth times `L W`, so the denominator is the one the normal term uses. Where a parallel face is missing (a wall or a dry face), its velocity is zero. Boundary faces to a fixed head carry no cross terms. The mesh names each face's parallel neighbours (`side`) and its transverse faces (`corner`), all positive from the low side to the high side.
+       - *Status.* With the cross terms, S–D passes all twelve expected cases including EA4 (`docs/results/stage2a-cross-terms.md`), and A1F-040 passes as well; A1F-010 is accurate, with its convergence order inconclusive. It is the default: the gate passes under it, with A1F-040 among the expected passes. Conduits keep the damped form of Stage 1a.
      - **Edges:** where a face has no neighbour beyond its cell, the flux there is a wall's (zero) unless the edge is open. Beyond a fixed head it continues the face's own flow (zero gradient), so outflow leaves with its momentum. Beyond an inflow edge it is the edge's inflow, at the face's area, so inflow enters with its momentum. Measured on A2A-010: treating the outlet as a wall raised the depth near it by `u²/g` (7.7 mm), and the error did not fall with the grid; with these two rules the mean error is 0.16 mm.
    - **Why 2D needs advection (measured).** The local-inertial model drops `∂(h u²)/∂x`. In Thacker's bowl the velocity is uniform, so `u ∂u/∂x` vanishes but `∂(h u²)/∂x = u² ∂h/∂x` does not. Without it, the depth error stayed at 0.1 mm on every grid and time step: a model error of order `Fr²`, which would fail Benchmark1D2D's convergence-order test. With it, the error converges at first order (below).
 2. **Local inertial.** No advection term, so there is no advective limit.
@@ -178,6 +182,7 @@ The default is a review decision (Section 12).
 The user sets the maximum step. The engine reduces it only when an explicit constraint binds: the advective Courant number under option 1, or a control-rule or structure event. Every reduction is logged with its cause. Stage 1a implements the Courant part:
 - `stable_dt` gives the largest step that keeps every wet link at or under a chosen Courant number.
 - **2D faces: the bound is per cell.** Explicit upwind advection is stable, and keeps depths non-negative, only while each cell's summed outflow stays within one cell: `Δt Σ_out |u_f| / L_f ≤ C`, summed over the cell's outflowing faces where advection is active (Zijlema 2019, eq. 38, there in 1D; D-Flow FM likewise scales its face Courant numbers by cell volume). A face's own number `|u| Δt / L` is the case of a cell with one outflow, so 1D strips are unchanged. Measured (`docs/results/stage2a-cell-courant.md`): with the per-face bound, at a nominal 0.9, the cells below the surcharging manhole of A12-010 reached a summed 1.08, because `|u| + |v|` there is 1.2 times the larger component. Undamped advection then oscillated, which the face damping had been hiding (Section 4.3).
+- **Wave limit (optional accuracy limit, `wave_courant`, CLI `--wave-courant C`).** `Δt (|u| + √(g h)) / L ≤ C` on every wet face, `h` the face's hydraulic depth (area over top width). The semi-implicit pressure does not need it for stability, and it is off by default. It is the explicit schemes' condition (Bates et al. 2010, with `|u|` added), and gives a refinement study the fixed Courant number some cases specify: A1F-010 sets `fixed_courant: 0.5`, and the score script passes `--wave-courant 0.5` for it. It applies under every momentum model.
 - `advance` steps over an interval with it and counts the reduced steps.
 - A single step that would exceed Courant number 1 under full momentum, for a conduit or for any cell's summed faces, is refused, not taken.
 
@@ -203,7 +208,7 @@ The user sets the maximum step. The engine reduces it only when an explicit cons
   - every volume stays non-negative, `V_i(η_i) ≥ 0`, and continuity holds exactly. So no volume is drained below empty, and no depth clipping is needed. (A dry volume's `η` may sit below its bed; its depth is `0`.)
 - **Where the textbook guarantees can fail:** Inundate's code must meet those hypotheses exactly, so any departure is a spec change. A known trap, found in related work, is a volume function that returns a non-zero slope below the bed. That breaks finite termination while monotone convergence still holds.
 - **Tolerance and reporting:** the stopping test is on each volume's residual, in m³. It is at most `atol_level · A_i + rtol · scale_i + 10⁻¹⁵ m³`, where:
-  - `A_i` is the volume's full plan area;
+  - `A_i` is the volume's full plan area: `p_i` far above everything, except for a storage unit, whose area curve keeps growing above its full depth (Section 6.1). There it is `p_i` at the unit's full depth. Taking `p_i` far above a growing curve gave an infinite tolerance, and with it a mass error of 0.018 m³ over a 360-step test run (`reads_every_storage_shape`);
   - `atol_level` is 10⁻¹² m;
   - `scale_i` is the size of the residual's terms, including the rounding from representing levels (`rtol = 10⁻¹²`).
 
@@ -215,6 +220,7 @@ This is written from the method as understood here. Checking it line by line aga
 
 1. **The split.** Each `V_i = P_i − Q_i`, with `P_i` and `Q_i` non-decreasing and convex, and slopes `p_i = P_i'` and `q_i = Q_i'`. Both are zero below the volume's lowest point.
    - Open terrain and prismatic storage: `Q_i = 0`.
+   - A storage unit with an area curve (Section 6.1): the Jordan split of the area. `p_i` collects every rise of the area and `q_i` every fall, so `Q_i = 0` unless the curve narrows with depth.
    - A closed conduit: `p_i` is the running maximum of the top width (times length), and `q_i = p_i − V_i'`.
 2. **Outer iteration (`m`).** `Q` is replaced by its tangent at `η^m`. Because `Q` is convex, the tangent lies below `Q`, so the linearized volume function lies at or above `V`. Each outer solution is therefore at or below the true solution, and the outer iterates increase monotonically. The first outer iterate starts from each volume's lowest point, where `q = 0`.
 3. **Inner iteration (`k`).** Starting from `max(η^m, starting level)`, where the starting level is normally the previous time level, Newton's method is applied to `P(η) − Q(η^m) − q(η^m)(η − η^m) + T η = b`, which is convex in `η`. Each step solves the symmetric system `(diag(p(η^{m,k}) − q(η^m)) + T) η^{m,k+1} = right-hand side`. After the first step the iterates lie at or above the outer solution and decrease monotonically. For piecewise-linear volume functions, such as subgrid pixels, Newton's method terminates in finitely many steps in exact arithmetic.
@@ -259,6 +265,8 @@ The weight is non-oscillatory: `θ_j = max(1/2, 1 − 1/z)`, with stiffness `z =
 - a clipped outflow (pass A, or to a fixed head) drains its source below the level it discharges above, `max(z_outlet, H)` or the crest, and its tangent's root lies below that level (other links may drain it below; that needs no chord);
 - a free structure's receiving level ends above the control level after pass B: the structure became submerged within the step, and the free law ignored that. It is solved again as a symmetric link on the chord between the two levels.
 
+Pass A drains its source only to within the solver's tolerance, so what a free structure moves can exceed by that much what its source held at time `n` plus its own inflow. Pass B could not then take it: the source would need a negative volume, and the step failed. An excess of up to twice the tolerance is therefore removed from the transfers. A larger excess is real, water the source received from its other links during the step, and is kept.
+
 On the chord, `Q^{n+1} = k_s (η_l − η_r)` (or `k_s max(0, η_l − level)` when clipped), with the non-oscillatory weight for `k_s`. A concave law lies above its chord below its time-`n` head, and with that weight the level difference after the step has the sign it had before: `D^{n+1} (1 + θ z) ≥ D^n (1 − (1 − θ) z) ≥ 0`. So the chord never carries water past its source's level. It is first order, so it is used only where the tangent fails. A link changes regime only forwards (tangent, free, free on the chord, chord), so these re-solves end after at most three per structure and need no budget of their own; they are counted with the one-way re-solves in the step report. A 1 m² surface cell over a surcharging manhole, which the free law had filled to 3.76 m above a manhole level of 2.0 m in one second (issue #11), now ends below the manhole level at every step from 0.1 s to 60 s.
 
 **Outlet with a power-law rating** `Q = C h^b`, `0 ≤ b ≤ 3`:
@@ -268,13 +276,90 @@ On the chord, `Q^{n+1} = k_s (η_l − η_r)` (or `k_s max(0, η_l − level)` w
 - The outlet carries no reverse flow.
 - Exponents above 1 (a Manning rating has `b = 5/3`, a V-notch weir `5/2`) are second order too: the tank test measures the same ratio, 4.0 per halving, for `b` = 0.5, 0.7, 1, 5/3 and 5/2. The tangent of a convex rating lies below it, so the clipped update cannot overshoot.
 
+**Orifice** (EPA SWMM 5.2.4 `link.c`, `orifice_getInflow` and `orifice_getFlow`): a circular or closed rectangular opening of height `D` and area `A`, in the side or the bottom of its upstream node, with its crest at that node's invert plus the orifice's offset. `C_o = C_d A √(2g)`. With `up` and `down` the higher and lower of the two levels, measured from the crest as `u` and `w`:
+- **Side orifice:**
+  - Below the crown (`u < D`) it is a weir: `Q = C_o √(D/2) (u/D)^{3/2}`.
+  - At and above the crown it is an orifice on the head over the higher of mid-opening and `down`: `Q = C_o √(up − max(crest + D/2, down))`.
+  - The two agree at the crown when `down` is below the crest.
+- **Bottom orifice:**
+  - On the head `h = up − max(crest, down)`, it is a weir below the critical head `h_c = (C_d / 0.414) A/P`, with `P` the opening's perimeter: `Q = C_o √h_c (h/h_c)^{3/2}`.
+  - At and above `h_c` it is an orifice: `Q = C_o √h`.
+  - The two agree at `h_c`.
+- **Submerged weir flow** (`down` above the crest, weir branch): Villemonte's factor `(1 − (w/u)^{3/2})^{0.385}`, as EPA SWMM applies it.
+- **Above the switch** (the crown, or `h_c`) the flow is the lesser of the weir, continued, and the orifice. When the lower side is below the crest that is the orifice, as in EPA SWMM. When it is above, EPA SWMM jumps at the switch from the Villemonte-reduced weir to the orifice. Inundate continues the weir until the two meet, so the law is continuous, as the exchange's is (Section 7).
+
+Flow runs both ways: from the higher level to the lower. The orifice is free while the lower side is below its crest; there the law depends on the higher level only, and it is solved as Section 7's exchanges are. When submerged it is a symmetric link. The law then depends on both levels, not on their difference alone, so its slope `k` is the mean of `∂Q/∂up` and `−∂Q/∂down`. This is exact where the law is a function of the difference, and the symmetric matrix needs a single `k`.
+
+Two regularizations bound the slope, and each changes the flow only within 1 mm:
+- the orifice branch is linear through zero below 1 mm of head, as for exchanges;
+- when the two levels are within 1 mm of each other and `down` is above the crest, the flow is the law at 1 mm of difference scaled linearly to zero. Villemonte's factor has an unbounded slope as `w → u`.
+
+**What Inundate does differently from EPA SWMM:**
+- **The switch.** Inundate's continuous switch replaces EPA SWMM's jump. Both laws are monotone, but EPA SWMM's is discontinuous. A unit whose steady outflow falls inside the jump cannot settle. In the test deck (`docs/results/inp-orifices.md`) it chattered between the two branches, by ±7 mm and from 13.3 to 15.7 cfs, before this change.
+- EPA SWMM gives each end node half of an "equivalent length" of free surface (`orifice_validate`, at least 200 ft times the opening's width) to steady its node updates. Inundate's implicit levels do not need it, and structures hold no water.
+- `g` is Inundate's 9.80665 m/s². EPA SWMM uses 32.2 ft/s² in US units, which changes `C_o` by 0.04 %.
+
+Not yet read:
+- flap gates on orifices (EPA SWMM's ARMCO head loss);
+- control settings, which need `[CONTROLS]`. Without them an orifice stays fully open, and its opening rate has no effect.
+
+**Weir** (EPA SWMM 5.2.4 `link.c`, `weir_getInflow`, `weir_getFlow` and `weir_validate`): an opening of height `D` from its crest, at its upstream node's invert plus the weir's offset. With `up` and `down` the higher and lower of the two levels, measured from the crest as `u` and `w`, the free flow on a head `h` is the sum of two sections:
+- the central section, `Q₁ = c₁ max(L − 0.1 n h, 0)^m h^p`, with `L` the crest length and `n` the number of end contractions. `(m, p) = (1, 3/2)`, except for a side-flow weir in its forward direction, `(0.83, 1.67)`; reversed, it is a transverse weir, as in EPA SWMM;
+- the end sections, `Q₂ = c₂ h^{5/2}`: a V-notch's whole flow, or a trapezoid's sloping sides.
+
+EPA SWMM's types map onto it as follows. `s` is the mean side slope (horizontal per vertical) and `C_d`, `C_{d2}` are the file's coefficients:
+
+| Type | Section | `c₁`, `L`, `n` | `c₂` | Villemonte exponent of `Q₁` |
+| :--- | :--- | :--- | :--- | :--- |
+| `TRANSVERSE` | `RECT_OPEN` | `C_d`, width, `EndCon` | 0 | 3/2 |
+| `SIDEFLOW` | `RECT_OPEN` | `C_d`, width, `EndCon` | 0 | 5/3 |
+| `V-NOTCH` | `TRIANGULAR` | 0 | `C_d s` | (5/2) |
+| `TRAPEZOIDAL` | `TRAPEZOIDAL` | `C_d`, bottom width, 0 | `C_{d2} s` | 3/2 |
+
+EPA SWMM evaluates these formulas in the file's units, so its coefficients carry them: in SI, `c = C_d · (flow unit) / (length unit)^{5/2}`, which is `C_d √0.3048` for US units.
+
+- **Submerged** (`down` above the crest): each section is reduced by Villemonte's factor `(1 − (w/u)^e)^{0.385}`, with `e` from the table for `Q₁` and `5/2` for `Q₂`, as EPA SWMM applies it.
+- **Above the crown** (`u ≥ D`):
+  - A weir that cannot surcharge has its head held at `D`; Villemonte's ratio still uses `u`.
+  - A weir that can (EPA SWMM's default) becomes an equivalent orifice, `Q = C_s √(up − max(crest + D/2, down))`, with `C_s` the free flow at `h = D` over `√(D/2)`. As for side orifices, the flow is the lesser of this and the weir, continued, so the law is continuous. When `down` is below the crest that is EPA SWMM's law exactly; when it is above, EPA SWMM jumps at the crown and Inundate does not.
+- **End contractions.** EPA SWMM's `Q₁` falls when `0.1 n h` approaches `L`. Beyond the head where `∂Q₁/∂h = 0`, `h* = p L / (0.1 n (p + m))`, Inundate holds `Q₁` at its peak, because a law that falls as the head rises would push water uphill in the step's solve. EPA SWMM's formula is used below `h*`, which for a transverse weir is `6L/n`: three crest lengths of head with two contractions. Only a narrow, contracted weir reaches it.
+
+Flow runs both ways, and the weir is solved as orifices are: free while the lower side is below its crest, a symmetric link with `k` the mean of `∂Q/∂up` and `−∂Q/∂down` when submerged, and the same regularization within 1 mm of equal levels. EPA SWMM gives weirs no node surface area (`findNonConduitSurfArea`), and neither does Inundate.
+
+Not yet read: roadway weirs, flap gates on weirs, discharge-coefficient curves, and control settings.
+
+**EPA SWMM outlet** (EPA SWMM 5.2.4 `link.c`, `outlet_getInflow` and `outlet_getFlow`; `table.c`, `table_lookup`). An outlet is a rating `Q = R(h)` over a crest at its upstream node's invert plus its offset. `R` is a power law `C h^b` or a table. A table is interpolated linearly and held at its first and last flows beyond its ends. `up` and `down` are the higher and lower of the two levels, and the flow runs from `up`. The head `h` is:
+- `up − crest` for a depth rating (`/DEPTH`, the default);
+- `up − max(crest, down)` for a head rating (`/HEAD`).
+
+Below 1 mm of head, `R` is the line through zero and `(1 mm, R(1 mm))`. This makes the law continuous at the crest even when a table starts above zero, and keeps its slope bounded.
+
+Without a flap gate the outlet is two-way, as in EPA SWMM, which keeps the same crest in either direction. With one, nothing flows from `to` to `from`, and the outlet is a one-way structure.
+
+**What Inundate does differently from EPA SWMM:** a depth rating ignores the lower level. When both levels are above the crest, EPA SWMM's flow therefore jumps from `+R(up − crest)` to `−R(up − crest)` as the levels cross, and two tanks joined by it cannot settle. Inundate applies the weir's regularization: within 1 mm of equal levels, the flow is the law at 1 mm of difference scaled linearly to zero. The law is then continuous and monotone, the two tanks settle level, and the flow between them is what the tanks' own inflows need. The test deck (`docs/results/inp-outlets.md`) shows the difference. While its two tanks are level, EPA SWMM's flow alternates between −16.9 and +11.3 cfs from one report time to the next. Inundate's stays under 3 cfs. Both engines' levels agree within 0.02 ft.
+
+The outlet is solved as weirs are: free while the lower side is below the crest, otherwise a symmetric link with `k` the mean of `∂Q/∂up` and `−∂Q/∂down`. A falling rating table, a coefficient of zero, and an exponent outside `[0, 3]` are refused.
+
+Not yet read: control settings.
+
 **Flap gates.** A conduit may carry a flap gate (flow only from `from` to `to`). A gated conduit whose new flow comes out negative is closed and the step solved again, as for one-way structures. A gated outfall puts the gate on the conduit that reaches it.
 
 **Pump with a head–flow curve** (SWMM type 3):
 - The curve is given as points `(H_i, Q_i)`, with `Q` not increasing in `H`, interpolated linearly and clipped at the ends.
 - Its tangent on the segment containing the time-`n` head rise is the segment itself, so the update is exact while the operating point stays on that segment.
 
-**Storage units:** prismatic storage (constant plan area) is read in Stage 1b. Functional and tabular curves come later.
+**Storage units:** a storage unit's volume is `V = ∫ A(d)`, integrated exactly, with plan area `A(d)` given as one of three forms (EPA SWMM 5.2.4 `node.c`, `storage_getSurfArea` and `storage_getVolume`):
+- **Tabular:** `(depth, area)` points, linear between them. From zero depth up to the first point the area is linear from zero, or constant if that point is at zero depth. Above the last point it continues along the last segment, or stays level if that segment falls, as in `table_lookupEx`.
+- **Functional:** `A = a0 + a1 d^a2`, with `a0 ≥ 0`, `a1 ≥ 0` and `a2 ≥ 0`. An area that would fall below zero is refused.
+- **Shapes (cylindrical, conical, paraboloid, pyramidal):** `A = a0 + a1 d + a2 d²`, with coefficients from the shape's dimensions as EPA SWMM computes them.
+
+A network.json storage keeps its constant area. The volume's convex split is the Jordan decomposition of the area, as for conduit shapes (Section 5.2.1).
+
+Above its full depth a unit keeps its curve. EPA SWMM instead caps the volume there, which leaves the unit no storage slope. The flooding overflow (Section 8) holds the level within millimetres of the rim, and the positive slope keeps Section 3.4's condition.
+
+EPA SWMM's own volume beyond a table's last point follows the falling last segment down to zero area, and adds nothing beyond a one-point table. That disagrees with the area its depth update uses. Inundate integrates the area it uses, so the two agree, and the difference matters only for a table that ends below the unit's full depth.
+
+EPA SWMM's dynamic wave floors every node's surface area, storage units included, at `MIN_SURFAREA`. Inundate gives a storage unit only its own curve plus half of each attached conduit (Section 3.1). That differs only while a curve's area near empty is smaller than `MIN_SURFAREA`.
 
 **Outfalls joined by a structure:** a fixed outfall holds its stage. Free and normal outfalls sit at their invert, because there is no conduit section to set a normal or critical depth from.
 
@@ -331,14 +416,25 @@ A12-011's 3.1 mm is the weir's tail, not an error. With `dh/dt = −a h^{3/2}`, 
 
 ## 8. SWMM compatibility
 
-**Implemented (Stage 1b, first part).** `inundate run model.inp` reads `[OPTIONS]`, `[JUNCTIONS]`, `[OUTFALLS]` (FREE, NORMAL, FIXED, gated), `[CONDUITS]`, `[XSECTIONS]` (every EPA SWMM shape but `CUSTOM`, `IRREGULAR`, `STREET` and `FORCE_MAIN`; Section 3.3), `[INFLOWS]` (flow, time series, scale factor, baseline; as in EPA SWMM's `inflow.c`, `Q = sfactor · ts(t) + baseline`, with the series zero outside its time range and the baseline constant throughout), `[TIMESERIES]` (relative and dated entries; see below) and `[EVAPORATION]` (zero only), in CFS or CMS. Map, tag, label and report sections are skipped. SWMM's own solver controls (`HEAD_TOLERANCE`, `MAX_TRIALS`, `VARIABLE_STEP` and the like) are listed as notes. Any other section, option or element type is refused by name.
+**Implemented (Stage 1b, first part).** `inundate run model.inp` reads `[OPTIONS]`, `[JUNCTIONS]`, `[OUTFALLS]` (FREE, NORMAL, FIXED, gated), `[STORAGE]` and `[CURVES]` (see below), `[CONDUITS]`, `[ORIFICES]` (see below), `[XSECTIONS]` (every EPA SWMM shape but `CUSTOM`, `IRREGULAR`, `STREET` and `FORCE_MAIN`; Section 3.3), `[INFLOWS]` (flow, time series, scale factor, baseline; as in EPA SWMM's `inflow.c`, `Q = sfactor · ts(t) + baseline`, with the series zero outside its time range and the baseline constant throughout), `[TIMESERIES]` (relative and dated entries; see below) and `[EVAPORATION]` (zero only), in CFS or CMS. Map, tag, label and report sections are skipped. SWMM's own solver controls (`HEAD_TOLERANCE`, `MAX_TRIALS`, `VARIABLE_STEP` and the like) are listed as notes. Any other section, option or element type is refused by name.
 
 As in EPA SWMM, a line with fewer fields than SWMM requires (junctions 2, outfalls 3, cross-sections 6, conduits 7, inflows 3, time series 3) is an error. A FREE or NORMAL outfall reached by a conduit that enters above its invert sits at its invert (`node.c`, `outfall_setOutletDepth`); otherwise it takes the conduit's critical-or-normal (or normal) depth.
 - **Time series** are read as EPA SWMM 5.2.4 reads them (`table.c`, `table_readTimeseries`; `datetime.c`). A line holds the series name and any number of `[date] time value` entries. A date (month, day, year separated by `/` or `-`; the month a number or its first three letters) sets the series' current day. A time (decimal hours or `H:MM[:SS]`) counts from that day's midnight, or from the simulation start while the series has seen no date. So a dateless entry after a dated one is timed from that date's midnight, not from the start. Entries may lie before the start. Times must increase strictly (`table_validate`). A series in an external file is refused. Checked against EPA SWMM 5.2.4: every node's external inflow, at 540 instants over 45 hours of a deck with all of these forms, agrees to 1.4 × 10⁻⁶ cfs (`crates/inundate-io/tests/inp_swmm.rs`; EPA SWMM looks series up 1 ms after each step's start).
 - **Cross-sections** follow EPA SWMM's `link_readXsectParams`: four numeric geometry fields in the file's length unit (a `POWER` exponent and trapezoid side slopes are pure numbers), then barrels and a culvert code. More than one barrel, a culvert code (inlet control), and `RECT_OPEN` with sides left out of the perimeter are refused by name. For `HORIZ_ELLIPSE`, `VERT_ELLIPSE` and `ARCH`, a zero width makes the first field EPA SWMM's standard size code, and otherwise a positive third field is one. On a steady-flow deck with one conduit of each shape (`crates/inundate-io/tests/swmm/shapes_steady.inp`), every conduit carries the inflow in both engines, and the new shapes' upstream depths fall in the band of the circle, rectangle and trapezoid read before (`docs/results/inp-shapes.md`).
+- **Storage units** are read as EPA SWMM 5.2.4 reads them (`node.c`, `storage_readParams`; `table.c`, `table_readCurve` and `table_validate`). Every shape is read, with the conversion of Section 6.1: `TABULAR` with a curve, `FUNCTIONAL` (`a1 a2 a0`), `CYLINDRICAL`, `CONICAL`, `PARABOLIC` (EPA SWMM's keyword for the paraboloid) and `PYRAMIDAL`. A curve's x values must increase strictly. A unit floods above its maximum depth, which, as in EPA SWMM (`link.c`, `link_setParams`), is not raised to the crowns of its conduits. The following are refused by name:
+  - a maximum depth of zero;
+  - a surcharge depth (a closed, pressurised unit);
+  - exfiltration (`Ksat > 0`).
+
+  An evaporation factor is listed as a note, because only zero evaporation is read. Checked against EPA SWMM 5.2.4 on six units, one per shape, filled by a hydrograph and draining through a pipe to a held outfall (`crates/inundate-io/tests/swmm/storage_units.inp`):
+  - EPA SWMM's own depth–volume pairs agree with Inundate's volume functions to 1.3 × 10⁻¹⁰, which is EPA SWMM's π;
+  - peak depths agree within 0.02 ft and peak flows within 0.3 % (`docs/results/inp-storage.md`).
 - **Units:** converted to SI on input and back on output. Manning's `n` is the same number in both systems.
 - **Open channels** are closed at their full depth, as EPA SWMM treats a full conduit: area and volume stop growing, and the convex split is that of Section 5.2.1 with `p` the running maximum of the top width.
-- **Flooding** (`ALLOW_PONDING NO`): water above a junction's rim (full depth plus surcharge depth; a zero full depth means the highest connecting crown, as in SWMM) leaves the system through a clipped outflow of conductance 10³ m²/s, solved exactly. A flooding junction sits within millimetres of its rim.
+- **Orifices** follow EPA SWMM 5.2.4's `orifice_readParams` and `orifice_validate`: `SIDE` or `BOTTOM`, with a `CIRCULAR` or `RECT_CLOSED` opening (EPA SWMM's own limit). A negative offset counts as zero. A crest below the downstream node's invert is raised to it (`link_validate`). An open/close time is listed as a note, since without control rules an orifice stays fully open. A flap gate and a zero discharge coefficient are refused by name. The law is Section 6.1's. Checked against EPA SWMM 5.2.4 on five orifices covering free, submerged, reversing and outfall cases (`crates/inundate-io/tests/swmm/orifices.inp`). Depths agree within 0.03 ft and flows within 3 % of their peaks, except where EPA SWMM's discontinuous law cannot settle (`docs/results/inp-orifices.md`).
+- **Weirs** follow EPA SWMM 5.2.4's `weir_readParams` and `weir_validate`: `TRANSVERSE`, `SIDEFLOW`, `V-NOTCH` and `TRAPEZOIDAL`, each with the cross-section EPA SWMM requires (`RECT_OPEN`, `TRIANGULAR`, `TRAPEZOIDAL`), with end contractions, the end coefficient and the surcharge flag; `*` keeps a field's default. A negative offset counts as zero, and a crest below the downstream node's invert is raised to it. Roadway weirs, flap gates, a coefficient curve and a zero discharge coefficient are refused by name. The law is Section 6.1's. Checked against EPA SWMM 5.2.4 on five weirs, one of each type plus a surcharged one, covering free, submerged, reversing, capped and surcharged flow (`crates/inundate-io/tests/swmm/weirs.inp`). Depths agree within 0.03 ft and flows within 3 % of their peaks, except where EPA SWMM's surcharged law jumps (`docs/results/inp-weirs.md`).
+- **Outlets** follow EPA SWMM 5.2.4's `outlet_readParams`: `FUNCTIONAL` (`C`, `b`) or `TABULAR` (a curve from `[CURVES]`), each `/DEPTH` (the default) or `/HEAD`, with an optional flap gate. A power law's coefficient converts as `C · (flow unit)/(length unit)^b`, and a table's points by their units. A negative offset counts as zero, and a crest below the downstream node's invert is raised to it. The law is Section 6.1's. Checked against EPA SWMM 5.2.4 on five outlets, one of each rating plus a gated one, covering free, submerged, gated and reversing flow (`crates/inundate-io/tests/swmm/outlets.inp`). Depths agree within 0.03 ft, and flows within 3 % of their peaks except where EPA SWMM's depth rating chatters between two level tanks (`docs/results/inp-outlets.md`).
+- **Flooding** (`ALLOW_PONDING NO`): water above a junction's rim leaves the system. The rim is the junction's full depth plus its surcharge depth. As in EPA SWMM (`link_validate`), the full depth is at least the highest crown of the junction's conduits and of the side orifices and weirs leaving it, and at least the crest of its outlets. The water leaves through a clipped outflow of conductance 10³ m²/s, solved exactly. A flooding junction sits within millimetres of its rim.
 - **`INERTIAL_DAMPING`:** `PARTIAL` (default) and `NONE` are honoured for conduits.
 - **Conduit splitting** (`--max-segment M`, default 150 m): conduits longer than `M` become equal segments with interior volumes that have no shaft (Section 3.1). The run lists the split as a note. `--max-segment none` keeps one link per conduit.
 
@@ -430,7 +526,7 @@ No stage has met its whole exit criterion yet. Met so far: the property tests of
 
 The owner delegated these decisions. The recommended option was adopted in each case, and any of them can be reopened by a spec change.
 
-1. **Default momentum model:** full momentum with the conservative advection of Section 4.3, option 1. Local inertial and diffusion wave are options.
+1. **Default momentum model:** full momentum with the conservative advection of Section 4.3, option 1: Stelling–Duinmeijer on 2D faces, the damped form on conduits. Local inertial and diffusion wave are options.
 2. **Conduit segmentation:** conduits longer than 150 m are split into equal segments by default (`--max-segment`, owner decision 2026-12-09, issue #13). One link per conduit, SWMM's layout, is `--max-segment none`. It was the default until the EXTRAN runs showed that one link per long, steep conduit, with mean-depth areas, oscillates at steady inflow and admits a second, surcharged state. Segments of 150 m or less removed both (`docs/results/stage1b-extran.md`). A SWMM compatibility mode for parity runs (one link per conduit, with SWMM's rules) is `--swmm5` (Section 8).
 3. **Units:** SI internally. SWMM's US units are converted when input is read and output written.
 4. **GPU backend:** deferred to Stage 2. Stage 1 is CPU only.

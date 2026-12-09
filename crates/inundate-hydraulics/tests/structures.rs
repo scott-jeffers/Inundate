@@ -4,7 +4,8 @@
 
 use inundate_geom::{Prismatic, Section, VolumeFn};
 use inundate_hydraulics::step::{
-    Conduit, End, Network, State, StepOptions, Structure, StructureKind, step,
+    Conduit, End, Network, Rating, RatingCurve, State, StepOptions, Structure, StructureKind, Weir,
+    step,
 };
 use inundate_testkit::Rng;
 
@@ -559,12 +560,19 @@ fn structures_keep_to_their_law_and_never_push_water_uphill() {
         );
         let (bed_0, bed_1) = (rng.range(-3.0, 1.0), rng.range(-3.0, 1.0));
         let control = rng.range(-1.0, 1.0);
-        let kind = if rng.unit() < 0.5 {
+        let pick = rng.unit();
+        let kind = if pick < 0.3 {
             StructureKind::Outlet {
                 z_outlet: bed_0.max(control),
                 c: rng.range(0.05, 5.0),
                 b: rng.range(0.0, 2.5),
             }
+        } else if pick < 0.45 {
+            random_orifice(&mut rng, bed_0.max(control))
+        } else if pick < 0.6 {
+            StructureKind::Weir(random_weir(&mut rng, bed_0.max(control)))
+        } else if pick < 0.8 {
+            StructureKind::Rating(random_rating(&mut rng, bed_0.max(control)))
         } else {
             let crest = bed_1.max(control);
             StructureKind::Exchange {
@@ -595,8 +603,13 @@ fn structures_keep_to_their_law_and_never_push_water_uphill() {
             q: vec![0.0],
             face_area: Vec::new(),
         };
-        let r = step(&net, &mut s, &[0.0, 0.0], dt, &StepOptions::default())
-            .unwrap_or_else(|e| panic!("case {case}: {e}"));
+        let r = step(&net, &mut s, &[0.0, 0.0], dt, &StepOptions::default()).unwrap_or_else(|e| {
+            panic!(
+                "case {case}: {e} at {eta0:?}, dt {dt}, beds {bed_0} {bed_1}, areas {area_0} \
+{area_1}: {:?}",
+                net.structures[0].kind
+            )
+        });
         let v_before = net.volumes[0].volume(eta0[0]);
         let moved = v_before - net.volumes[0].volume(s.eta[0]);
         let tol = 1e-9 * (1.0 + v_before + net.volumes[1].volume(eta0[1]));
@@ -607,7 +620,9 @@ fn structures_keep_to_their_law_and_never_push_water_uphill() {
         );
         assert!(
             moved.abs() <= dt * q_law.abs() + tol && moved * q_law >= -tol,
-            "case {case}: moved {moved} m³ in {dt} s, law {q_law} m³/s at {eta0:?}"
+            "case {case}: moved {moved} m³ in {dt} s, law {q_law} m³/s at {eta0:?}, to {:?}, beds {bed_0} {bed_1}, areas {area_0} {area_1}: {:?}",
+            s.eta,
+            net.structures[0].kind
         );
         let (d0, d1) = (eta0[0] - eta0[1], s.eta[0] - s.eta[1]);
         if q_law != 0.0 {
@@ -616,6 +631,601 @@ fn structures_keep_to_their_law_and_never_push_water_uphill() {
                 "case {case}: levels {eta0:?} → {:?} (dt {dt}, areas {area_0} {area_1}, {:?})",
                 s.eta,
                 net.structures[0].kind,
+            );
+        }
+    }
+}
+
+/// A random EPA SWMM orifice, side or bottom, with its crest at `crest`.
+fn random_orifice(rng: &mut Rng, crest: f64) -> StructureKind {
+    let height = rng.range(0.1, 2.0);
+    let width = rng.range(0.1, 3.0);
+    let cd = rng.range(0.3, 1.0);
+    let area = height * width;
+    StructureKind::Orifice {
+        crest,
+        height,
+        c_orif: cd * area * (2.0 * 9.806_65_f64).sqrt(),
+        h_crit: (rng.unit() < 0.5).then(|| cd / 0.414 * area / (2.0 * (height + width))),
+    }
+}
+
+/// The orifice law (spec 6.1) against hand values from EPA SWMM 5.2.4's formulas, and its
+/// shape: antisymmetric, zero with both levels at or below the crest, non-decreasing in the
+/// higher level and non-increasing in the lower, continuous (where EPA SWMM's submerged law
+/// jumps, the lesser of weir and orifice), with a tangent that matches finite differences.
+#[test]
+fn orifice_law_follows_epa_swmm_and_is_monotone() {
+    let g2 = (2.0 * 9.806_65_f64).sqrt();
+    // A side orifice 1 m high, crest at 1 m, C_d A √(2g) = 0.6 · 0.5 · √(2g).
+    let c_orif = 0.6 * 0.5 * g2;
+    let side = StructureKind::Orifice {
+        crest: 1.0,
+        height: 1.0,
+        c_orif,
+        h_crit: None,
+    };
+    // Bottom orifice: circular, 0.8 m, A/P = D/4.
+    let hc = 0.6 / 0.414 * 0.2;
+    let bottom = StructureKind::Orifice {
+        crest: 1.0,
+        height: 0.8,
+        c_orif,
+        h_crit: Some(hc),
+    };
+    let q = |kind: &StructureKind, a: f64, b: f64| {
+        let st = Structure {
+            from: End::Head(a),
+            to: End::Head(b),
+            kind: kind.clone(),
+        };
+        let (c0, k) = st.linearize(a, b);
+        c0 + k * (a - b)
+    };
+    let close = |x: f64, y: f64| (x - y).abs() <= 1e-12 * (1.0 + y.abs());
+    // Side: weir below the crown, cw = c_orif √(D/2).
+    assert!(close(
+        q(&side, 1.5, 0.0),
+        c_orif * 0.5f64.sqrt() * 0.5f64.powf(1.5)
+    ));
+    // Free above the crown: orifice on the head over mid-opening.
+    assert!(close(q(&side, 3.0, 0.0), c_orif * 1.5f64.sqrt()));
+    // Submerged above mid-opening: head over `down`.
+    assert!(close(q(&side, 3.0, 1.8), c_orif * 1.2f64.sqrt()));
+    // Submerged weir: Villemonte's factor on (w/u)^1.5.
+    let villemonte = (1.0 - (0.2f64 / 0.5).powf(1.5)).powf(0.385);
+    assert!(close(
+        q(&side, 1.5, 1.2),
+        c_orif * 0.5f64.sqrt() * 0.5f64.powf(1.5) * villemonte
+    ));
+    // Submerged at the crown: the Villemonte weir continues above it until it meets the
+    // orifice, where EPA SWMM jumps to the orifice.
+    let at_crown = c_orif * 0.5f64.sqrt() * (1.0 - (0.5f64 / 1.0).powf(1.5)).powf(0.385);
+    assert!(close(q(&side, 2.0, 1.5), at_crown));
+    assert!(q(&side, 2.0 + 1e-9, 1.5) < c_orif * 0.5f64.sqrt() * 0.9);
+    // Reverse flow is the same law from the other side.
+    assert!(close(q(&side, 1.2, 1.5), -q(&side, 1.5, 1.2)));
+    // Bottom: weir below the critical head, orifice above, on the head over max(crest, down).
+    assert!(close(
+        q(&bottom, 1.0 + 0.5 * hc, 0.0),
+        c_orif * hc.sqrt() * 0.5f64.powf(1.5)
+    ));
+    assert!(close(q(&bottom, 2.0, 0.0), c_orif));
+    assert!(close(q(&bottom, 2.5, 1.5), c_orif));
+
+    let mut rng = Rng::new(61);
+    for case in 0..40_000 {
+        let crest = 1.0;
+        let kind = if case % 4 == 0 {
+            side.clone()
+        } else if case % 4 == 1 {
+            bottom.clone()
+        } else {
+            random_orifice(&mut rng, crest)
+        };
+        let a = rng.range(0.5, 3.5);
+        let b = rng.range(0.5, 3.5);
+        assert!(
+            close(q(&kind, a, b), -q(&kind, b, a)),
+            "antisymmetric at {a} {b}"
+        );
+        if a <= crest && b <= crest {
+            assert_eq!(q(&kind, a, b), 0.0);
+        }
+        let d = 1e-7;
+        let (up, down) = (a.max(b), a.min(b));
+        let q0 = q(&kind, up, down);
+        let tol = 1e-12 * (1.0 + q0.abs());
+        assert!(
+            q(&kind, up + d, down) >= q0 - tol,
+            "{kind:?} rises in up at {up} {down}"
+        );
+        if down + d < up {
+            assert!(
+                q(&kind, up, down + d) <= q0 + tol,
+                "{kind:?} falls in down at {up} {down}"
+            );
+        }
+        assert!(
+            (q(&kind, up + d, down) - q0).abs() < 1e-3,
+            "{kind:?} continuous at {up} {down}"
+        );
+        // The tangent's slope: ∂Q/∂up when free, else the mean of ∂Q/∂up and −∂Q/∂down.
+        // Checked away from kinks, where one-sided differences disagree.
+        let st = Structure {
+            from: End::Head(up),
+            to: End::Head(down),
+            kind: kind.clone(),
+        };
+        let (_, k) = st.linearize(up, down);
+        let e = 1e-8;
+        let one_sided = |f: &dyn Fn(f64) -> f64| ((f(e) - f(0.0)) / e, (f(0.0) - f(-e)) / e);
+        let (up_r, up_l) = one_sided(&|x| q(&kind, up + x, down));
+        let (dn_r, dn_l) = one_sided(&|x| q(&kind, up, down + x));
+        let smooth = |r: f64, l: f64| (r - l).abs() <= 1e-4 * (1.0 + r.abs().max(l.abs()));
+        if smooth(up_r, up_l) && smooth(dn_r, dn_l) && down + 2e-3 < up {
+            let (du, dd) = (0.5 * (up_r + up_l), 0.5 * (dn_r + dn_l));
+            let fd = if down <= crest { du } else { 0.5 * (du - dd) };
+            assert!(
+                (fd - k).abs() <= 1e-4 * k.max(1.0),
+                "{kind:?}: tangent {k} vs {fd} at {up} {down}"
+            );
+        }
+    }
+}
+
+/// Two tanks joined by an orifice, side or bottom, settle at a common level in either
+/// direction without crossing it, with mass conserved to round-off. The bottom orifice settles
+/// slowly: near equal levels its weir branch carries Villemonte's factor on top of a head that
+/// is already the difference of levels, as EPA SWMM's law does.
+#[test]
+fn orifice_equalizes_two_tanks_both_ways() {
+    let g2 = (2.0 * 9.806_65_f64).sqrt();
+    for h_crit in [None, Some(0.3)] {
+        for (h0, h1) in [(3.0, 1.2), (1.1, 2.9)] {
+            let net = Network {
+                volumes: vec![
+                    VolumeFn::Prismatic(Prismatic::new(0.0, 40.0)),
+                    VolumeFn::Prismatic(Prismatic::new(0.0, 90.0)),
+                ],
+                conduits: Vec::new(),
+                structures: vec![Structure {
+                    from: End::Volume(0),
+                    to: End::Volume(1),
+                    kind: StructureKind::Orifice {
+                        crest: 1.0,
+                        height: 0.5,
+                        c_orif: 0.65 * 0.25 * g2,
+                        h_crit,
+                    },
+                }],
+                faces: Vec::new(),
+            };
+            let mut s = State {
+                eta: vec![h0, h1],
+                q: vec![0.0],
+                face_area: Vec::new(),
+            };
+            let v0 = 40.0 * h0 + 90.0 * h1;
+            for _ in 0..4000 {
+                step(&net, &mut s, &[0.0, 0.0], 5.0, &StepOptions::default()).expect("steps");
+            }
+            let v = 40.0 * s.eta[0] + 90.0 * s.eta[1];
+            assert!((v - v0).abs() < 1e-9 * v0, "mass {v} vs {v0}");
+            let gap = s.eta[0] - s.eta[1];
+            let tol = if h_crit.is_some() { 1e-4 } else { 1e-6 };
+            assert!(
+                gap.abs() < tol && gap * (h0 - h1) >= 0.0,
+                "{h_crit:?}: levels {:?}",
+                s.eta
+            );
+        }
+    }
+}
+
+/// A random EPA SWMM weir of every kind, with its crest at `crest`: transverse (with 0 to 2 end
+/// contractions), side-flow, V-notch or trapezoidal, surcharging or not.
+fn random_weir(rng: &mut Rng, crest: f64) -> Weir {
+    let kind = rng.index(4);
+    let length = rng.range(0.2, 5.0);
+    let cd = rng.range(1.2, 2.0);
+    Weir {
+        crest,
+        height: rng.range(0.2, 2.0),
+        c1: if kind == 2 { 0.0 } else { cd },
+        length,
+        end_con: if kind == 0 { rng.index(3) as f64 } else { 0.0 },
+        side_flow: kind == 1,
+        villemonte: if kind == 1 { 5.0 / 3.0 } else { 1.5 },
+        c2: if kind >= 2 {
+            cd * rng.range(0.2, 3.0)
+        } else {
+            0.0
+        },
+        surcharge: rng.unit() < 0.5,
+    }
+}
+
+/// The weir law (spec 6.1) against hand values from EPA SWMM 5.2.4's formulas, and its shape:
+/// zero with both levels at or below the crest, non-decreasing in the higher level and
+/// non-increasing in the lower, continuous, antisymmetric except for a side-flow weir (a
+/// transverse weir backwards, as in EPA SWMM), with a tangent that matches finite
+/// differences away from kinks.
+#[test]
+fn weir_law_follows_epa_swmm_and_is_monotone() {
+    let transverse = Weir {
+        crest: 1.0,
+        height: 1.0,
+        c1: 1.84,
+        length: 3.0,
+        end_con: 2.0,
+        side_flow: false,
+        villemonte: 1.5,
+        c2: 0.0,
+        surcharge: true,
+    };
+    let q = |w: &Weir, a: f64, b: f64| {
+        let st = Structure {
+            from: End::Head(a),
+            to: End::Head(b),
+            kind: StructureKind::Weir(*w),
+        };
+        let (c0, k) = st.linearize(a, b);
+        c0 + k * (a - b)
+    };
+    let close = |x: f64, y: f64| (x - y).abs() <= 1e-12 * (1.0 + y.abs());
+    // Transverse with two end contractions: c1 (L − 0.2 h) h^1.5.
+    assert!(close(
+        q(&transverse, 1.5, 0.0),
+        1.84 * (3.0 - 0.1) * 0.5f64.powf(1.5)
+    ));
+    // Submerged: Villemonte on (w/u)^1.5.
+    let v = (1.0 - (0.2f64 / 0.5).powf(1.5)).powf(0.385);
+    assert!(close(
+        q(&transverse, 1.5, 1.2),
+        1.84 * (3.0 - 0.1) * 0.5f64.powf(1.5) * v
+    ));
+    // Surcharged and free: the equivalent orifice on the head over mid-opening, equal to the
+    // weir at the crown.
+    let at_crown = 1.84 * (3.0 - 0.2);
+    let c_s = at_crown / 0.5f64.sqrt();
+    assert!(close(q(&transverse, 2.0, 0.0), at_crown));
+    assert!(close(q(&transverse, 3.0, 0.0), c_s * 1.5f64.sqrt()));
+    // Not surcharging: the head is capped at the height.
+    let capped = Weir {
+        surcharge: false,
+        ..transverse
+    };
+    assert!(close(q(&capped, 3.0, 0.0), at_crown));
+    // Side flow: c1 L^0.83 h^1.67 forwards, transverse backwards.
+    let side = Weir {
+        end_con: 0.0,
+        side_flow: true,
+        villemonte: 5.0 / 3.0,
+        ..transverse
+    };
+    assert!(close(
+        q(&side, 1.5, 0.0),
+        1.84 * 3f64.powf(0.83) * 0.5f64.powf(1.67)
+    ));
+    assert!(close(q(&side, 0.0, 1.5), -1.84 * 3.0 * 0.5f64.powf(1.5)));
+    // V-notch and trapezoid: c2 h^2.5 for the sloping sides.
+    let notch = Weir {
+        c1: 0.0,
+        end_con: 0.0,
+        c2: 1.4 * 0.5,
+        villemonte: 1.5,
+        ..transverse
+    };
+    assert!(close(q(&notch, 1.5, 0.0), 0.7 * 0.5f64.powf(2.5)));
+    let trap = Weir {
+        end_con: 0.0,
+        c2: 0.7,
+        ..transverse
+    };
+    assert!(close(
+        q(&trap, 1.5, 0.0),
+        1.84 * 3.0 * 0.5f64.powf(1.5) + 0.7 * 0.5f64.powf(2.5)
+    ));
+
+    let mut rng = Rng::new(62);
+    for _ in 0..40_000 {
+        let w = random_weir(&mut rng, 1.0);
+        let a = rng.range(0.5, 4.0);
+        let b = rng.range(0.5, 4.0);
+        if !w.side_flow {
+            assert!(
+                close(q(&w, a, b), -q(&w, b, a)),
+                "antisymmetric at {a} {b}: {w:?}"
+            );
+        }
+        if a <= 1.0 && b <= 1.0 {
+            assert_eq!(q(&w, a, b), 0.0);
+        }
+        // Monotone and continuous, in both directions.
+        for (hi, lo, s) in [(a.max(b), a.min(b), 1.0), (a.min(b), a.max(b), -1.0)] {
+            let f = |x: f64, y: f64| s * q(&w, x, y);
+            let (up, down) = (hi.max(lo), hi.min(lo));
+            let g = |x: f64, y: f64| if s > 0.0 { f(x, y) } else { f(y, x) };
+            let d = 1e-7;
+            let q0 = g(up, down);
+            let tol = 1e-12 * (1.0 + q0.abs());
+            assert!(
+                g(up + d, down) >= q0 - tol,
+                "rises in up at {up} {down}: {w:?}"
+            );
+            if down + d < up {
+                assert!(
+                    g(up, down + d) <= q0 + tol,
+                    "falls in down at {up} {down}: {w:?}"
+                );
+            }
+            assert!(
+                (g(up + d, down) - q0).abs() < 1e-3,
+                "continuous at {up} {down}: {w:?}"
+            );
+        }
+        let (up, down) = (a.max(b), a.min(b));
+        let st = Structure {
+            from: End::Head(up),
+            to: End::Head(down),
+            kind: StructureKind::Weir(w),
+        };
+        let (_, k) = st.linearize(up, down);
+        let e = 1e-8;
+        let one_sided = |f: &dyn Fn(f64) -> f64| ((f(e) - f(0.0)) / e, (f(0.0) - f(-e)) / e);
+        let (up_r, up_l) = one_sided(&|x| q(&w, up + x, down));
+        let (dn_r, dn_l) = one_sided(&|x| q(&w, up, down + x));
+        let smooth = |r: f64, l: f64| (r - l).abs() <= 1e-4 * (1.0 + r.abs().max(l.abs()));
+        if smooth(up_r, up_l) && smooth(dn_r, dn_l) && down + 2e-3 < up {
+            let (du, dd) = (0.5 * (up_r + up_l), 0.5 * (dn_r + dn_l));
+            let fd = if down <= 1.0 { du } else { 0.5 * (du - dd) };
+            assert!(
+                (fd - k).abs() <= 1e-4 * k.max(1.0),
+                "{w:?}: tangent {k} vs {fd} at {up} {down}"
+            );
+        }
+    }
+}
+
+/// Two tanks joined by a weir of each kind settle at a common level in either direction
+/// without crossing it, with mass conserved to round-off.
+#[test]
+fn weir_equalizes_two_tanks_both_ways() {
+    let mut rng = Rng::new(63);
+    for case in 0..40 {
+        let w = random_weir(&mut rng, 1.0);
+        let (h0, h1) = if case % 2 == 0 {
+            (3.0, 1.4)
+        } else {
+            (1.3, 2.8)
+        };
+        let net = Network {
+            volumes: vec![
+                VolumeFn::Prismatic(Prismatic::new(0.0, 40.0)),
+                VolumeFn::Prismatic(Prismatic::new(0.0, 90.0)),
+            ],
+            conduits: Vec::new(),
+            structures: vec![Structure {
+                from: End::Volume(0),
+                to: End::Volume(1),
+                kind: StructureKind::Weir(w),
+            }],
+            faces: Vec::new(),
+        };
+        let mut s = State {
+            eta: vec![h0, h1],
+            q: vec![0.0],
+            face_area: Vec::new(),
+        };
+        let v0 = 40.0 * h0 + 90.0 * h1;
+        for _ in 0..4000 {
+            step(&net, &mut s, &[0.0, 0.0], 5.0, &StepOptions::default()).expect("steps");
+        }
+        let v = 40.0 * s.eta[0] + 90.0 * s.eta[1];
+        assert!((v - v0).abs() < 1e-9 * v0, "mass {v} vs {v0}");
+        let gap = s.eta[0] - s.eta[1];
+        // Settled levels may cross by round-off, never by more.
+        assert!(
+            gap.abs() < 1e-3 && gap * (h0 - h1).signum() >= -1e-12,
+            "{w:?}: levels {:?}",
+            s.eta
+        );
+    }
+}
+
+/// A random EPA SWMM outlet: a power law or a table (possibly flat at either end), on the
+/// depth or the head, gated or not, with its crest at `crest`.
+fn random_rating(rng: &mut Rng, crest: f64) -> Rating {
+    let curve = if rng.unit() < 0.5 {
+        RatingCurve::Power {
+            c: rng.range(0.05, 5.0),
+            b: rng.range(0.0, 2.5),
+        }
+    } else {
+        let mut h = if rng.unit() < 0.3 {
+            0.0
+        } else {
+            rng.range(0.0, 0.3)
+        };
+        let mut q = if rng.unit() < 0.3 {
+            0.0
+        } else {
+            rng.range(0.0, 0.5)
+        };
+        let mut t = vec![(h, q)];
+        for _ in 0..rng.index(5) + 1 {
+            h += rng.range(0.05, 1.0);
+            if rng.unit() < 0.8 {
+                q += rng.range(0.0, 3.0);
+            }
+            t.push((h, q));
+        }
+        if t[t.len() - 1].1 == 0.0 {
+            t.last_mut().expect("points").1 = 1.0;
+        }
+        RatingCurve::Table(t)
+    };
+    Rating {
+        crest,
+        curve,
+        head: rng.unit() < 0.5,
+        gated: rng.unit() < 0.3,
+    }
+}
+
+/// The outlet law (spec 6.1) against EPA SWMM 5.2.4's (`outlet_getInflow`, `outlet_getFlow`,
+/// `table_lookup`), and its shape: zero with both levels at or below the crest, non-decreasing
+/// in the higher level and non-increasing in the lower, continuous, antisymmetric unless
+/// gated, zero backwards when gated, with a tangent that matches finite differences away from
+/// kinks.
+#[test]
+fn rating_law_follows_epa_swmm_and_is_monotone() {
+    let q = |r: &Rating, a: f64, b: f64| {
+        let st = Structure {
+            from: End::Head(a),
+            to: End::Head(b),
+            kind: StructureKind::Rating(r.clone()),
+        };
+        let (c0, k) = st.linearize(a, b);
+        c0 + k * (a - b)
+    };
+    let close = |x: f64, y: f64| (x - y).abs() <= 1e-12 * (1.0 + y.abs());
+    let depth = Rating {
+        crest: 1.0,
+        curve: RatingCurve::Power { c: 2.0, b: 0.5 },
+        head: false,
+        gated: false,
+    };
+    // A depth rating: c (up − crest)^b, whatever the lower level, reversing with the levels.
+    assert!(close(q(&depth, 1.5, 0.0), 2.0 * 0.5f64.sqrt()));
+    assert!(close(q(&depth, 1.5, 1.2), 2.0 * 0.5f64.sqrt()));
+    assert!(close(q(&depth, 1.2, 1.5), -2.0 * 0.5f64.sqrt()));
+    // A head rating: c (up − max(crest, down))^b.
+    let head = Rating {
+        head: true,
+        ..depth.clone()
+    };
+    assert!(close(q(&head, 1.5, 0.0), 2.0 * 0.5f64.sqrt()));
+    assert!(close(q(&head, 1.5, 1.2), 2.0 * 0.3f64.sqrt()));
+    // Gated: no flow backwards.
+    let gated = Rating {
+        gated: true,
+        ..depth.clone()
+    };
+    assert_eq!(q(&gated, 1.2, 1.5), 0.0);
+    assert!(close(q(&gated, 1.5, 1.2), 2.0 * 0.5f64.sqrt()));
+    // A table: interpolated, and held at its last flow beyond it.
+    let table = Rating {
+        curve: RatingCurve::Table(vec![(0.0, 0.0), (0.4, 1.0), (1.0, 4.0)]),
+        ..depth.clone()
+    };
+    assert!(close(q(&table, 1.2, 0.0), 0.5));
+    assert!(close(q(&table, 1.7, 0.0), 1.0 + 3.0 * 0.3 / 0.6));
+    assert!(close(q(&table, 3.0, 0.0), 4.0));
+    // Within 1 mm of equal levels above the crest, the depth rating is scaled to zero.
+    assert!(close(q(&depth, 1.5, 1.4995), 2.0 * 0.5f64.sqrt() * 0.5));
+
+    let mut rng = Rng::new(71);
+    for _ in 0..40_000 {
+        let r = random_rating(&mut rng, 1.0);
+        let a = rng.range(0.5, 4.0);
+        let b = rng.range(0.5, 4.0);
+        if r.gated {
+            assert_eq!(q(&r, a.min(b), a.max(b)), 0.0, "{r:?}");
+        } else {
+            assert!(
+                close(q(&r, a, b), -q(&r, b, a)),
+                "antisymmetric at {a} {b}: {r:?}"
+            );
+        }
+        if a <= 1.0 && b <= 1.0 {
+            assert_eq!(q(&r, a, b), 0.0);
+        }
+        let (up, down) = (a.max(b), a.min(b));
+        let d = 1e-7;
+        let q0 = q(&r, up, down);
+        let tol = 1e-12 * (1.0 + q0.abs());
+        assert!(q(&r, up + d, down) >= q0 - tol, "rises in up: {r:?}");
+        if down + d < up {
+            assert!(q(&r, up, down + d) <= q0 + tol, "falls in down: {r:?}");
+        }
+        // Continuous: Lipschitz, with the steepest slope that of the 1 mm regularization.
+        assert!(
+            (q(&r, up + d, down) - q0).abs() <= d * 2e3 * (1.0 + q(&r, up, up - 1e-3).abs()),
+            "continuous at {up} {down}: {r:?}"
+        );
+        let st = Structure {
+            from: End::Head(up),
+            to: End::Head(down),
+            kind: StructureKind::Rating(r.clone()),
+        };
+        let (_, k) = st.linearize(up, down);
+        let e = 1e-8;
+        let one_sided = |f: &dyn Fn(f64) -> f64| ((f(e) - f(0.0)) / e, (f(0.0) - f(-e)) / e);
+        let (up_r, up_l) = one_sided(&|x| q(&r, up + x, down));
+        let (dn_r, dn_l) = one_sided(&|x| q(&r, up, down + x));
+        let smooth = |a: f64, b: f64| (a - b).abs() <= 1e-4 * (1.0 + a.abs().max(b.abs()));
+        if smooth(up_r, up_l) && smooth(dn_r, dn_l) && down + 2e-3 < up {
+            let (du, dd) = (0.5 * (up_r + up_l), 0.5 * (dn_r + dn_l));
+            let fd = if down <= 1.0 { du } else { 0.5 * (du - dd) };
+            assert!(
+                (fd - k).abs() <= 1e-4 * k.max(1.0),
+                "{r:?}: tangent {k} vs {fd} at {up} {down}"
+            );
+        }
+    }
+}
+
+/// Two tanks joined by an outlet of each kind settle towards a common level in either
+/// direction without crossing it, unless gated, when water only ever moves forwards; mass is
+/// conserved to round-off. A head rating convex in its head closes the gap only algebraically
+/// (`h^b`, `b > 1`), so settled means equal within 1 mm or a flow below 10⁻⁴ m³/s.
+#[test]
+fn rating_equalizes_two_tanks_both_ways() {
+    let mut rng = Rng::new(72);
+    for case in 0..60 {
+        let r = random_rating(&mut rng, 1.0);
+        let (h0, h1) = if case % 2 == 0 {
+            (3.0, 1.4)
+        } else {
+            (1.3, 2.8)
+        };
+        let net = Network {
+            volumes: vec![
+                VolumeFn::Prismatic(Prismatic::new(0.0, 40.0)),
+                VolumeFn::Prismatic(Prismatic::new(0.0, 90.0)),
+            ],
+            conduits: Vec::new(),
+            structures: vec![Structure {
+                from: End::Volume(0),
+                to: End::Volume(1),
+                kind: StructureKind::Rating(r.clone()),
+            }],
+            faces: Vec::new(),
+        };
+        let mut s = State {
+            eta: vec![h0, h1],
+            q: vec![0.0],
+            face_area: Vec::new(),
+        };
+        let v0 = 40.0 * h0 + 90.0 * h1;
+        for _ in 0..4000 {
+            step(&net, &mut s, &[0.0, 0.0], 5.0, &StepOptions::default()).expect("steps");
+        }
+        let v = 40.0 * s.eta[0] + 90.0 * s.eta[1];
+        assert!((v - v0).abs() < 1e-9 * v0, "mass {v} vs {v0}");
+        let gap = s.eta[0] - s.eta[1];
+        if r.gated && h1 > h0 {
+            assert_eq!(s.eta, vec![h0, h1], "{r:?}");
+        } else {
+            let st = &net.structures[0];
+            let (a, k) = st.linearize(s.eta[0], s.eta[1]);
+            let q = a + k * gap;
+            assert!(
+                (gap.abs() < 1e-3 || q.abs() < 1e-4) && gap * (h0 - h1).signum() >= -1e-12,
+                "{r:?}: levels {:?}, flow {q}",
+                s.eta
             );
         }
     }

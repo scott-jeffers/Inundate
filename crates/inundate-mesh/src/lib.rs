@@ -123,6 +123,23 @@ pub fn build(grid: &Grid, bed: impl Fn(f64, f64) -> f64, n: f64) -> Network {
                 prev: (i > 0).then(|| xf(i - 1, j)),
                 next: (i + 2 < grid.nx).then(|| xf(i + 1, j)),
                 beyond: [None, None],
+                // Transverse (y) neighbours, for the cross terms: positive northwards.
+                side: [
+                    (j > 0).then(|| xf(i, j - 1)),
+                    (j + 1 < grid.ny).then(|| xf(i, j + 1)),
+                ],
+                corner: [
+                    if j > 0 {
+                        [Some(yf(i, j - 1)), Some(yf(i + 1, j - 1))]
+                    } else {
+                        [None, None]
+                    },
+                    if j + 1 < grid.ny {
+                        [Some(yf(i, j)), Some(yf(i + 1, j))]
+                    } else {
+                        [None, None]
+                    },
+                ],
             });
         }
     }
@@ -141,6 +158,23 @@ pub fn build(grid: &Grid, bed: impl Fn(f64, f64) -> f64, n: f64) -> Network {
                 prev: (j > 0).then(|| yf(i, j - 1)),
                 next: (j + 2 < grid.ny).then(|| yf(i, j + 1)),
                 beyond: [None, None],
+                // Transverse (x) neighbours, for the cross terms: positive eastwards.
+                side: [
+                    (i > 0).then(|| yf(i - 1, j)),
+                    (i + 1 < grid.nx).then(|| yf(i + 1, j)),
+                ],
+                corner: [
+                    if i > 0 {
+                        [Some(xf(i - 1, j)), Some(xf(i - 1, j + 1))]
+                    } else {
+                        [None, None]
+                    },
+                    if i + 1 < grid.nx {
+                        [Some(xf(i, j)), Some(xf(i, j + 1))]
+                    } else {
+                        [None, None]
+                    },
+                ],
             });
         }
     }
@@ -150,6 +184,17 @@ pub fn build(grid: &Grid, bed: impl Fn(f64, f64) -> f64, n: f64) -> Network {
                 && f.next.is_none_or(|q| faces[q].from == f.to)
         }),
         "face neighbours must share cells"
+    );
+    debug_assert!(
+        faces.iter().all(|f| {
+            // A low corner face runs into this face's cell, a high one out of it.
+            let ends = [f.from, f.to];
+            (0..2).all(|e| {
+                f.corner[0][e].is_none_or(|c| faces[c].to == ends[e])
+                    && f.corner[1][e].is_none_or(|c| faces[c].from == ends[e])
+            })
+        }),
+        "corner faces must bound the face's cells"
     );
     Network {
         volumes,

@@ -300,7 +300,7 @@ impl Structure {
 /// A 2D face between two cells (spec 3.2). Its flow area at level `η` is
 /// `Σ w_p max(0, η − z_p)` over the pixels along the face, and its wet width `Σ_{z_p ≤ η} w_p`.
 /// Under full momentum, advection along the face normal is momentum-conservative and upwind
-/// (spec 4.3); the cross terms are later work.
+/// (spec 4.3); under Stelling–Duinmeijer the cross terms are included too.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Face {
     /// One cell (or a fixed head).
@@ -323,6 +323,13 @@ pub struct Face {
     /// `None` is a wall (no flow). A side beyond a fixed head continues the face's own flow
     /// (zero gradient) whatever this says (spec 4.3).
     pub beyond: [Option<f64>; 2],
+    /// The parallel faces on the low and high transverse side, if any: on an x-face, the
+    /// x-faces south and north of it. Used by the cross terms (spec 4.3).
+    pub side: [Option<usize>; 2],
+    /// The transverse faces bounding this face's momentum control volume: `[low, high]`
+    /// sides, each `[from cell's, to cell's]`. Their positive direction must run from the low
+    /// side to the high side. Absent faces carry no flow.
+    pub corner: [[Option<usize>; 2]; 2],
 }
 
 /// The momentum model (spec 4.3).
@@ -706,7 +713,32 @@ pub fn step(
                         0.0
                     }
                 };
-                explicit -= dt * area * adv_u;
+                // The cross terms: transverse advection of u through the two sides of the
+                // momentum control volume, in the same conservative upwind form (spec 4.3).
+                let corner_q = |s: usize| {
+                    f.corner[s]
+                        .iter()
+                        .flatten()
+                        .map(|&c| 0.5 * state.q[nf0 + c])
+                        .sum::<f64>()
+                };
+                let side_u = |s: usize| f.side[s].map_or(0.0, face_u);
+                let (q_lo, q_hi) = (corner_q(0), corner_q(1));
+                let cross = if q_lo == 0.0 && q_hi == 0.0 {
+                    0.0
+                } else {
+                    let u_lo = if q_lo > 0.0 { side_u(0) } else { u };
+                    let u_hi = if q_hi >= 0.0 { u } else { side_u(1) };
+                    let hbar = 0.5
+                        * (cross_section(f.from, f.length, area)
+                            + cross_section(f.to, f.length, area));
+                    if hbar > 0.0 {
+                        ((q_hi * u_hi - q_lo * u_lo) - u * (q_hi - q_lo)) / (f.length * hbar)
+                    } else {
+                        0.0
+                    }
+                };
+                explicit -= dt * area * (adv_u + cross);
             } else {
                 explicit -= sigma * dt * (flux_to - flux_from) / f.length;
             }

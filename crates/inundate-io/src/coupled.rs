@@ -519,6 +519,9 @@ pub fn parse_coupling(json: &str) -> Result<CoupledModel, ModelError> {
                         prev,
                         next,
                         beyond: [None, None],
+                        // No cross terms on a face to a fixed head (spec 4.3).
+                        side: [None, None],
+                        corner: [[None, None], [None, None]],
                     });
                 }
             }

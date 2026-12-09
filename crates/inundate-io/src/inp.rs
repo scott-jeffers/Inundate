@@ -17,7 +17,8 @@
 
 use super::{
     Model, ModelError, Outside, RawConduit, RawInflow, RawJunction, RawNetwork, RawOrifice,
-    RawOutfall, RawRating, RawStorage, RawWeir, SEGMENT_MARK, build_model,
+    RawOutfall, RawRating, RawStorage, RawSwmmPump, RawWeir, SEGMENT_MARK, SwmmPumpCurve,
+    WeirOpening, build_model,
 };
 use inundate_geom::{AreaCurve, Section, Shape, ShapeKind};
 use inundate_hydraulics::step::{
@@ -25,9 +26,11 @@ use inundate_hydraulics::step::{
     stable_dt, step,
 };
 use std::collections::HashMap;
+
+use crate::controls::{Context as ControlContext, Controls};
 use std::fmt::Write as _;
 
-const FT: f64 = 0.3048;
+pub(crate) const FT: f64 = 0.3048;
 const CFS: f64 = FT * FT * FT;
 
 /// Conductance of a junction's flooding overflow, m²/s per m of head over its rim: large
@@ -59,7 +62,6 @@ const SOLVER_OPTIONS: &[&str] = &[
     "DRY_DAYS",
     "WET_STEP",
     "DRY_STEP",
-    "RULE_STEP",
     "FORCE_MAIN_EQUATION",
     "VARIABLE_STEP",
     "LENGTHENING_STEP",
@@ -95,6 +97,8 @@ pub struct InpModel {
     pub swmm_normal_flow: Option<NormalFlowLimit>,
     /// Options and settings read but not used, with the reason.
     pub notes: Vec<String>,
+    /// Control rules and pump switches, with their state (spec 6.2).
+    pub controls: Controls,
 }
 
 fn clock_seconds(s: &str) -> Option<f64> {
@@ -121,7 +125,7 @@ fn clock_seconds(s: &str) -> Option<f64> {
 /// month-day-year order): month, day and year separated by `/` or `-`, the month a number or
 /// its first three letters (`01/15/2002`, `1-15-2002`, `JAN-15-2002`), a year from 1 to 9999 and
 /// a day that exists in that month. A token without `/` or `-` is never a date.
-fn date_days(s: &str) -> Option<i64> {
+pub(crate) fn date_days(s: &str) -> Option<i64> {
     if !s.contains(['/', '-']) {
         return None;
     }
@@ -267,6 +271,8 @@ pub fn parse_inp(text: &str, max_segment: Option<f64>) -> Result<InpModel, Model
                 "ORIFICES",
                 "WEIRS",
                 "OUTLETS",
+                "PUMPS",
+                "CONTROLS",
                 "XSECTIONS",
                 "INFLOWS",
                 "TIMESERIES",
@@ -390,6 +396,7 @@ pub fn parse_inp(text: &str, max_segment: Option<f64>) -> Result<InpModel, Model
             "REPORT_STEP",
             "ROUTING_STEP",
             "MIN_SURFAREA",
+            "RULE_STEP",
         ];
         if used.contains(&k.as_str()) {
             continue;
@@ -756,18 +763,17 @@ pub fn parse_inp(text: &str, max_segment: Option<f64>) -> Result<InpModel, Model
                 "orifice {id}: flap gate {g} is not YES or NO"
             )));
         }
-        if let Some(t) = r.get(7) {
-            let t: f64 = t
-                .parse()
-                .ok()
-                .filter(|t: &f64| *t >= 0.0)
-                .ok_or_else(|| parse(format!("orifice {id}: bad open/close time {t}")))?;
-            if t > 0.0 {
-                notes.push(format!(
-                    "orifice {id}: open/close time {t} h has no effect without control rules"
-                ));
+        // The time to open or close fully under a control rule, hours (EPA SWMM's orate).
+        let rate = match r.get(7) {
+            None => 0.0,
+            Some(t) => {
+                t.parse::<f64>()
+                    .ok()
+                    .filter(|t| *t >= 0.0)
+                    .ok_or_else(|| parse(format!("orifice {id}: bad open/close time {t}")))?
+                    * 3600.0
             }
-        }
+        };
         if r.len() > 8 {
             return Err(parse(format!(
                 "orifice {id}: too many fields: {}",
@@ -777,26 +783,21 @@ pub fn parse_inp(text: &str, max_segment: Option<f64>) -> Result<InpModel, Model
         let section = *xsec
             .get(&id)
             .ok_or_else(|| bad(format!("orifice {id} has no cross-section")))?;
-        // Full area and area over perimeter of the opening (orifice_getWeirCoeff).
-        let (height, area, a_over_p) = match section {
-            Section::Circular { .. } => {
-                let d = section.depth();
-                (d, std::f64::consts::PI * d * d / 4.0, d / 4.0)
-            }
-            Section::Trapezoid {
-                bottom: w,
-                left: 0.0,
-                right: 0.0,
-                depth: h,
-                closed: true,
-            } => (h, w * h, w * h / (2.0 * (w + h))),
-            _ => {
-                return Err(bad(format!(
-                    "orifice {id}: only CIRCULAR and RECT_CLOSED openings are read (EPA SWMM's \
-own limit)"
-                )));
-            }
-        };
+        if !matches!(
+            section,
+            Section::Circular { .. }
+                | Section::Trapezoid {
+                    left: 0.0,
+                    right: 0.0,
+                    closed: true,
+                    ..
+                }
+        ) {
+            return Err(bad(format!(
+                "orifice {id}: only CIRCULAR and RECT_CLOSED openings are read (EPA SWMM's own \
+limit)"
+            )));
+        }
         if cd == 0.0 {
             return Err(bad(format!(
                 "orifice {id}: a zero discharge coefficient is not supported"
@@ -808,9 +809,11 @@ own limit)"
             to: r[2].clone(),
             // EPA SWMM (orifice_validate) sets a negative offset to zero.
             offset: offset.max(0.0),
-            height,
-            c_orif: cd * area * (2.0 * options.g).sqrt(),
-            h_crit: bottom.then(|| cd / 0.414 * a_over_p),
+            section,
+            cd_root_2g: cd * (2.0 * options.g).sqrt(),
+            cd,
+            bottom,
+            rate,
         });
     }
 
@@ -956,6 +959,17 @@ rule)"
                 surcharge,
             },
         };
+        // Partly open (spec 6.2; weir_getFlow): a V-notch weir becomes a trapezoidal one,
+        // with its own coefficient on the central section and the end coefficient on the ends.
+        let opening = match kind.as_str() {
+            "TRANSVERSE" | "SIDEFLOW" => WeirOpening::Rectangle,
+            "V-NOTCH" => WeirOpening::VNotch {
+                slope,
+                c1: cd * c_si,
+                c2: cd2 * slope * c_si,
+            },
+            _ => WeirOpening::Trapezoid { bottom, slope },
+        };
         weirs.push(RawWeir {
             id,
             from: r[1].clone(),
@@ -963,6 +977,7 @@ rule)"
             // EPA SWMM (weir_validate) sets a negative offset to zero.
             offset: offset.max(0.0),
             weir,
+            opening,
         });
     }
 
@@ -1075,7 +1090,84 @@ ratings are supported",
                 curve,
                 head,
                 gated,
+                setting: 1.0,
             },
+        });
+    }
+
+    // Pumps (spec 6.1; EPA SWMM 5.2.4 link.c, pump_readParams, pump_validate and
+    // pump_getInflow): Name From To Curve [ON|OFF] [Startup] [Shutoff]. The curve's type names
+    // what it is a function of: volume (PUMP1, in steps), depth (PUMP2 in steps, PUMP4
+    // linear), or head rise (PUMP3, and PUMP5 at the speed its setting gives).
+    let mut swmm_pumps = Vec::new();
+    for r in rows("PUMPS", 4)? {
+        let id = r[0].clone();
+        if r[3] == "*" {
+            return Err(bad(format!(
+                "pump {id}: an ideal pump (no curve) is not supported yet"
+            )));
+        }
+        let (kind, pts) = curves
+            .get(&r[3])
+            .ok_or_else(|| parse(format!("pump {id} names unknown curve {}", r[3])))?;
+        let x_unit = match kind.as_str() {
+            "PUMP1" => len * len * len,
+            "PUMP2" | "PUMP3" | "PUMP4" | "PUMP5" => len,
+            k => {
+                return Err(parse(format!(
+                    "pump {id}: curve {} is of type {k}, not PUMP1 to PUMP5",
+                    r[3]
+                )));
+            }
+        };
+        let pts: Vec<(f64, f64)> = pts.iter().map(|&(x, q)| (x * x_unit, q * flow)).collect();
+        let curve = match kind.as_str() {
+            "PUMP1" => SwmmPumpCurve::VolumeSteps(pts),
+            "PUMP2" => SwmmPumpCurve::DepthSteps(pts),
+            "PUMP4" => SwmmPumpCurve::Depth(pts),
+            _ => SwmmPumpCurve::Head(pts, kind == "PUMP5"),
+        };
+        let on = match r.get(4).map(|t| t.to_ascii_uppercase()) {
+            None => true,
+            Some(t) if t == "ON" => true,
+            Some(t) if t == "OFF" => false,
+            Some(t) => {
+                return Err(parse(format!("pump {id}: status {t} is not ON or OFF")));
+            }
+        };
+        let depth = |i: usize, what: &str| -> Result<f64, ModelError> {
+            match r.get(i) {
+                None => Ok(0.0),
+                Some(t) => t
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|x| x.is_finite() && *x >= 0.0)
+                    .map(|x| x * len)
+                    .ok_or_else(|| parse(format!("pump {id}: bad {what} {t}"))),
+            }
+        };
+        let on_depth = depth(5, "startup depth")?;
+        let off_depth = depth(6, "shutoff depth")?;
+        // EPA SWMM (pump_validate, ERR_PUMP_LIMITS).
+        if on_depth > 0.0 && on_depth <= off_depth {
+            return Err(parse(format!(
+                "pump {id}: startup depth must exceed shutoff depth"
+            )));
+        }
+        if r.len() > 7 {
+            return Err(parse(format!(
+                "pump {id}: too many fields: {}",
+                r.join(" ")
+            )));
+        }
+        swmm_pumps.push(RawSwmmPump {
+            id,
+            from: r[1].clone(),
+            to: r[2].clone(),
+            curve,
+            on,
+            on_depth,
+            off_depth,
         });
     }
 
@@ -1095,13 +1187,13 @@ ratings are supported",
         });
         let orifice_crowns = orifices
             .iter()
-            .filter(|o| o.from == id && o.h_crit.is_none())
+            .filter(|o| o.from == id && !o.bottom)
             .map(|o| {
                 let lift = match (invert_of.get(&o.from), invert_of.get(&o.to)) {
                     (Some(a), Some(b)) => b - a,
                     _ => 0.0,
                 };
-                o.offset.max(lift) + o.height
+                o.offset.max(lift) + o.section.depth()
             });
         let weir_crowns = weirs.iter().filter(|w| w.from == id).map(|w| {
             let lift = match (invert_of.get(&w.from), invert_of.get(&w.to)) {
@@ -1158,6 +1250,7 @@ ratings are supported",
         orifices,
         weirs,
         ratings,
+        swmm_pumps,
         pumps: Vec::new(),
         duration_s: Some(duration_s),
         report_step_s: Some(report_step_s),
@@ -1196,6 +1289,33 @@ conduits in the file, {} segments; --max-segment none keeps one link per conduit
             },
         });
     }
+    // Control rules and pump switches (spec 6.2).
+    #[allow(clippy::cast_possible_truncation)]
+    let start_day = (start / 86_400.0).floor() as i64;
+    #[allow(clippy::cast_precision_loss)]
+    let start_clock = start - start_day as f64 * 86_400.0;
+    let curve_points: HashMap<String, Vec<(f64, f64)>> = curves
+        .iter()
+        .map(|(k, (_, pts))| (k.clone(), pts.clone()))
+        .collect();
+    let mut controls = Controls::parse(
+        &get("CONTROLS"),
+        &ControlContext {
+            model: &model,
+            us_units,
+            start_day,
+            start_clock,
+            curves: &curve_points,
+            series: &series,
+        },
+    )
+    .map_err(parse)?;
+    if let Some(v) = opt("RULE_STEP") {
+        controls.rule_step = clock_seconds(v)
+            .or_else(|| v.parse().ok())
+            .filter(|s| *s >= 0.0)
+            .ok_or_else(|| parse(format!("RULE_STEP {v}")))?;
+    }
     Ok(InpModel {
         model,
         us_units,
@@ -1206,6 +1326,7 @@ conduits in the file, {} segments; --max-segment none keeps one link per conduit
         file_links,
         swmm_normal_flow,
         notes,
+        controls,
     })
 }
 
@@ -1472,11 +1593,15 @@ pub fn simulate_inp(
         if limit < dt_max {
             sum.courant_limited += 1;
         }
-        let left = next - t;
+        // Steps end at each report time, and at each rule time when RULE_STEP is set.
+        let stop = im.controls.next_rule_after(t).map_or(next, |r| r.min(next));
+        let left = stop - t;
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let pieces = (left / cap).ceil().max(1.0) as u32;
         let dt = left / f64::from(pieces);
         let sources = im.model.sources_over(t, t + dt);
+        let now = im.model.sources_over(t, t);
+        im.controls.apply(&mut im.model, state, t, dt, &now);
         let r = step(&im.model.net, state, &sources, dt, &opts).map_err(|e| {
             ModelError::Unsupported(format!("step from t = {t} s, dt = {dt} s failed: {e}"))
         })?;
@@ -2090,6 +2215,7 @@ J1 0 0
                     },
                     head: false,
                     gated: false,
+                    setting: 1.0,
                 },
             ),
             (
@@ -2102,6 +2228,7 @@ J1 0 0
                     },
                     head: true,
                     gated: true,
+                    setting: 1.0,
                 },
             ),
             // A negative offset is zero; a crest below the outfall's invert is raised to it.
@@ -2116,6 +2243,7 @@ J1 0 0
                     ]),
                     head: false,
                     gated: false,
+                    setting: 1.0,
                 },
             ),
         ] {
@@ -2182,6 +2310,124 @@ J1 0 0
             assert!(
                 matches!(parse_inp(&deck(line), None), Err(ModelError::Parse(_))),
                 "{line} should be a parse error"
+            );
+        }
+    }
+
+    /// Pumps (EPA SWMM 5.2.4 link.c, pump_readParams and pump_validate) in place of the second
+    /// conduit: each curve type's law in SI, the status and switch depths, and refusals.
+    #[test]
+    fn reads_pumps() {
+        use inundate_hydraulics::step::StructureKind;
+        let deck = |line: &str, ty: &str| {
+            TWO_PIPES
+                .replace("C2 J2 O1 500 0.015 0 0 0 0\n", "")
+                .replace("C2 TRAPEZOIDAL 3 4 1 1 1\n", "")
+                .replace(
+                    "[XSECTIONS]",
+                    &format!(
+                        "[CURVES]\nPC {ty} {}\n[PUMPS]\n{line}\n[XSECTIONS]",
+                        if ty.starts_with("PUMP3") || ty.starts_with("PUMP5") {
+                            "1 5 3 2"
+                        } else {
+                            "1 2 3 5"
+                        }
+                    ),
+                )
+        };
+        let close = |a: f64, b: f64| (a - b).abs() <= 1e-12 * (1.0 + b.abs());
+        let same = |t: &[(f64, f64)], u: &[(f64, f64)]| {
+            t.len() == u.len()
+                && t.iter()
+                    .zip(u)
+                    .all(|(p, q)| close(p.0, q.0) && close(p.1, q.1))
+        };
+        let r = 1e-3;
+        for (line, ty) in [
+            ("P J2 O1 PC", "PUMP3"),
+            ("P J2 O1 PC ON", "PUMP5"),
+            ("P J2 O1 PC OFF 2 1", "PUMP4"),
+            ("P J2 O1 PC ON 2", "PUMP2"),
+        ] {
+            let text = deck(line, ty);
+            let mut im = parse_inp(&text, None).unwrap_or_else(|e| panic!("{line}: {e:?}"));
+            let pump = im
+                .model
+                .net
+                .structures
+                .iter()
+                .position(|s| s.kind.lifts())
+                .expect("pump");
+            let pts = [(FT, 2.0 * CFS), (3.0 * FT, 5.0 * CFS)];
+            let inlet_ok = |z: f64| close(z, 99.0 * FT);
+            match (ty, &im.model.net.structures[pump].kind) {
+                (
+                    "PUMP3" | "PUMP5",
+                    StructureKind::Pump {
+                        curve,
+                        inlet,
+                        setting,
+                        variable_speed,
+                    },
+                ) => {
+                    let falling = [(FT, 5.0 * CFS), (3.0 * FT, 2.0 * CFS)];
+                    assert!(same(curve, &falling) && inlet_ok(*inlet), "{line}");
+                    assert!(
+                        *setting == 1.0 && *variable_speed == (ty == "PUMP5"),
+                        "{line}"
+                    );
+                }
+                (
+                    "PUMP4",
+                    StructureKind::DepthPump {
+                        inlet,
+                        curve,
+                        setting,
+                    },
+                ) => {
+                    assert!(inlet_ok(*inlet) && *setting == 0.0, "{line}");
+                    assert!(same(curve, &pts), "{line}");
+                }
+                ("PUMP2", StructureKind::DepthPump { curve, setting, .. }) => {
+                    // One step at 1 ft, from 2 to 5 cfs over the millimetre below it.
+                    let ramps = [(FT - r, 2.0 * CFS), (FT, 5.0 * CFS)];
+                    assert!(*setting == 1.0, "{line}");
+                    assert!(same(curve, &ramps), "{line}");
+                }
+                (_, k) => panic!("{line}: {k:?}"),
+            }
+            let switches = &im.model.pump_switches;
+            match ty {
+                "PUMP4" => {
+                    assert_eq!(switches.len(), 1);
+                    assert!(close(switches[0].on_depth, 2.0 * FT));
+                    assert!(close(switches[0].off_depth, FT));
+                    assert_eq!(switches[0].structure, pump);
+                }
+                "PUMP2" => assert!(switches.len() == 1 && switches[0].off_depth == 0.0),
+                _ => assert!(switches.is_empty()),
+            }
+            let mut s = im.model.initial_state();
+            let (_, sum) = simulate_inp(&mut im, &mut s, 20.0, 0.9).expect("runs");
+            assert!(sum.mass_error < 1e-6, "{line}: {sum:?}");
+        }
+        for (line, ty) in [("P J2 O1 *", "PUMP3"), ("P J2 O1 PC", "PUMP1")] {
+            assert!(
+                matches!(parse_inp(&deck(line, ty), None), Err(ModelError::Unsupported(m)) if m.contains('P')),
+                "{line} {ty} should be refused"
+            );
+        }
+        for (line, ty) in [
+            ("P J2 O1 PC", "RATING"),
+            ("P J2 O1 NONE", "PUMP3"),
+            ("P J2 O1 PC MAYBE", "PUMP3"),
+            ("P J2 O1 PC ON 1 2", "PUMP3"),
+            ("P J2 O1 PC ON -1", "PUMP3"),
+            ("P J2 O1 PC ON 2 1 0", "PUMP3"),
+        ] {
+            assert!(
+                matches!(parse_inp(&deck(line, ty), None), Err(ModelError::Parse(_))),
+                "{line} {ty} should be a parse error"
             );
         }
     }

@@ -15,7 +15,9 @@ Modes:
 
 ``report OUT.csv``
     EPA SWMM's own report-time results in Inundate's results contract
-    (``t,element_id,element_type,h,Q``): node depth and link flow in the file's units.
+    (``t,element_id,element_type,h,Q``): node depth and link flow in the file's units. EPA
+    SWMM saves only the elements its ``[REPORT]`` section names, so the deck needs
+    ``NODES ALL`` and ``LINKS ALL`` there.
 """
 
 import argparse
@@ -61,12 +63,15 @@ def report(inp, out):
     with tempfile.TemporaryDirectory() as tmp:
         rpt, bout = os.path.join(tmp, "m.rpt"), os.path.join(tmp, "m.out")
         solver.swmm_run(inp, rpt, bout)
-        h = output.open(bout)
+        h = output.init()
+        output.open(h, bout)
         try:
             n_per = output.get_times(h, shared_enum.Time.NUM_PERIODS)
             step = output.get_times(h, shared_enum.Time.REPORT_STEP)
-            nn = output.get_proj_size(h)[1]
-            nl = output.get_proj_size(h)[2]
+            size = output.get_proj_size(h)  # subcatchments, nodes, links, pollutants
+            nn, nl = size[1], size[2]
+            if nn == 0 and nl == 0:
+                sys.exit("the deck saves no node or link results: add [REPORT] NODES ALL, LINKS ALL")
             node_ids = [output.get_elem_name(h, shared_enum.ElementType.NODE, i) for i in range(nn)]
             link_ids = [output.get_elem_name(h, shared_enum.ElementType.LINK, i) for i in range(nl)]
             with open(out, "w", newline="") as f:

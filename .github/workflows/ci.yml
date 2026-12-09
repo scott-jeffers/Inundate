@@ -31,6 +31,9 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: scott-jeffers/benchmark1d2d
+          # Pinned, so the gate scores against a known benchmark version. Move it in its own
+          # pull request that reports before and after numbers (spec 10.1).
+          ref: ee4ac22cc2df87f646c8dbdf83336bab2e65fc95
           path: benchmark1d2d
       - uses: dtolnay/rust-toolchain@master
         with:

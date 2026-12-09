@@ -32,7 +32,7 @@ Every run conserves mass: the sum of per-step mass errors is below 2 × 10⁻⁶
 
    Split into segments of 150 m or less, the oscillation and the second state disappear and the plateau matches SWMM: 81309 within 0.1 %, 16009 and 16109 within about 1 %, pipe 8040 at exactly 45.00 cfs.
 
-2. **With fine segments, what remains is SWMM's own numerical diffusion.** SWMM routes each conduit as one link, so the inflow fronts spread through the network almost at once (pipe 8130 carries 23.9 cfs at 30 minutes in SWMM, 0.1 cfs in Inundate with 75 m segments, where the front has not arrived) and recessions tail off more slowly. Refining Inundate moves it away from SWMM, towards the solution of the continuous equations, so a 1 % match on conveyed volume cannot come from refinement.
+2. **With fine segments, what remains is SWMM's own numerical diffusion.** SWMM routes each conduit as one link, so the inflow fronts spread through the network almost at once (pipe 8130 carries 23.9 cfs at 30 minutes in SWMM, 0.1 cfs in Inundate with 75 m segments, where the front has not arrived) and recessions tail off more slowly. Refining Inundate moves it away from SWMM. That it moves towards the solution of the continuous equations is an interpretation, not a measurement: no converged reference for this network has been run (issue #18). Either way, a 1 % match on conveyed volume does not come from refinement.
 
 3. **Upstream junction depth (−7.9 % at 81009).** SWMM's peak there is a transient overshoot (2.84 ft at 30 minutes, then a steady 2.62 ft); Inundate with segments holds 2.62 ft throughout. SWMM's `NORMAL_FLOW_LIMITED` option, which Inundate does not model, acts at exactly such upstream ends.
 

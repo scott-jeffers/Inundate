@@ -26,10 +26,12 @@ A1F-001 uses the exact outlet depth its `params.json` gives (0.748324 m), and co
 ## What the failures show
 
 **A1F-040: partial inertial damping is a model error on 2D faces.** The depth error sits at the bump's crest (1.7 cm there on every grid), so it does not converge. Faces take SWMM's partial damping, `σ = 2 (1 − Fr)` for `1/2 < Fr < 1` (spec 4.3); the crest's Froude number is about 0.58, so 16 % of the advection is dropped. Measured with full advection below Froude 1 (a diagnostic build, not committed):
+
+> **Unrecorded (issue #18).** The three results below come from a build that is not in the repository, so they cannot be re-derived as spec 10.1 requires. Treat them as leads, not evidence, until the diagnostic is committed (for example as an option) and re-run. The A12-010 result may also be affected by the free-exchange overshoot of issue #11, which was present in that build.
 - A1F-040 passes: L1 0.48 mm, order **0.98**;
 - Thacker (A2A-001) improves: L1 5.49e-6 m, order 0.90 (from 0.86);
 - but A12-010 then fails: the sheet flow below the surcharging manhole (Froude about 0.74, and near 1 by the manhole) no longer settles. The street depth cycles with a 90 s period, and P2 ends 3.7 mm off normal depth (gate 3 mm).
 
 So the damping is hiding an instability of the explicit advection near Froude 1, and the fix is the advection scheme itself (the Stelling–Duinmeijer target of spec 4.3), not a choice of `σ`.
 
-**A1F-010: the dry-bed front is 240 m behind.** At 60 s the wet front is at about 1,115–1,135 m on every grid; the exact front is at 1,376 m, and the depth at 1,100 m is twice the exact value. Advection is switched off at Froude 1 and above, which near a dry-bed front is everywhere, so the front advances as a local-inertial wave. A time-step limit on wetting fronts (a diagnostic build letting the front move at `2 √(g h)`) changed it by under 20 m: the step is not the cause. This also needs the momentum-conservative scheme for rapidly varied flow.
+**A1F-010: the dry-bed front is 240 m behind.** At 60 s the wet front is at about 1,115–1,135 m on every grid; the exact front is at 1,376 m, and the depth at 1,100 m is twice the exact value. Advection is switched off at Froude 1 and above, which near a dry-bed front is everywhere, so the front advances as a local-inertial wave. A time-step limit on wetting fronts (a diagnostic build letting the front move at `2 √(g h)`, not committed and so unrecorded, issue #18) changed it by under 20 m: the step is probably not the cause. This also needs the momentum-conservative scheme for rapidly varied flow.

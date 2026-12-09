@@ -71,6 +71,7 @@ fn still_water_stays_still() {
         let mut s = State {
             eta: vec![level; n],
             q: vec![0.0; net.conduits.len()],
+            face_area: Vec::new(),
         };
         for _ in 0..20 {
             step(&net, &mut s, &vec![0.0; n], 30.0, &StepOptions::default()).expect("steps");
@@ -105,6 +106,7 @@ fn closed_networks_conserve_mass_every_step() {
                     .map(|f| f.bottom() + rng.range(-0.2, 3.0))
                     .collect(),
                 q: vec![0.0; net.conduits.len()],
+                face_area: Vec::new(),
             };
             let src: Vec<f64> = (0..n).map(|_| rng.range(0.0, 0.05)).collect();
             let opts = StepOptions {
@@ -156,6 +158,7 @@ fn theta_below_one_is_rejected() {
     let mut s = State {
         eta: vec![1.0; 4],
         q: vec![0.0; net.conduits.len()],
+        face_area: Vec::new(),
     };
     let before = s.clone();
     let opts = StepOptions {
@@ -181,6 +184,7 @@ fn large_steps_stay_conservative_and_bounded() {
                 .map(|f| f.bottom() + rng.range(-0.5, 4.0))
                 .collect(),
             q: vec![0.0; net.conduits.len()],
+            face_area: Vec::new(),
         };
         let src: Vec<f64> = (0..n)
             .map(|_| {
@@ -229,6 +233,7 @@ fn theta_sweep() {
                             .map(|f| f.bottom() + rng.range(-0.5, 4.0))
                             .collect(),
                         q: vec![0.0; net.conduits.len()],
+                        face_area: Vec::new(),
                     };
                     let src: Vec<f64> = (0..n)
                         .map(|_| {
@@ -293,6 +298,7 @@ fn draining_to_a_boundary_balances() {
                 .map(|f| f.bottom() + rng.range(0.5, 2.5))
                 .collect(),
             q: vec![0.0; net.conduits.len()],
+            face_area: Vec::new(),
         };
         let v0: f64 = net
             .volumes
@@ -390,6 +396,7 @@ fn a1d001_normal_depth_by_time_stepping() {
         let mut s = State {
             eta: inverts.clone(),
             q: vec![0.0; 10],
+            face_area: Vec::new(),
         };
         let mut steps = 0;
         loop {
@@ -468,6 +475,7 @@ fn a1d002_surcharged_grade_line_by_time_stepping() {
     let mut s = State {
         eta: vec![101.5; 5],
         q: vec![0.0; 5],
+        face_area: Vec::new(),
     };
     for _ in 0..20_000 {
         let before = s.eta.clone();
@@ -560,6 +568,7 @@ fn a1d005_backwater_through_manholes() {
     let mut s = State {
         eta: inverts.iter().map(|z| z + 0.7).collect(),
         q: vec![0.0; 20],
+        face_area: Vec::new(),
     };
     for _ in 0..4000 {
         let before = s.eta.clone();

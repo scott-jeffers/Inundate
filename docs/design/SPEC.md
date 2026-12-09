@@ -1,6 +1,6 @@
 # Inundate design spec (Stage 0 draft)
 
-Status: **draft for review**. Nothing here is implemented. Section 12 lists the decisions the owner must make before Stage 1 starts.
+Status: **living spec**. Parts of Stages 1a, 1b, 2a and 2b are implemented; each section says what is implemented ("Stage … implementation", "measured") and what is planned. Section 12 records the decisions adopted so far, and Section 11 which stage exit criteria are met.
 
 ## 1. Principles
 
@@ -58,13 +58,14 @@ Each link `j` joins two volumes `l(j)` and `r(j)`. This is SWMM's link–node la
 
 Each volume has a **volume function** `V_i(η)`. Each link has a **wet cross-section** `A_j(η)` and a hydraulic radius.
 
-- **For 2D cells,** both are computed from a fine terrain grid (pixels) inside a coarser computational cell: `V_i(η) = Σ_pixels max(0, η − z_p) · a_p`. Face areas are computed from the pixels along the face, with the conveyance treatment of Volp et al. (2013). See Casulli (2009), Casulli & Stelling (2011) and Casulli (2019).
+- **For 2D cells,** both are computed from a fine terrain grid (pixels) inside a coarser computational cell: `V_i(η) = Σ_pixels max(0, η − z_p) · a_p`. Face areas are computed from the pixels along the face. **Planned, not implemented:** the conveyance treatment of Volp et al. (2013), which integrates conveyance across the face so that a face whose pixels have different depths conveys as the sum of its strips. Stage 2a uses one hydraulic radius per face (below), which under-states conveyance on such faces (issue #17). See Casulli (2009), Casulli & Stelling (2011) and Casulli (2019).
 - **Speed and fidelity.** Coarse cells keep the solve small, while the pixels keep the terrain detail in storage and conveyance.
 - **Shape of the 2D volume function.** For a 2D cell, `V_i` is piecewise linear, non-decreasing and convex.
 
 **Stage 2a implementation (Cartesian).** `inundate-mesh` builds a grid of square cells of side `dx`, each with `sub × sub` pixels sampled from a bed function at their centres.
 - **Faces:** each face between neighbours has `sub` pixel segments of width `dx/sub`. A segment's level is the higher of the two pixels that meet across it, so a ridge narrower than a cell still blocks flow.
 - **Flow area:** a face's flow area is taken at the higher of its two cells' levels (as in Bates et al.'s local inertial scheme). The face is dry when its upwind cell's level does not reach it.
+- **Friction:** one hydraulic radius per face, `R = A / W`, the flow area over the wet width, in the implicit friction factor of Section 4.1. This is exact for a face of uniform depth (flat or planar beds, as in every current benchmark case) and under-states conveyance where the depth varies along the face; the Volp et al. treatment above replaces it.
 - **Edges:** a wall by default (no face, no flux). Surface models (`inundate couple` with or without a network) can also set each edge to:
   - `normal_depth`: a clipped Manning outflow per edge cell (Section 7);
   - `unit_inflow` (`q`, m²/s): sources of `q Δx` on the edge cells;
@@ -150,6 +151,11 @@ Every explicit part of a link's flux, `θ Δt G_j + (1 − θ) Δt Q_j^n`, is ch
      - **Damping:** faces at `Fr ≥ 1`, which include the thin films at a moving shoreline, carry no advection, feed no velocity to their neighbours, and do not limit the time step.
      - **Cross terms:** the cross terms (`∂(qv)/∂y` for x-faces) are not yet included.
      - **Measured limits (`docs/results/stage2a-1d-cases.md`).** The partial damping between Froude 1/2 and 1 is a model error on faces: the subcritical bump (A1F-040) keeps a 1.7 cm error at its crest on every grid. Removing it fixes that case but lets the sheet flow below a surcharging manhole (A12-010) oscillate. With advection off at Froude 1 and above, a dry-bed dam-break front (A1F-010) runs 240 m behind. Both point to the Stelling–Duinmeijer scheme above as the next step for faces.
+     - **Stelling–Duinmeijer for faces (Stage 2a, option `face_advection = StellingDuinmeijer`, CLI `--stelling-duinmeijer`; not yet the default).** The adopted direction for faces (owner decision, 2026-12-09; `docs/results/stage2a-stelling-duinmeijer.md`):
+       - *Velocity as the momentum unknown* (Casulli 1990; Stelling & Duinmeijer 2003). The state keeps each face's area from the step that produced its discharge, so `u^n = Q^n / A^{n−1}`. The update is `G = [A^n (u^n − Δt a_u) − (1 − θ) …] / (1 + Δt γ)`, and `Q^{n+1} = A^n u^{n+1}`. The water-level system is unchanged. With `Q` as the unknown instead, a conservative flux difference spreads a face's momentum over its flow area rather than over its control volume. At a wetting front the two differ by a factor of 2, and A1F-010's front lag halves when the state is `u`.
+       - *Two depths.* The face's area (subgrid conveyance, Section 3.2) carries continuity and the pressure term. `h̄`, the mean of the two cells' cross-sections (volume over the distance between centres), is the mass of the momentum control volume (Zijlema 2019, eqs. 23–25).
+       - *Advection `a_u`.* Where the speed rises towards the face from upstream (a contraction), the energy-head form `u ∂u/∂x`, upwind. Elsewhere the momentum-conservative form `[Δ(q̄ u*) − u Δq̄] / (Δx h̄)`: `q̄` is the mean of a cell's two face discharges on the axis, and `u*` the velocity of the upwind face. It is active at every Froude number on faces with hydraulic depth of at least 1e-8 m (`SD_FILM_DEPTH`, Zijlema 2019). There is no damping. A 1 mm threshold left a grid-independent error at Thacker's moving shoreline: the convergence order was 0.63, against 0.85 at 1e-8 m.
+       - *Open before it can be the default:* the dry-bed tip (A1F-010 volume front −52 m against 9.8 m), the cross terms, and EA4 under this scheme. With S–D the gate passes all twelve expected cases, and A1F-040 passes as well.
      - **Edges:** where a face has no neighbour beyond its cell, the flux there is a wall's (zero) unless the edge is open. Beyond a fixed head it continues the face's own flow (zero gradient), so outflow leaves with its momentum. Beyond an inflow edge it is the edge's inflow, at the face's area, so inflow enters with its momentum. Measured on A2A-010: treating the outlet as a wall raised the depth near it by `u²/g` (7.7 mm), and the error did not fall with the grid; with these two rules the mean error is 0.16 mm.
    - **Why 2D needs advection (measured).** The local-inertial model drops `∂(h u²)/∂x`. In Thacker's bowl the velocity is uniform, so `u ∂u/∂x` vanishes but `∂(h u²)/∂x = u² ∂h/∂x` does not. Without it, the depth error stayed at 0.1 mm on every grid and time step: a model error of order `Fr²`, which would fail Benchmark1D2D's convergence-order test. With it, the error converges at first order (below).
 2. **Local inertial.** No advection term, so there is no advective limit.
@@ -161,8 +167,9 @@ The default is a review decision (Section 12).
 
 The user sets the maximum step. The engine reduces it only when an explicit constraint binds: the advective Courant number under option 1, or a control-rule or structure event. Every reduction is logged with its cause. Stage 1a implements the Courant part:
 - `stable_dt` gives the largest step that keeps every wet link at or under a chosen Courant number.
+- **2D faces: the bound is per cell.** Explicit upwind advection is stable, and keeps depths non-negative, only while each cell's summed outflow stays within one cell: `Δt Σ_out |u_f| / L_f ≤ C`, summed over the cell's outflowing faces where advection is active (Zijlema 2019, eq. 38, there in 1D; D-Flow FM likewise scales its face Courant numbers by cell volume). A face's own number `|u| Δt / L` is the case of a cell with one outflow, so 1D strips are unchanged. Measured (`docs/results/stage2a-cell-courant.md`): with the per-face bound, at a nominal 0.9, the cells below the surcharging manhole of A12-010 reached a summed 1.08, because `|u| + |v|` there is 1.2 times the larger component. Undamped advection then oscillated, which the face damping had been hiding (Section 4.3).
 - `advance` steps over an interval with it and counts the reduced steps.
-- A single step that would exceed Courant number 1 under full momentum is refused, not taken.
+- A single step that would exceed Courant number 1 under full momentum, for a conduit or for any cell's summed faces, is refused, not taken.
 
 ## 5. Solvers
 
@@ -235,8 +242,17 @@ The weight is non-oscillatory: `θ_j = max(1/2, 1 − 1/z)`, with stiffness `z =
 - **To a fixed head:** a structure discharging to a fixed head is **clipped**, with `Q^{n+1} = max(0, Q^n + k Δη_l)`. This is convex and non-decreasing in `η_l`, so it is solved exactly inside the nested Newton. It is added to that volume's function as `θ_j Δt k · max(0, η_l − level)`, which keeps the solver's hypotheses intact. A draining tank therefore empties exactly, and never overshoots into reverse flow.
 - **Between two volumes:** a structure whose new flow comes out negative is closed, and the step is solved again (at most 8 times, reported per step).
 
+**Free regime between two volumes.** An outlet whose downstream volume is at or below `z_outlet`, or an exchange whose lower side is below its crest, is free: its law depends on the upstream level only. It is solved in two passes, as Section 7 describes for exchanges: pass A, a clipped outflow of the upstream volume; pass B, the volume found moved as a fixed transfer. The tangent in `η_l − η_r` must not be used here. With a large drop to a nearly empty downstream volume its intercept is a large reverse flow, which the explicit-outflow limiter removes, leaving the outlet's slope times the whole drop: an outlet rated 0.1 m³/s discharged 2 m³/s into a nearly empty junction 10 m below it (issue #10).
+
+**The chord.** The tangent of a law concave in its head (an outlet with `b < 1`, an orifice) reaches zero beyond the level where the law stops: for `b = 1/2`, at twice the head below it. Over a stiff step, the levels move to that root. So a structure is solved again on its **chord through zero**, `k_s = |Q^n| / h^n` with `h^n` the time-`n` head above the control level, when:
+- a tangent link between two volumes leaves the receiving side above the source side when it started below (water carried uphill);
+- a clipped outflow (pass A, or to a fixed head) drains its source below the level it discharges above, `max(z_outlet, H)` or the crest, and its tangent's root lies below that level (other links may drain it below; that needs no chord);
+- a free structure's receiving level ends above the control level after pass B: the structure became submerged within the step, and the free law ignored that. It is solved again as a symmetric link on the chord between the two levels.
+
+On the chord, `Q^{n+1} = k_s (η_l − η_r)` (or `k_s max(0, η_l − level)` when clipped), with the non-oscillatory weight for `k_s`. A concave law lies above its chord below its time-`n` head, and with that weight the level difference after the step has the sign it had before: `D^{n+1} (1 + θ z) ≥ D^n (1 − (1 − θ) z) ≥ 0`. So the chord never carries water past its source's level. It is first order, so it is used only where the tangent fails. A link changes regime only forwards (tangent, free, free on the chord, chord), so these re-solves end after at most three per structure and need no budget of their own; they are counted with the one-way re-solves in the step report. A 1 m² surface cell over a surcharging manhole, which the free law had filled to 3.76 m above a manhole level of 2.0 m in one second (issue #11), now ends below the manhole level at every step from 0.1 s to 60 s.
+
 **Outlet with a power-law rating** `Q = C h^b`, `0 ≤ b ≤ 3`:
-- The head `h` is measured above the control level `z* = max(z_outlet, η_r^n)`, with `z_outlet` the upstream invert plus the outlet's offset.
+- The head `h` is measured above the control level `z* = max(z_outlet, η_r^n)`, with `z_outlet` the upstream invert plus the outlet's offset. With `η_r^n ≤ z_outlet` between two volumes the outlet is free (above).
 - If the downstream level controls (submerged), the law acts on the head difference.
 - The rating is regularized below `h_r = 1 mm` by the line through zero and `(h_r, C h_r^b)`. This bounds the slope `C b h^{b−1}`, which is unbounded at `h = 0` for `b < 1`, and changes the flow only for heads under a millimetre.
 - The outlet carries no reverse flow.
@@ -262,7 +278,9 @@ The weight is non-oscillatory: `θ_j = max(1/2, 1 − 1/z)`, with stiffness `z =
 | Tangent, trapezoidal, closing reversed outlets | the stiff tank again stayed full: the tangent overshot, the outlet was closed every step |
 | **Tangent, linearly implicit trapezoidal, stiffness weight, clipped outflow solved exactly** | **second order (error ratio 4.0 per halving for b = 0.5, 0.7, 1); A1D-003 within 0.16 mm at 10 s steps; the stiff tank empties in one step; every random network conservative** |
 
-Moving every structure law into the nonlinear solve, not only those that discharge to a fixed head, is the remaining improvement. It would remove the close-and-re-solve rule.
+**Invariants tested** (`tests/structures.rs`, 20,000 random pairs of volumes with an outlet or an exchange, sizes 0.3 to 1000 m², steps 0.1 to 300 s; 5,000 random tanks draining through an outlet to a fixed head): over a step a structure never moves more than its law at the time-`n` levels allows, never leaves the receiving side above the source side, and never drains a tank below the level it discharges above. On `main` before the free regime and the chord, all three failed.
+
+Moving every structure law into the nonlinear solve, not only those that discharge to a fixed head, is the remaining improvement. It would remove the close-and-re-solve rule and the chord.
 
 Weirs, orifices, gates and the remaining pump types follow in Stage 1b, each checked against EPA SWMM's formulas.
 
@@ -278,31 +296,34 @@ Weirs, orifices, gates and the remaining pump types follow in Stage 1b, each che
   - **Submerged** (both levels above the crest): the flow depends on the difference of the levels, and the exchange is an ordinary symmetric link.
   - **Free** (the lower level below the crest): the flow depends on the upstream level only. A symmetric link would let the downstream level drive it: when a draining manhole fell during a step, the orifice tangent extrapolated across the change of regime and emptied a yard 1 cm below the crest (A12-011: 234 m³ discharged instead of 225). A free exchange is solved in two passes. Pass A treats it as a clipped outflow of its upstream volume, solved exactly inside the Newton iteration (Section 6.1). Pass B moves the volumes pass A found, as fixed transfers from the upstream to the downstream volume, so the water arrives and the step conserves mass exactly. If the two volumes are joined by no other path, pass B leaves the upstream side exactly as pass A found it.
   - A submerged exchange whose lower level falls below the crest during the step is solved again as free (counted with the one-way re-solves).
+  - A free exchange whose receiving level ends above the crest after pass B became submerged within the step, and one whose tangent carries water past the source's level, is solved again on its chord (Section 6.1). Outlets between volumes follow the same rules.
 - **Open boundaries:** a `normal_depth` edge drains each edge cell by the Manning rating of uniform sheet flow, `Q = Δx h^{5/3} √S / n`, with `S` the bed slope across the edge. This is an outlet with `b = 5/3` to a level below the bed, so it is clipped and solved exactly. Walls need nothing: a cell edge with no face is closed.
 - **Output landing.** The rest of each output interval is split into equal steps within the limits, not ended with one short step. A short step sampled the near field of the surcharging manhole at a different phase: the reported exchange flow sat at 0.5025 m³/s instead of 0.5000 (A12-010), and settled to 10⁻¹⁰ once steps were equal.
 - **Inlets:** street inlets (HEC-22 capture) are exchange links with a capture law. Later.
 - **1D channels and floodplains:** a 1D river or channel joins its 2D floodplain through lateral weir links along the banks. Later.
 - **Rain on grid:** rainfall and infiltration enter as `P_i` sources on 2D volumes. Later.
 
-**Evidence** (Benchmark1D2D e52d59c, its own scorer; details in `docs/results/stage2b-coupled.md`):
+**Evidence** (Benchmark1D2D f6151cf, its own scorer; details in `docs/results/stage2b-coupled.md`):
 
 | Case | Criterion | Result | Gate |
 | :--- | :--- | :--- | :--- |
-| A12-010 manhole surcharge onto a street | exchange flow | 6.0e-9 % | 1 % |
-| | street depth at normal depth | 8.4e-8 m | 3 mm |
-| | continuity | 1.3e-12 % | 0.5 % |
+| A12-010 manhole surcharge onto a street | exchange flow | 8.4e-9 % | 1 % |
+| | street depth at normal depth | 8.0e-8 m | 3 mm |
+| | continuity | 1.0e-12 % | 0.5 % |
 | A12-011 flooded yard draining into a pipe | final level | +3.1 mm | 10 mm |
 | | discharged volume | −1.30 % | 2 % |
 | | continuity | 1.4e-10 % | 0.5 % |
 | A12-012 surcharge and return | discharged volume | −7.5e-4 % | 2 % |
-| | surface empty | 6.8e-5 m³ | 1.8 m³ |
-| | continuity | 1.5e-9 % | 0.5 % |
+| | surface empty | 7.1e-5 m³ | 1.8 m³ |
+| | continuity | 1.7e-9 % | 0.5 % |
 
 A12-011's 3.1 mm is the weir's tail, not an error. With `dh/dt = −a h^{3/2}`, `a = c_w P √(2g) / A_yard`, the level over the crest is `h = (1/√h₀ + a t/2)⁻²`: even with the weir alone from the start (h₀ = 0.25 m), it is still 2.9 mm after 2 hours, and the pipe, not the weir, limited the first 20 minutes. A12-001 (Rubinato's measured manhole) is not yet run.
 
 ## 8. SWMM compatibility
 
-**Implemented (Stage 1b, first part).** `inundate run model.inp` reads `[OPTIONS]`, `[JUNCTIONS]`, `[OUTFALLS]` (FREE, NORMAL, FIXED, gated), `[CONDUITS]`, `[XSECTIONS]` (`CIRCULAR`, `TRAPEZOIDAL`, `RECT_OPEN`, `RECT_CLOSED`), `[INFLOWS]` (flow, time series, scale factor, baseline), `[TIMESERIES]` (relative times) and `[EVAPORATION]` (zero only), in CFS or CMS. Map, tag, label and report sections are skipped. SWMM's own solver controls (`HEAD_TOLERANCE`, `MAX_TRIALS`, `VARIABLE_STEP` and the like) are listed as notes. Any other section, option or element type is refused by name.
+**Implemented (Stage 1b, first part).** `inundate run model.inp` reads `[OPTIONS]`, `[JUNCTIONS]`, `[OUTFALLS]` (FREE, NORMAL, FIXED, gated), `[CONDUITS]`, `[XSECTIONS]` (`CIRCULAR`, `TRAPEZOIDAL`, `RECT_OPEN`, `RECT_CLOSED`), `[INFLOWS]` (flow, time series, scale factor, baseline; as in EPA SWMM's `inflow.c`, `Q = sfactor · ts(t) + baseline`, with the series zero outside its time range and the baseline constant throughout), `[TIMESERIES]` (relative times) and `[EVAPORATION]` (zero only), in CFS or CMS. Map, tag, label and report sections are skipped. SWMM's own solver controls (`HEAD_TOLERANCE`, `MAX_TRIALS`, `VARIABLE_STEP` and the like) are listed as notes. Any other section, option or element type is refused by name.
+
+As in EPA SWMM, a line with fewer fields than SWMM requires (junctions 2, outfalls 3, cross-sections 6, conduits 7, inflows 3) is an error. A FREE or NORMAL outfall reached by a conduit that enters above its invert sits at its invert (`node.c`, `outfall_setOutletDepth`); otherwise it takes the conduit's critical-or-normal (or normal) depth.
 - **Units:** converted to SI on input and back on output. Manning's `n` is the same number in both systems.
 - **Open channels** are closed at their full depth, as EPA SWMM treats a full conduit: area and volume stop growing, and the convex split is that of Section 5.2.1 with `p` the running maximum of the top width.
 - **Flooding** (`ALLOW_PONDING NO`): water above a junction's rim (full depth plus surcharge depth; a zero full depth means the highest connecting crown, as in SWMM) leaves the system through a clipped outflow of conductance 10³ m²/s, solved exactly. A flooding junction sits within millimetres of its rim.
@@ -342,19 +363,24 @@ Engineering rules:
 
 ## 10. Verification gate
 
-Every pull request must pass, in CI:
+**Enforced now** (`.github/workflows/ci.yml`, on every pull request and on `main`):
 
-1. **Unit and property tests.** Property tests (`proptest`) include:
-   - mass conservation of a single step on random networks;
-   - a symmetric `T` with non-positive off-diagonals;
-   - non-negative depths;
-   - monotone volume functions.
-2. **Benchmark1D2D Track A** cases in scope, scored by Benchmark1D2D's own scorer. They start in Stage 1 with A1D-001 to A1D-005, Bélanger, MacDonald and Ritter.
-3. **Parity tests** against a pinned EPA SWMM 5.2.4 build, with tolerances stated in the test.
-4. **Lean 4 proofs** (Section 10.2), checked by the FloodLean gate where the theorem is general enough to share.
-5. **Parser fuzzing** for the `.inp` reader, run on a schedule.
+1. **Formatting and lints:** `cargo fmt --check` and `cargo clippy -D warnings`, on Linux, macOS and Windows.
+2. **Unit and randomized property tests,** in debug and release builds on the same three platforms. The randomized tests use `inundate-testkit`'s seeded generator (deterministic, not `proptest`) and cover:
+   - mass conservation of single steps on random networks, with and without structures;
+   - monotone convergence of the nested Newton iteration on random mixed networks;
+   - the shape of every volume function (zero below the bed, non-decreasing slopes, right derivatives, the convex split);
+   - the symmetric matrix and graph Laplacian assembly.
+3. **Benchmark1D2D Track A** cases in scope, scored by Benchmark1D2D's own scorer at a pinned commit and checked by `scripts/check_scorecards.py`, which lists the expected passes and the known failures. The slow EA Test 4 is skipped in CI.
 
-A change that moves any benchmark number must say so in the pull request, with before and after values.
+**Planned, not yet enforced:**
+
+4. **Property tests stated as invariants** beyond mass: non-negative volumes, and structure flows within their laws (issue #14).
+5. **Parity tests** against a pinned EPA SWMM 5.2.4 build, with tolerances stated in the test. B-EXTRAN-001 is scored but is a known failure (Section 8).
+6. **Lean 4 proofs** (Section 10.2), checked by the FloodLean gate where the theorem is general enough to share. None exists yet.
+7. **Parser fuzzing** for the `.inp` reader, run on a schedule.
+
+A change that moves any benchmark number must say so in the pull request, with before and after values. Moving the pinned Benchmark1D2D commit is such a change.
 
 ### 10.1 Recorded results
 
@@ -368,6 +394,8 @@ Speed and accuracy figures in any document come only from recorded runs: commit,
 4. The nested Newton hypotheses hold for every volume function the code can build.
 
 ## 11. Stage plan
+
+No stage has met its whole exit criterion yet. Met so far: the property tests of Stage 1a; A1D-001 to A1D-005 (Stage 1b); Thacker and MacDonald (A2A-001, A2A-010, A1F-001) and EA Test 4 (Stage 2a); the analytic coupled cases A12-010 to A12-012 (Stage 2b). Not met: Lean targets 1–2 (Stage 1a); EXTRAN parity (Stage 1b, B-EXTRAN-001); SWASHES A1F-040 and the other EA cases (Stage 2a); A12-001 (Stage 2b). Results are in `docs/results/` and `docs/STATUS.md`.
 
 | Stage | Contents | Exit criterion |
 | :--- | :--- | :--- |
@@ -393,7 +421,9 @@ The owner delegated these decisions. The recommended option was adopted in each 
 
 All DOIs were checked against Crossref on 2026-12-09.
 
+- Bates, P. D., Horritt, M. S., and Fewtrell, T. J. (2010). A simple inertial formulation of the shallow water equations for efficient two-dimensional flood inundation modelling. *J. Hydrol.* 387, 33–45. doi:10.1016/j.jhydrol.2010.03.027
 - Brugnano, L., and Casulli, V. (2008). Iterative solution of piecewise linear systems. *SIAM J. Sci. Comput.* 30, 463–472. doi:10.1137/070681867
+- Casulli, V. (1990). Semi-implicit finite difference methods for the two-dimensional shallow water equations. *J. Comput. Phys.* 86, 56–74. doi:10.1016/0021-9991(90)90091-E
 - Casulli, V. (2009). A high-resolution wetting and drying algorithm for free-surface hydrodynamics. *Int. J. Numer. Meth. Fluids* 60, 391–408 (online 2008). doi:10.1002/fld.1896
 - Casulli, V., and Stelling, G. S. (2011). Semi-implicit subgrid modelling of three-dimensional free-surface flows. *Int. J. Numer. Meth. Fluids* 67, 441–449. doi:10.1002/fld.2361
 - Casulli, V., and Zanolli, P. (2012). Iterative solutions of mildly nonlinear systems. *J. Comput. Appl. Math.* 236, 3937–3947. doi:10.1016/j.cam.2012.02.042
@@ -401,4 +431,6 @@ All DOIs were checked against Crossref on 2026-12-09.
 - Casulli, V. (2019). Computational grid, subgrid, and pixels. *Int. J. Numer. Meth. Fluids* 90, 140–155. doi:10.1002/fld.4715
 - Stelling, G. S., and Duinmeijer, S. P. A. (2003). A staggered conservative scheme for every Froude number in rapidly varied shallow water flows. *Int. J. Numer. Meth. Fluids* 43, 1329–1354. doi:10.1002/fld.537
 - Volp, N. D., van Prooijen, B. C., and Stelling, G. S. (2013). A finite volume approach for shallow water flow accounting for high-resolution bathymetry and roughness data. *Water Resour. Res.* 49, 4126–4135. doi:10.1002/wrcr.20324
+- Zijlema, M. (2019). The role of the Rankine–Hugoniot relations in staggered finite difference schemes for the shallow water equations. *Computers & Fluids* 192, 104274. doi:10.1016/j.compfluid.2019.104274
 - Rossman, L. A. (2017). *Storm Water Management Model Reference Manual Volume II – Hydraulics.* EPA/600/R-17/111.
+- Rossman, L. A., and Simon, M. A. (2022). *Storm Water Management Model User's Manual Version 5.2.* EPA/600/R-22/030.

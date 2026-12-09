@@ -2,7 +2,8 @@
 //!
 //! ```text
 //! inundate run <network.json | model.inp> [--duration S] [--dt-max S] [--courant C]
-//!                             [--local-inertial] [--max-segment M|none] [--out results.csv]
+//!                             [--local-inertial] [--stelling-duinmeijer] [--max-segment M|none]
+//!                             [--out results.csv]
 //! inundate couple <coupling.json> [--dt-max S] [--courant C] [--local-inertial]
 //!                             [--out results.csv]
 //! ```
@@ -16,15 +17,15 @@
 
 #![forbid(unsafe_code)]
 
-use inundate_hydraulics::step::{Momentum, StepOptions};
+use inundate_hydraulics::step::{FaceAdvection, Momentum, StepOptions};
 use inundate_io::coupled::{parse_coupling, simulate_coupled};
 use inundate_io::inp::{parse_inp, simulate_inp};
 use inundate_io::{DEFAULT_MAX_SEGMENT_M, parse_network_with, results_csv, simulate};
 use std::process::ExitCode;
 
 const USAGE: &str = "usage: inundate run <network.json | model.inp> [--duration S] \
-[--dt-max S] [--courant C] [--local-inertial] [--max-segment M|none] [--out results.csv]\n       inundate couple <coupling.json> \
-[--dt-max S] [--courant C] [--local-inertial] [--out results.csv]";
+[--dt-max S] [--courant C] [--local-inertial] [--stelling-duinmeijer] [--max-segment M|none] [--out results.csv]\n       inundate couple <coupling.json> \
+[--dt-max S] [--courant C] [--local-inertial] [--stelling-duinmeijer] [--out results.csv]";
 
 struct Args {
     coupled: bool,
@@ -33,6 +34,7 @@ struct Args {
     dt_max: f64,
     courant: f64,
     local_inertial: bool,
+    stelling: bool,
     max_segment: Option<f64>,
     out: Option<String>,
 }
@@ -51,6 +53,7 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
         dt_max: 10.0,
         courant: 0.9,
         local_inertial: false,
+        stelling: false,
         max_segment: Some(DEFAULT_MAX_SEGMENT_M),
         out: None,
     };
@@ -65,6 +68,7 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
             "--dt-max" => a.dt_max = num(it.next(), "--dt-max")?,
             "--courant" => a.courant = num(it.next(), "--courant")?,
             "--local-inertial" => a.local_inertial = true,
+            "--stelling-duinmeijer" => a.stelling = true,
             "--max-segment" => {
                 let v = it.next();
                 a.max_segment = if v.as_deref() == Some("none") {
@@ -86,6 +90,11 @@ fn options(a: &Args) -> StepOptions {
             Momentum::LocalInertial
         } else {
             Momentum::Full
+        },
+        face_advection: if a.stelling {
+            FaceAdvection::StellingDuinmeijer
+        } else {
+            FaceAdvection::Damped
         },
         ..StepOptions::default()
     }

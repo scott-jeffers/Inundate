@@ -1,0 +1,103 @@
+#!/usr/bin/env python3
+"""Run an EPA SWMM 5 .inp file through EPA SWMM 5.2.4 and write reference values for
+Inundate's .inp tests and parity runs.
+
+Needs swmm-toolkit 0.17.0 (EPA SWMM 5.2.4): ``pip install swmm-toolkit==0.17.0``.
+
+Modes:
+
+``latflow OUT.csv [--every S]``
+    Each node's external (lateral) inflow at the start of every routing step (or of those
+    that start on a multiple of ``S`` seconds), in the file's
+    flow units: ``t,node,Q`` with ``t`` in seconds after the simulation start. EPA SWMM
+    evaluates external inflows at the start of each routing step (``routing.c``,
+    ``routing_execute``), so these are the values its inflow time series give at ``t``.
+
+``report OUT.csv``
+    EPA SWMM's own report-time results in Inundate's results contract
+    (``t,element_id,element_type,h,Q``): node depth and link flow in the file's units.
+"""
+
+import argparse
+import csv
+import os
+import sys
+import tempfile
+
+from swmm.toolkit import output, shared_enum, solver
+
+
+def latflow(inp, out, every):
+    with tempfile.TemporaryDirectory() as tmp:
+        rpt, bout = os.path.join(tmp, "m.rpt"), os.path.join(tmp, "m.out")
+        solver.swmm_open(inp, rpt, bout)
+        solver.swmm_start(0)
+        nodes = [
+            solver.project_get_id(shared_enum.ObjectType.NODE, i)
+            for i in range(solver.project_get_count(shared_enum.ObjectType.NODE))
+        ]
+        rows, before = [], 0.0
+        while True:
+            after = solver.swmm_step()
+            if after == 0.0:
+                break
+            t = round(before * 86400.0, 3)
+            if every and abs(t / every - round(t / every)) > 1e-9:
+                before = after
+                continue
+            for i, n in enumerate(nodes):
+                q = solver.node_get_result(i, shared_enum.NodeResult.LATERAL_INFLOW)
+                rows.append((t, n, repr(q)))
+            before = after
+        solver.swmm_end()
+        solver.swmm_close()
+    with open(out, "w", newline="") as f:
+        w = csv.writer(f, lineterminator="\n")
+        w.writerow(["t", "node", "Q"])
+        w.writerows(rows)
+
+
+def report(inp, out):
+    with tempfile.TemporaryDirectory() as tmp:
+        rpt, bout = os.path.join(tmp, "m.rpt"), os.path.join(tmp, "m.out")
+        solver.swmm_run(inp, rpt, bout)
+        h = output.open(bout)
+        try:
+            n_per = output.get_times(h, shared_enum.Time.NUM_PERIODS)
+            step = output.get_times(h, shared_enum.Time.REPORT_STEP)
+            nn = output.get_proj_size(h)[1]
+            nl = output.get_proj_size(h)[2]
+            node_ids = [output.get_elem_name(h, shared_enum.ElementType.NODE, i) for i in range(nn)]
+            link_ids = [output.get_elem_name(h, shared_enum.ElementType.LINK, i) for i in range(nl)]
+            with open(out, "w", newline="") as f:
+                w = csv.writer(f, lineterminator="\n")
+                w.writerow(["t", "element_id", "element_type", "h", "Q"])
+                for p in range(n_per):
+                    t = (p + 1) * step
+                    depth = output.get_node_attribute(h, p, shared_enum.NodeAttribute.INVERT_DEPTH)
+                    flow = output.get_link_attribute(h, p, shared_enum.LinkAttribute.FLOW_RATE)
+                    for i, n in enumerate(node_ids):
+                        w.writerow([t, n, "node", repr(depth[i]), ""])
+                    for i, n in enumerate(link_ids):
+                        w.writerow([t, n, "link", "", repr(flow[i])])
+        finally:
+            output.close(h)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("mode", choices=["latflow", "report"])
+    ap.add_argument("inp")
+    ap.add_argument("out")
+    ap.add_argument("--every", type=float, default=0.0, help="latflow: keep steps starting on multiples of this many seconds")
+    a = ap.parse_args()
+    if solver.swmm_version_info() != "5.2.4":
+        sys.exit(f"expected EPA SWMM 5.2.4, found {solver.swmm_version_info()}")
+    if a.mode == "latflow":
+        latflow(os.path.abspath(a.inp), a.out, a.every)
+    else:
+        report(os.path.abspath(a.inp), a.out)
+
+
+if __name__ == "__main__":
+    main()

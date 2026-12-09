@@ -80,6 +80,18 @@ With `θ ∈ [1/2, 1]`, the momentum equation of link `j` is advanced as
 - `G_j^n` collects the explicit terms (advection, and the `(1 − θ)` part of the gradient), divided by `1 + Δt γ_j^n`.
 - Friction is implicit through the factor `1 + Δt γ`, so it never makes the step unstable.
 - Wetted areas are taken at time level `n`; a dry face has `c_j = 0`.
+- A face that is dry at time `n` carries no flow in the step, explicit part included. Its old flow is treated as zero, the same at both ends, so mass is still conserved. A volume isolated by dry faces then receives no explicit flux.
+- **Choice of `θ` (Stage 1a finding).** With `θ < 1`, the explicit `(1 − θ) Q^n` part can demand water that a drying volume no longer holds. The implicit part then pulls that volume's level far below its bed and drives large spurious flows the other way. Mass stays conserved, so a mass check does not reveal it. The `theta_sweep` test (seed 4242, 200 random networks, 300 steps each) gave:
+
+  | `θ` | max step 60 s: failures, levels > 100 m below bed, max \|Q\| | max step 600 s |
+  | :--- | :--- | :--- |
+  | 0.5 | 2, 109, 17 442 m³/s | 3, 94, 75 101 m³/s |
+  | 0.55 | 0, 31, 10 564 m³/s | 0, 3, 5 219 m³/s |
+  | 0.6 | 0, 3, 544 m³/s | 0, 0, 0.83 m³/s |
+  | 0.75 | 1, 1, 642 m³/s | 0, 0, 0.83 m³/s |
+  | **1** | **0, 0, 0.83 m³/s** | **0, 0, 0.83 m³/s** |
+
+  The largest physical flow in these networks is about 0.83 m³/s. **Stage 1a accepts only `θ = 1`.** Lower values are allowed only behind an explicit research flag. With `θ = 1`, steps up to 30 minutes were tested: there were no failures and no spurious flows, and every step was conservative. Making `θ < 1` safe under wetting and drying is an open issue for Stage 1b. Candidates are limiting the explicit outflow to the volume available, or using `θ = 1` on faces that wet or dry within the step.
 
 ### 4.2 The system for the water levels
 

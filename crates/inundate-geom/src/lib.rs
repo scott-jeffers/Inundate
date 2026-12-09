@@ -299,6 +299,19 @@ impl Circular {
     }
 }
 
+/// Wetted perimeter of a circular segment of depth `h` in a circle of diameter `d`:
+/// `d θ / 2 = 2 d asin(√(h/d))`, clamped to `[0, π d]`.
+#[must_use]
+pub fn circle_perimeter(d: f64, h: f64) -> f64 {
+    if h <= 0.0 {
+        0.0
+    } else if h >= d {
+        PI * d
+    } else {
+        2.0 * d * (h / d).sqrt().asin()
+    }
+}
+
 /// Area of a circular segment of depth `h` in a circle of diameter `d`, clamped to `[0, d]`.
 ///
 /// Uses `θ = 4 asin(√(h/d))` (equal to `2 acos(1 − 2h/d)`, but accurate for small `h`) and a
@@ -348,6 +361,15 @@ mod tests {
         assert!(theta < 0.05);
         let direct = d * d * (theta - theta.sin()) / 8.0;
         assert!((circle_area(d, h) - direct).abs() < 1e-11 * direct);
+    }
+
+    #[test]
+    fn circle_perimeter_known_values() {
+        let d = 0.8;
+        assert!((circle_perimeter(d, d / 2.0) - PI * d / 2.0).abs() < 1e-15);
+        assert!((circle_perimeter(d, d) - PI * d).abs() < 1e-15);
+        assert!((circle_perimeter(d, d / 4.0) - d * PI / 3.0).abs() < 1e-15);
+        assert_eq!(circle_perimeter(d, 0.0), 0.0);
     }
 
     #[test]

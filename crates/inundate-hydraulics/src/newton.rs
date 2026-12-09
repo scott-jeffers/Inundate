@@ -21,8 +21,12 @@ pub struct Edge {
 /// Limits and tolerances for [`solve`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct NewtonOptions {
-    /// Converged when every volume's residual `|V_i(η_i) + (T η)_i − b_i|` is at most this, m³.
-    pub tol: f64,
+    /// Absolute part of the convergence test, m³. Volume `i` has converged when its residual
+    /// `|V_i(η_i) + (T η)_i − b_i|` is at most `atol + rtol · scale_i`, where `scale_i` is the
+    /// sum of the magnitudes of the terms in that residual.
+    pub atol: f64,
+    /// Relative part of the convergence test: round-off grows with the size of the terms.
+    pub rtol: f64,
     /// Outer (concave-part) iteration limit.
     pub max_outer: usize,
     /// Inner (Newton) iteration limit per outer step.
@@ -34,10 +38,18 @@ pub struct NewtonOptions {
 impl Default for NewtonOptions {
     fn default() -> Self {
         Self {
-            tol: 1e-9,
+            atol: 1e-9,
+            rtol: 1e-12,
             max_outer: 100,
             max_inner: 100,
-            cg: CgOptions::default(),
+            // Each Newton step needs an accurate step, not an exact one: the Newton loop's own
+            // test (atol, rtol) decides convergence. 1e-10 of the current residual keeps the
+            // step error far below MONO_SLACK and the final residual at round-off.
+            cg: CgOptions {
+                rtol: 1e-10,
+                atol: 0.0,
+                max_iter: 10_000,
+            },
         }
     }
 }
@@ -51,10 +63,15 @@ pub struct NewtonStats {
     pub inner: usize,
     /// Largest final residual over all volumes, m³.
     pub max_residual: f64,
+    /// Largest final residual relative to its volume's tolerance (at most 1 when converged).
+    pub max_residual_ratio: f64,
     /// Whether every outer iterate was at or above the previous one (spec 5.2.1, step 2).
     pub outer_monotone: bool,
-    /// Whether, within each outer step, every inner iterate after the first was at or below
-    /// the previous one (spec 5.2.1, step 3).
+    /// Whether, within each outer step, every inner iterate after the first lay at or above
+    /// the inner solution (spec 5.2.1, step 3). Checked as the theorem states it: the inner
+    /// residual is non-negative within the solver tolerance, which for this class of systems
+    /// implies the iterate is at or above the solution. (Comparing raw levels is not robust:
+    /// in ill-conditioned systems round-off moves levels by more than any fixed slack.)
     pub inner_monotone: bool,
 }
 
@@ -94,12 +111,18 @@ const MONO_SLACK: f64 = 1e-9;
 /// Solves `V(η) + T η = b`. On entry `eta` holds the starting levels (normally the previous
 /// time level); on success it holds the solution.
 ///
+/// `anchors` lists links from a volume to fixed-head boundaries as `(volume, w, head)`. Each
+/// adds `w (η_volume − head)` to that volume's equation: `w` to `T`'s diagonal, and the head
+/// term kept separate so that residuals are computed from level differences, not from large
+/// absolute levels. Pass an empty slice for none.
+///
 /// # Errors
 ///
 /// [`SolveError`] on bad input, an infeasible isolated volume, or non-convergence.
 pub fn solve(
     volumes: &[VolumeFn],
     edges: &[Edge],
+    anchors: &[(usize, f64, f64)],
     b: &[f64],
     eta: &mut [f64],
     opts: &NewtonOptions,
@@ -112,6 +135,17 @@ pub fn solve(
     }
     let mut connected = vec![false; n];
     let mut entries: Vec<(usize, usize, f64)> = (0..n).map(|i| (i, i, 0.0)).collect();
+    for &(i, w, head) in anchors {
+        if i >= n || !(w.is_finite() && w >= 0.0) || !head.is_finite() {
+            return Err(SolveError::BadInput(format!(
+                "invalid anchor ({i}, {w}, {head})"
+            )));
+        }
+        if w > 0.0 {
+            connected[i] = true;
+            entries.push((i, i, w));
+        }
+    }
     for e in edges {
         if e.a >= n || e.b >= n || e.a == e.b || !(e.w.is_finite() && e.w >= 0.0) {
             return Err(SolveError::BadInput(format!("invalid edge {e:?}")));
@@ -131,12 +165,49 @@ pub fn solve(
 
     // Step 4: isolated volumes are scalar equations.
     for i in (0..n).filter(|&i| !connected[i]) {
-        eta[i] =
-            solve_scalar(&volumes[i], b[i], eta[i], opts.tol).ok_or(SolveError::Infeasible {
-                index: i,
-                target: b[i],
-            })?;
+        let tol = opts.atol + opts.rtol * b[i].abs();
+        eta[i] = solve_scalar(&volumes[i], b[i], eta[i], tol).ok_or(SolveError::Infeasible {
+            index: i,
+            target: b[i],
+        })?;
     }
+
+    // Iterates are held relative to a datum (the lowest connected bottom), so that rounding
+    // in representing levels scales with depths, not with absolute elevations.
+    let datum = (0..n)
+        .filter(|&i| connected[i])
+        .map(|i| volumes[i].bottom())
+        .fold(f64::INFINITY, f64::min);
+    let datum = if datum.is_finite() { datum } else { 0.0 };
+    for x in eta.iter_mut() {
+        *x -= datum;
+    }
+    let vol = |i: usize, y: f64| volumes[i].volume(y + datum);
+    let big_p = |i: usize, y: f64| volumes[i].p(y + datum);
+    let big_q = |i: usize, y: f64| volumes[i].q(y + datum);
+    let p_slope = |i: usize, y: f64| volumes[i].p_slope(y + datum);
+    let q_slope = |i: usize, y: f64| volumes[i].q_slope(y + datum);
+    let bottom = |i: usize| volumes[i].bottom() - datum;
+
+    // (T y)_i from level differences, and the size of its terms for the tolerance: the flux
+    // magnitudes plus w (|y_a| + |y_b|), which bounds the rounding from representing levels.
+    let flux = |x: &[f64], f: &mut [f64], mag: &mut [f64]| {
+        f.fill(0.0);
+        mag.fill(0.0);
+        for e in edges {
+            let v = e.w * (x[e.a] - x[e.b]);
+            f[e.a] += v;
+            f[e.b] -= v;
+            let m = v.abs() + e.w * (x[e.a].abs() + x[e.b].abs());
+            mag[e.a] += m;
+            mag[e.b] += m;
+        }
+        for &(i, w, head) in anchors {
+            let v = w * (x[i] - (head - datum));
+            f[i] += v;
+            mag[i] += v.abs() + w * (x[i].abs() + (head - datum).abs());
+        }
+    };
 
     let start: Vec<f64> = eta.to_vec();
     let all_convex = volumes.iter().all(VolumeFn::is_convex);
@@ -144,7 +215,7 @@ pub fn solve(
     let mut eta_m: Vec<f64> = (0..n)
         .map(|i| {
             if connected[i] {
-                volumes[i].bottom().min(start[i])
+                bottom(i).min(start[i])
             } else {
                 start[i]
             }
@@ -154,45 +225,60 @@ pub fn solve(
         outer: 0,
         inner: 0,
         max_residual: f64::INFINITY,
+        max_residual_ratio: f64::INFINITY,
         outer_monotone: true,
         inner_monotone: true,
     };
-    let mut tx = vec![0.0; n];
+    let mut f = vec![0.0; n];
+    let mut mag = vec![0.0; n];
     let mut r = vec![0.0; n];
+    let mut ratio = vec![0.0; n];
 
     while stats.outer < opts.max_outer {
         stats.outer += 1;
-        let qm: Vec<f64> = (0..n).map(|i| volumes[i].q_slope(eta_m[i])).collect();
-        let big_qm: Vec<f64> = (0..n).map(|i| volumes[i].q(eta_m[i])).collect();
-        // Linearized residual of the inner problem at x.
-        let inner_residual = |x: &[f64], tx: &mut [f64], r: &mut [f64]| {
-            t.mul_vec(x, tx);
-            for i in 0..n {
-                r[i] = if connected[i] {
-                    volumes[i].p(x[i]) - big_qm[i] - qm[i] * (x[i] - eta_m[i]) + tx[i] - b[i]
-                } else {
-                    0.0
-                };
-            }
-        };
+        let qm: Vec<f64> = (0..n).map(|i| q_slope(i, eta_m[i])).collect();
+        let big_qm: Vec<f64> = (0..n).map(|i| big_q(i, eta_m[i])).collect();
         // Step 3: Newton on the convex inner problem, from at or above eta^m.
         let mut x: Vec<f64> = (0..n).map(|i| eta_m[i].max(start[i])).collect();
-        let mut prev: Option<Vec<f64>> = None;
         let mut steps = 0;
+        let mut last_cg = 0.0;
         loop {
-            inner_residual(&x, &mut tx, &mut r);
-            if max_abs(&r) <= opts.tol {
+            flux(&x, &mut f, &mut mag);
+            for i in 0..n {
+                if connected[i] {
+                    let pv = big_p(i, x[i]);
+                    let lin = big_qm[i] + qm[i] * (x[i] - eta_m[i]);
+                    r[i] = pv - lin + f[i] - b[i];
+                    let scale = pv.abs() + lin.abs() + mag[i] + b[i].abs();
+                    ratio[i] = r[i].abs() / (opts.atol + opts.rtol * scale);
+                } else {
+                    r[i] = 0.0;
+                    ratio[i] = 0.0;
+                }
+            }
+            // The invariant, allowing for the previous step's linear-solve error (inexact
+            // Newton: that error enters the new residual with either sign).
+            if steps >= 1
+                && (0..n).any(|i| {
+                    r[i] < 0.0
+                        && r[i].abs() > r[i].abs() / ratio[i].max(f64::MIN_POSITIVE) + last_cg
+                })
+            {
+                stats.inner_monotone = false;
+            }
+            if max_abs(&ratio) <= 1.0 {
                 break;
             }
             if steps == opts.max_inner {
                 stats.max_residual = max_abs(&r);
-                eta.copy_from_slice(&x);
+                stats.max_residual_ratio = max_abs(&ratio);
+                restore(eta, &x, datum);
                 return Err(SolveError::NotConverged(stats));
             }
             let d: Vec<f64> = (0..n)
                 .map(|i| {
                     if connected[i] {
-                        (volumes[i].p_slope(x[i]) - qm[i]).max(0.0)
+                        (p_slope(i, x[i]) - qm[i]).max(0.0)
                     } else {
                         1.0 // decoupled identity row; its residual is zero
                     }
@@ -202,23 +288,18 @@ pub fn solve(
             let rhs: Vec<f64> = r.iter().map(|v| -v).collect();
             let mut delta = vec![0.0; n];
             let cg = pcg(&m, &rhs, &mut delta, opts.cg);
-            if !cg.converged && cg.residual > opts.tol {
+            // A linear solve that falls short of its tolerance is acceptable if it still
+            // reduced the residual substantially; Newton's own test decides convergence.
+            if !cg.residual.is_finite() || cg.residual > 0.5 * inundate_linalg::norm(&rhs) {
                 stats.max_residual = max_abs(&r);
-                eta.copy_from_slice(&x);
+                stats.max_residual_ratio = max_abs(&ratio);
+                restore(eta, &x, datum);
                 return Err(SolveError::NotConverged(stats));
             }
+            last_cg = cg.residual;
             for i in 0..n {
                 x[i] += delta[i];
             }
-            // Compare from the second step on: the first may move either way.
-            if let (true, Some(p)) = (steps >= 1, &prev)
-                && x.iter()
-                    .zip(p)
-                    .any(|(a, b)| *a > *b + MONO_SLACK * (1.0 + b.abs()))
-            {
-                stats.inner_monotone = false;
-            }
-            prev = Some(x.clone());
             steps += 1;
             stats.inner += 1;
         }
@@ -231,24 +312,26 @@ pub fn solve(
         }
         eta_m = x;
         // Outer convergence: the true residual.
-        t.mul_vec(&eta_m, &mut tx);
+        flux(&eta_m, &mut f, &mut mag);
         for i in 0..n {
-            r[i] = if connected[i] {
-                volumes[i].volume(eta_m[i]) + tx[i] - b[i]
-            } else {
-                volumes[i].volume(eta_m[i]) - b[i]
-            };
+            let v = vol(i, eta_m[i]);
+            r[i] = v + if connected[i] { f[i] } else { 0.0 } - b[i];
+            // The same scale as the inner test (P and Q evaluated separately), so an inner
+            // solution that passes its test cannot fail this one through scale alone.
+            let scale = big_p(i, eta_m[i]).abs() + big_q(i, eta_m[i]).abs() + mag[i] + b[i].abs();
+            ratio[i] = r[i].abs() / (opts.atol + opts.rtol * scale);
         }
         stats.max_residual = max_abs(&r);
-        if stats.max_residual <= opts.tol || all_convex {
-            eta.copy_from_slice(&eta_m);
-            if stats.max_residual <= opts.tol {
+        stats.max_residual_ratio = max_abs(&ratio);
+        if stats.max_residual_ratio <= 1.0 || all_convex {
+            restore(eta, &eta_m, datum);
+            if stats.max_residual_ratio <= 1.0 {
                 return Ok(stats);
             }
             return Err(SolveError::NotConverged(stats));
         }
     }
-    eta.copy_from_slice(&eta_m);
+    restore(eta, &eta_m, datum);
     Err(SolveError::NotConverged(stats))
 }
 
@@ -285,6 +368,13 @@ fn solve_scalar(v: &VolumeFn, target: f64, eta0: f64, tol: f64) -> Option<f64> {
         }
     }
     Some(hi)
+}
+
+/// Writes the iterate back as absolute levels.
+fn restore(eta: &mut [f64], y: &[f64], datum: f64) {
+    for (e, y) in eta.iter_mut().zip(y) {
+        *e = y + datum;
+    }
 }
 
 fn max_abs(v: &[f64]) -> f64 {

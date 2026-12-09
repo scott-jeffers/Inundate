@@ -75,6 +75,13 @@ fn residual(v: &[VolumeFn], e: &[Edge], b: &[f64], eta: &[f64]) -> f64 {
         .fold(0.0, |m, (l, r)| m.max((l - r).abs()))
 }
 
+/// The solver's documented tolerance (atol 1e-9 m³ plus rtol 1e-12 of the terms), bounded
+/// generously by the largest term: an independent check, not the solver's own report.
+fn allowed(b: &[f64]) -> f64 {
+    let big = b.iter().fold(0.0_f64, |m, x| m.max(x.abs()));
+    1e-9 + 1e-11 * big
+}
+
 #[test]
 fn random_mixed_networks_converge_monotonically() {
     let mut rng = Rng::new(21);
@@ -90,9 +97,12 @@ fn random_mixed_networks_converge_monotonically() {
             .collect();
         let b = rhs_for(&v, &e, &truth);
         let mut eta: Vec<f64> = v.iter().map(|f| f.bottom() + rng.range(0.0, 2.0)).collect();
-        let stats = solve(&v, &e, &b, &mut eta, &NewtonOptions::default())
+        let stats = solve(&v, &e, &[], &b, &mut eta, &NewtonOptions::default())
             .unwrap_or_else(|err| panic!("case {case}: {err}"));
-        assert!(residual(&v, &e, &b, &eta) <= 1e-9, "case {case}: {stats:?}");
+        assert!(
+            residual(&v, &e, &b, &eta) <= allowed(&b),
+            "case {case}: {stats:?}"
+        );
         assert!(
             stats.outer_monotone,
             "case {case}: outer not monotone {stats:?}"
@@ -126,7 +136,7 @@ fn solution_is_unique_when_every_volume_is_wet() {
             .collect();
         let b = rhs_for(&v, &e, &truth);
         let mut eta = truth.iter().map(|x| x - 1.0).collect::<Vec<_>>();
-        solve(&v, &e, &b, &mut eta, &NewtonOptions::default()).expect("converges");
+        solve(&v, &e, &[], &b, &mut eta, &NewtonOptions::default()).expect("converges");
         let err = eta
             .iter()
             .zip(&truth)
@@ -148,7 +158,7 @@ fn piecewise_linear_terminates_quickly() {
         let truth: Vec<f64> = v.iter().map(|f| f.bottom() + rng.range(0.0, 2.0)).collect();
         let b = rhs_for(&v, &e, &truth);
         let mut eta: Vec<f64> = v.iter().map(VolumeFn::bottom).collect();
-        let stats = solve(&v, &e, &b, &mut eta, &NewtonOptions::default()).expect("converges");
+        let stats = solve(&v, &e, &[], &b, &mut eta, &NewtonOptions::default()).expect("converges");
         assert_eq!(stats.outer, 1, "convex systems need one outer iteration");
         worst = worst.max(stats.inner);
     }
@@ -177,8 +187,8 @@ fn surcharged_pipe_chain() {
     let truth = [3.0, 2.9, 2.8, 2.7, 2.6];
     let b = rhs_for(&v, &e, &truth);
     let mut eta = vec![0.0; 5];
-    let stats = solve(&v, &e, &b, &mut eta, &NewtonOptions::default()).expect("converges");
-    assert!(residual(&v, &e, &b, &eta) <= 1e-9);
+    let stats = solve(&v, &e, &[], &b, &mut eta, &NewtonOptions::default()).expect("converges");
+    assert!(residual(&v, &e, &b, &eta) <= allowed(&b));
     // The pipes are full, so their volumes do not determine their heads; the manholes do,
     // through T. The planted heads are the unique solution.
     for (x, t) in eta.iter().zip(truth) {
@@ -199,7 +209,7 @@ fn dry_network_receiving_inflow() {
         let inflow = rng.range(0.1, 50.0);
         b[0] = inflow;
         let mut eta: Vec<f64> = v.iter().map(VolumeFn::bottom).collect();
-        solve(&v, &e, &b, &mut eta, &NewtonOptions::default())
+        solve(&v, &e, &[], &b, &mut eta, &NewtonOptions::default())
             .unwrap_or_else(|err| panic!("case {case}: {err}"));
         let total: f64 = v.iter().zip(&eta).map(|(f, x)| f.volume(*x)).sum();
         assert!((total - inflow).abs() <= 1e-9 * (1.0 + f64::from(u32::try_from(n).unwrap())));
@@ -214,18 +224,42 @@ fn isolated_volumes() {
         VolumeFn::Circular(Circular::new(0.0, 1.0, 10.0)),
     ];
     let mut eta = vec![0.0, 0.0];
-    solve(&v, &[], &[3.0, 2.0], &mut eta, &NewtonOptions::default()).expect("solvable");
+    solve(
+        &v,
+        &[],
+        &[],
+        &[3.0, 2.0],
+        &mut eta,
+        &NewtonOptions::default(),
+    )
+    .expect("solvable");
     assert!((eta[0] - 2.5).abs() < 1e-12);
     assert!((v[1].volume(eta[1]) - 2.0).abs() < 1e-9);
     // A sealed pipe cannot hold more than its full volume.
     let mut eta = vec![0.0, 0.0];
-    let err = solve(&v, &[], &[3.0, 100.0], &mut eta, &NewtonOptions::default()).unwrap_err();
+    let err = solve(
+        &v,
+        &[],
+        &[],
+        &[3.0, 100.0],
+        &mut eta,
+        &NewtonOptions::default(),
+    )
+    .unwrap_err();
     assert!(
         matches!(err, SolveError::Infeasible { index: 1, .. }),
         "{err}"
     );
     // Negative volume is infeasible.
-    let err = solve(&v, &[], &[-1.0, 0.0], &mut eta, &NewtonOptions::default()).unwrap_err();
+    let err = solve(
+        &v,
+        &[],
+        &[],
+        &[-1.0, 0.0],
+        &mut eta,
+        &NewtonOptions::default(),
+    )
+    .unwrap_err();
     assert!(
         matches!(err, SolveError::Infeasible { index: 0, .. }),
         "{err}"
@@ -238,7 +272,14 @@ fn rejects_bad_input() {
     let mut eta = vec![0.0; 2];
     let bad = [Edge { a: 0, b: 0, w: 1.0 }];
     assert!(matches!(
-        solve(&v, &bad, &[1.0, 1.0], &mut eta, &NewtonOptions::default()),
+        solve(
+            &v,
+            &bad,
+            &[],
+            &[1.0, 1.0],
+            &mut eta,
+            &NewtonOptions::default()
+        ),
         Err(SolveError::BadInput(_))
     ));
     let neg = [Edge {
@@ -247,7 +288,14 @@ fn rejects_bad_input() {
         w: -1.0,
     }];
     assert!(matches!(
-        solve(&v, &neg, &[1.0, 1.0], &mut eta, &NewtonOptions::default()),
+        solve(
+            &v,
+            &neg,
+            &[],
+            &[1.0, 1.0],
+            &mut eta,
+            &NewtonOptions::default()
+        ),
         Err(SolveError::BadInput(_))
     ));
 }

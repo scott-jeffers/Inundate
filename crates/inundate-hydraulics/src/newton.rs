@@ -5,7 +5,13 @@
 //! one written out in spec Section 5.2.1.
 
 use inundate_geom::VolumeFn;
-use inundate_linalg::{CgOptions, SymmetricCsr, pcg};
+use inundate_linalg::{CgOptions, CsrBuilder, pcg};
+use std::cell::RefCell;
+
+thread_local! {
+    /// The sparsity pattern of the last solve on this thread, reused while it repeats.
+    static CSR_BUILDER: RefCell<CsrBuilder> = RefCell::new(CsrBuilder::new());
+}
 
 /// A conducting link between two volumes, with weight `w ≥ 0` in `T`.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -181,7 +187,9 @@ pub fn solve(
             "non-finite b or starting level".into(),
         ));
     }
-    let t = SymmetricCsr::from_entries(n, &entries);
+    // The positions repeat from step to step, so the sorted pattern is kept (bit-identical to
+    // `SymmetricCsr::from_entries`).
+    let t = CSR_BUILDER.with(|b| b.borrow_mut().build(n, &entries));
     // Absolute tolerance of each volume: a level tolerance over its full plan area.
     let atol: Vec<f64> = volumes
         .iter()

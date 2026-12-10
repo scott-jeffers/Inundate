@@ -1122,3 +1122,57 @@ fn surcharged_reach_meets_a_free_surface_profile() {
         assert!((q - qin).abs() < 1e-8, "flow {q}");
     }
 }
+
+/// A film on a head-of-line conduit with a free drop sets no Courant limit (spec 4.4). From
+/// the Bellinge shakedown (2020-08-26 event): CIRCULAR 0.2 m, 34.8 m long, falling 1.19 m, a
+/// film of 3.2e-13 m at its upstream end carrying 2.6e-9 m³/s into a dry outlet node. `q / A`
+/// at the mean depth was 7e10 m/s: the step was cut to 2.8e-9 s and then refused.
+#[test]
+fn a_conduit_film_does_not_limit_the_time_step() {
+    let (d, len, z_up, z_dn) = (0.2, 34.8, 1.19, 0.0);
+    let net = Network {
+        volumes: vec![
+            junction(z_up, 1.0, &[(z_up, d, len)]),
+            junction(z_dn - 1.18, 1.0, &[(z_dn, d, len)]),
+        ],
+        conduits: vec![Conduit {
+            from: End::Volume(0),
+            to: End::Volume(1),
+            section: Section::circular(d),
+            length: len,
+            n: 0.013,
+            z_from: z_up,
+            z_to: z_dn,
+            flap_gate: false,
+            closed: false,
+        }],
+        structures: Vec::new(),
+        faces: Vec::new(),
+    };
+    for adv in [ConduitAdvection::Upwind, ConduitAdvection::EndAreas] {
+        let opts = StepOptions {
+            conduit_advection: adv,
+            ..StepOptions::default()
+        };
+        let mut s = State {
+            eta: vec![z_up + 3.2e-13, z_dn - 1.18],
+            q: vec![2.6e-9],
+            face_area: Vec::new(),
+            conduit_area: Vec::new(),
+        };
+        assert_eq!(stable_dt(&net, &s, &opts, 0.9), f64::INFINITY, "{adv:?}");
+        let v0: f64 = (0..2).map(|i| net.volumes[i].volume(s.eta[i])).sum();
+        let rep = advance(&net, &mut s, &[0.0, 0.0], 60.0, 1.0, 0.9, &opts)
+            .unwrap_or_else(|e| panic!("{adv:?}: {e:?}"));
+        assert_eq!(rep.courant_limited, 0, "{adv:?}");
+        let v1: f64 = (0..2).map(|i| net.volumes[i].volume(s.eta[i])).sum();
+        // Within the solver's volume tolerance, 1e-12 m of level over 1 m² of shaft: the whole
+        // film, 3.2e-13 m³, is below it.
+        assert!((v1 - v0).abs() <= 1e-12, "{adv:?}: volume {v0} -> {v1}");
+        assert!(
+            s.q[0].is_finite() && s.q[0].abs() <= 2.6e-9,
+            "{adv:?}: q {}",
+            s.q[0]
+        );
+    }
+}

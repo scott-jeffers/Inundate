@@ -586,13 +586,14 @@ Engineering rules:
    - the shape of every volume function (zero below the bed, non-decreasing slopes, right derivatives, the convex split);
    - the symmetric matrix and graph Laplacian assembly.
 3. **Benchmark1D2D Track A** cases in scope, scored by Benchmark1D2D's own scorer at a pinned commit and checked by `scripts/check_scorecards.py`, which lists the expected passes and the known failures. The slow EA Test 4 is skipped in CI.
+4. **Lean 4 proofs** in `proofs/` (Section 10.2), built with `lake build` against a pinned Lean toolchain and Mathlib release, and replayed by Lean's kernel checker (`leanchecker`). Warnings are errors, so a `sorry` fails the build, and `InundateProofs/Axioms.lean` fails it if any theorem depends on an axiom beyond Lean's standard three.
 
 **Planned, not yet enforced:**
 
-4. **Property tests stated as invariants** beyond mass: non-negative volumes, and structure flows within their laws (issue #14).
-5. **Parity tests** against a pinned EPA SWMM 5.2.4 build, with tolerances stated in the test. B-EXTRAN-001 is scored but is a known failure (Section 8).
-6. **Lean 4 proofs** (Section 10.2), checked by the FloodLean gate where the theorem is general enough to share. None exists yet.
-7. **Parser fuzzing** for the `.inp` reader, run on a schedule.
+5. **Property tests stated as invariants** beyond mass: non-negative volumes, and structure flows within their laws (issue #14).
+6. **Parity tests** against a pinned EPA SWMM 5.2.4 build, with tolerances stated in the test. B-EXTRAN-001 is scored but is a known failure (Section 8).
+7. **Sharing proofs with the FloodLean gate** where a theorem is general enough.
+8. **Parser fuzzing** for the `.inp` reader, run on a schedule.
 
 A change that moves any benchmark number must say so in the pull request, with before and after values. Moving the pinned Benchmark1D2D commit is such a change.
 
@@ -603,13 +604,17 @@ Speed and accuracy figures in any document come only from recorded runs: commit,
 ### 10.2 Lean targets (Stage 1 and 2)
 
 1. The `T` of Section 4.2 is symmetric, with non-positive off-diagonals and zero row sums on interior volumes. It is positive definite under the condition of Section 3.4.
-2. A single step conserves mass exactly when the nonlinear system is solved exactly.
+2. A single step conserves mass exactly when the nonlinear system is solved exactly. **Proved** (`proofs/InundateProofs/MassConservation.lean`, theorem `step_conserves_mass`).
+   - *Statement.* Volumes and links form a finite graph; each link runs from a volume or a fixed-head boundary to another, positive flow from its `from` end to its `to` end. Each link carries one flux `F_j` for the step, and each volume a source `P_i`. If every volume meets the continuity equation of Section 4.2, `V_i^{n+1} = V_i^n + Δt (Σ_j s_ij F_j + P_i)`, then `Σ_i V_i^{n+1} − Σ_i V_i^n = Δt (Σ_i P_i + B)`, where `B` is the flux through links that start at a boundary minus the flux through links that end at one. This is the quantity the engine reports as `mass_error` when it is not zero.
+   - *Hypotheses.* Only that the same `F_j` leaves one end of link `j` and enters the other. `F_j` may be `θ Q_j^{n+1} + (1 − θ) Q_j^n`, a limited flux (the limiter scales it at both ends), a structure's or a pump's flow; the volume functions and levels are arbitrary. So the result covers every momentum model, every `θ`, wet or dry faces, and 1D, 2D and 1D–2D links alike.
+   - *Solved to a tolerance* (`mass_error_eq_sum_residuals`). If each continuity equation is met only to a residual `ρ_i`, the step's mass error is exactly `Σ_i ρ_i`: nothing in the scheme except the solve adds to it.
+   - *Not covered.* The proof is over exact arithmetic (any commutative ring, so ℚ and ℝ); `f64` rounding is not modelled. That the Rust code builds each volume's equation this way is checked by the randomized mass-conservation tests (gate item 2), not by the proof.
 3. Pixel volume functions are non-decreasing, convex and piecewise linear. The circular-conduit volume function has the stated convex/concave split. This builds on the A1D-001 proofs in FloodLean and cites Bob Dickinson's SwmmXsect.
 4. The nested Newton hypotheses hold for every volume function the code can build.
 
 ## 11. Stage plan
 
-No stage has met its whole exit criterion yet. Met so far: the property tests of Stage 1a; A1D-001 to A1D-005 (Stage 1b); Thacker and MacDonald (A2A-001, A2A-010, A1F-001) and EA Test 4 (Stage 2a); the analytic coupled cases A12-010 to A12-012 (Stage 2b). Not met: Lean targets 1–2 (Stage 1a); EXTRAN parity (Stage 1b, B-EXTRAN-001); SWASHES A1F-040 and the other EA cases (Stage 2a); A12-001 (Stage 2b). Results are in `docs/results/` and `docs/STATUS.md`.
+No stage has met its whole exit criterion yet. Met so far: the property tests of Stage 1a; A1D-001 to A1D-005 (Stage 1b); Thacker and MacDonald (A2A-001, A2A-010, A1F-001) and EA Test 4 (Stage 2a); the analytic coupled cases A12-010 to A12-012 (Stage 2b); Lean target 2 (Stage 1a). Not met: Lean target 1 (Stage 1a); EXTRAN parity (Stage 1b, B-EXTRAN-001); SWASHES A1F-040 and the other EA cases (Stage 2a); A12-001 (Stage 2b). Results are in `docs/results/` and `docs/STATUS.md`.
 
 | Stage | Contents | Exit criterion |
 | :--- | :--- | :--- |

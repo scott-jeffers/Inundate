@@ -45,3 +45,13 @@ jobs:
       # SKIP_SLOW leaves out EA Test 4 (80,000 cells, several minutes); run it locally or on
       # a schedule.
       - run: SKIP_SLOW=1 scripts/score_benchmark1d2d.sh benchmark1d2d target/benchmark1d2d | tee score.log
+  lean:
+    # Builds the Lean 4 proofs of spec 10.2 against the pinned toolchain and Mathlib, then replays
+    # them through Lean's kernel checker. A `sorry` or an extra axiom fails the build (spec 10).
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: leanprover/lean-action@ba3fdfe5c4476c925da13bf11a005ddb47e47aee # v1.7.1
+        with:
+          lake-package-directory: proofs
+          leanchecker: true

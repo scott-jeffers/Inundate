@@ -1,0 +1,14 @@
+name = "InundateProofs"
+defaultTargets = ["InundateProofs"]
+
+[leanOptions]
+autoImplicit = false
+warningAsError = true
+
+[[require]]
+name = "mathlib"
+git = "https://github.com/leanprover-community/mathlib4"
+rev = "v4.36.0"
+
+[[lean_lib]]
+name = "InundateProofs"

@@ -28,3 +28,17 @@ Together with PR 62, against main at `0adb724`, the loop reads 0.99x, 2.39x and 
   - A12-012's `surface_empty` goes from 3.741e-4 to 3.588e-4 m³ (expected 0, passes).
   - The mass imbalances move by about 1e-11 m³.
   - B-EXTRAN-001 changes by 2e-11.
+
+## Follow-up: pass B starts from pass A
+
+A step with free structures between volumes solves twice in each pass: pass A, then pass B with the transfers fixed (spec 6.1). On Bellinge every step makes one pressure re-solve, so each step does 2 passes of 2 solves. Pass B, and any one-way re-solve, now starts Newton from the solve before it in the same pass. That solve is closer to the answer than the previous pressure pass.
+
+| Case | Linear solves, before → after | CG iterations, before → after |
+| :--- | :--- | :--- |
+| dry (300 s) | 2,466 → 1,912 (−22 %) | 19,348 → 15,158 (−22 %) |
+| rising (60 s) | 1,544 → 1,332 (−14 %) | 14,682 → 12,161 (−17 %) |
+| peak (60 s) | 3,773 → 4,126 (+9 %) | 30,719 → 30,760 (0 %) |
+
+At the peak the outer iterations rise from 936 to 1,060. None of the warm starts hit their 20-step limit, and capping them at 8 or 12 steps changed nothing.
+
+Results move within solver tolerance: at most 7.0e-11 m of depth on the snapshots. Benchmark1D2D (`SKIP_SLOW=1`) passes 13/13. Its figures move at solver tolerance: mass imbalances by up to 4e-10 m³, A12-011's level metric by 1.4e-10 m, and A12-012's `surface_empty` from 3.588e-4 to 3.961e-4 m³ (expected 0, passes).

@@ -1972,6 +1972,8 @@ fn solve_links(
     // Each structure's law at time n, before the limiter scales the explicit parts.
     let q_law = q_old;
     let mut transfers: Option<Vec<(usize, f64, f64)>> = None;
+    // Levels of the last solve in this step: pass A, or a solve before a one-way re-solve.
+    let mut last: Option<Vec<f64>> = None;
     loop {
         let mut big_g = big_g.to_vec();
         let mut c = c.to_vec();
@@ -2162,10 +2164,12 @@ fn solve_links(
             }
         }
         let mut eta = state.eta.clone();
-        // A re-solve's Newton iteration starts from the previous pass's levels where that pass
-        // left water; an empty volume keeps its time-n level, which an isolated empty volume
-        // keeps as its solution (spec 4.2, 5.2).
-        if let Some(g) = guess {
+        // A re-solve's Newton iteration starts from the previous solve's levels where that
+        // solve left water: the last solve of this step (pass A before pass B, or the solve
+        // before a one-way re-solve), else the previous pressure pass. An empty volume keeps its
+        // time-n level, which an isolated empty volume keeps as its solution (spec 4.2, 5.2).
+        let start = last.as_deref().or(guess);
+        if let Some(g) = start {
             for (i, e) in eta.iter_mut().enumerate() {
                 if g[i] > net.volumes[i].bottom() {
                     *e = g[i];
@@ -2193,6 +2197,7 @@ fn solve_links(
             &augmented
         };
         let newton = solve(volumes, &edges, &anchors, &b, &mut eta, &opts.newton)?;
+        last = Some(eta.clone());
         work.add(&newton);
 
         // New flows, and the volume exchanged with boundaries.

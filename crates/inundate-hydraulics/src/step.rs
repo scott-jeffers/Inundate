@@ -1107,12 +1107,22 @@ fn conduit_node_flux(
             q_out[i] += q.abs();
         }
     }
+    // Structures carry no momentum flux, but the flow they take out of a node takes its share
+    // of the feeders' flux with it, out of the conduit network.
+    let mut q_out_all = q_out.clone();
+    let nc = net.conduits.len();
+    for (s, st) in net.structures.iter().enumerate() {
+        let q = state.q[nc + s];
+        let up = if q >= 0.0 { st.from } else { st.to };
+        if let End::Volume(i) = up {
+            q_out_all[i] += q.abs();
+        }
+    }
     (0..nv)
         .map(|i| {
             (q_in[i] > 0.0 && q_out[i] > 0.0).then(|| NodeFlux {
-                flux: 0.5 * (q_in[i] + q_out[i]) * (qu_in[i] / q_in[i]),
-                q_in: q_in[i],
-                q_out: q_out[i],
+                flux: qu_in[i],
+                q_out: q_out_all[i],
             })
         })
         .collect()
@@ -1312,12 +1322,12 @@ struct TimeN {
     node_flux: Option<Vec<Option<NodeFlux>>>,
 }
 
-/// A node's upwinded momentum flux `F = Q̄ |u|` and the conduit flows that feed and drain it.
-/// Each conduit takes the share of `F` that its flow is of its side's flow (spec 4.3).
+/// A node's upwinded momentum flux `F = Σ Q_k |u_k|` over the conduits that feed it, and the
+/// flow that leaves it through conduits and structures. Each draining conduit takes the share
+/// of `F` that its flow is of that outflow; each feeder passes its own `Q u` (spec 4.3).
 #[derive(Debug, Clone, Copy)]
 struct NodeFlux {
     flux: f64,
-    q_in: f64,
     q_out: f64,
 }
 
@@ -1607,23 +1617,18 @@ fn step_once(
                         adv = if node_flux.is_empty() {
                             sigma * dt * q * q * (1.0 / at - 1.0 / af) / k.length
                         } else {
-                            // The momentum flux at each end is this conduit's share of its
-                            // node's upwinded flux: its flow over the flow of the conduits on
-                            // its side of the node (feeding or draining). A node fed by no
-                            // conduit, or drained by none, or a head boundary, passes this
-                            // conduit's own `Q u` (spec 4.3).
+                            // The momentum flux at each end is upwinded. Where this conduit
+                            // feeds its node, it is its own `Q u`. Where it drains a node that
+                            // conduits feed, it is its share of the feeders' flux: its flow
+                            // over the flow leaving the node through conduits and structures. A node fed by no conduit, or a
+                            // head boundary, passes this conduit's own `Q u` (spec 4.3).
                             let u_own = q.abs()
                                 / area.max(critical_area(a_crit_cache, j, &k.section, q, g));
                             let own = q.abs() * u_own;
-                            let flux = |e: End, feeds: bool| match e {
-                                End::Volume(i) => match node_flux[i] {
-                                    Some(n) => {
-                                        let side = if feeds { n.q_in } else { n.q_out };
-                                        n.flux * (q.abs() / side).min(1.0)
-                                    }
-                                    None => own,
-                                },
-                                End::Head(_) => own,
+                            let flux = |e: End, feeds: bool| match (e, feeds) {
+                                (End::Volume(i), false) => node_flux[i]
+                                    .map_or(own, |n| n.flux * (q.abs() / n.q_out).min(1.0)),
+                                _ => own,
                             };
                             // A positive flow feeds its `to` node and drains its `from` node.
                             let fwd = q > 0.0;

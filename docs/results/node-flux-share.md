@@ -1,5 +1,7 @@
 # Each conduit takes its share of a node's momentum flux (spec 4.3)
 
+_Superseded by `node-flux-feeders.md`: the share rule here was replaced, for feeders and for nodes drained by structures._
+
 ## The defect
 
 In the upwind conduit advection (spec 4.3), a node that conduits both feed and drain has the momentum flux `F = Q̄ |u|`. Until this change every conduit at the node used the whole `F` at that end. Two things follow.

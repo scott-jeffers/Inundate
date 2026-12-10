@@ -7,12 +7,12 @@
 //! inundate couple <coupling.json> [--dt-max S] [--courant C] [--local-inertial]
 //!                             [--damped-advection] [--end-area-advection] [--wave-courant C] [--theta T] [--out results.csv]
 //! inundate run <model.inp> --save-at T --save-state snapshot.txt [options]
-//! inundate bench <model.inp> --state snapshot.txt --steps N [--out final-state.txt] [options]
+//! inundate bench <model.inp> --state snapshot.txt (--steps N | --for S) [--out final-state.txt] [options]
 //! ```
 //!
 //! `--save-at T --save-state F` stops a `.inp` run at the first report time at or after `T`
-//! seconds and writes the state there, exactly. `bench` loads such a state, takes `N` steps from
-//! it as `run` would, and prints the wall-clock time per step: a step-cost benchmark that
+//! seconds and writes the state there, exactly. `bench` loads such a state, takes `N` steps (or
+//! `S` simulated seconds) from it as `run` would, and prints the wall-clock time per step: a step-cost benchmark that
 //! takes seconds instead of a whole storm. Its `--out` writes the final state, so two builds
 //! can be checked for identical results by comparing those files.
 //!
@@ -37,7 +37,7 @@ use std::process::ExitCode;
 
 const USAGE: &str = "usage: inundate run <network.json | model.inp> [--duration S] \
 [--dt-max S] [--courant C] [--local-inertial] [--damped-advection] [--end-area-advection] [--wave-courant C] [--theta T] [--max-segment M|none] [--swmm5] [--out results.csv]\n       inundate couple <coupling.json> \
-[--dt-max S] [--courant C] [--local-inertial] [--damped-advection] [--end-area-advection] [--wave-courant C] [--theta T] [--out results.csv]\n       inundate run <model.inp> --save-at T --save-state snapshot.txt [options]\n       inundate bench <model.inp> --state snapshot.txt --steps N [--out final-state.txt] [options]";
+[--dt-max S] [--courant C] [--local-inertial] [--damped-advection] [--end-area-advection] [--wave-courant C] [--theta T] [--out results.csv]\n       inundate run <model.inp> --save-at T --save-state snapshot.txt [options]\n       inundate bench <model.inp> --state snapshot.txt (--steps N | --for S) [--out final-state.txt] [options]";
 
 struct Args {
     coupled: bool,
@@ -46,6 +46,7 @@ struct Args {
     save_state: Option<String>,
     state: Option<String>,
     steps: Option<usize>,
+    span_s: Option<f64>,
     network: String,
     duration: Option<f64>,
     dt_max: f64,
@@ -75,6 +76,7 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
         save_state: None,
         state: None,
         steps: None,
+        span_s: None,
         network,
         duration: None,
         dt_max: 10.0,
@@ -118,6 +120,7 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
             "--out" => a.out = Some(it.next().ok_or("--out needs a path")?),
             "--save-at" => a.save_at = Some(num(it.next(), "--save-at")?),
             "--save-state" => a.save_state = Some(it.next().ok_or("--save-state needs a path")?),
+            "--for" => a.span_s = Some(num(it.next(), "--for")?),
             "--state" => a.state = Some(it.next().ok_or("--state needs a path")?),
             "--steps" => {
                 let v = num(it.next(), "--steps")?;
@@ -251,7 +254,9 @@ inflow {:.6} m³, outflow (outfalls and flooding) {:.6} m³",
 /// `bench`: `N` steps from a saved state, timed.
 fn bench_inp(a: &Args, im: &mut InpModel, dt_max: f64) -> Result<(), String> {
     let path = a.state.as_ref().ok_or("bench needs --state")?;
-    let steps = a.steps.ok_or("bench needs --steps")?;
+    if a.steps.is_none() && a.span_s.is_none() {
+        return Err("bench needs --steps N or --for S".into());
+    }
     let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
     let (t0, mut state) = read_state(&text)?;
     let fresh = im.model.initial_state();
@@ -260,7 +265,8 @@ fn bench_inp(a: &Args, im: &mut InpModel, dt_max: f64) -> Result<(), String> {
     }
     let span = Span {
         start: t0,
-        max_steps: Some(steps),
+        max_steps: a.steps,
+        end: a.span_s.map(|s| t0 + s),
         save_at: None,
     };
     let clock = std::time::Instant::now();
@@ -270,10 +276,11 @@ fn bench_inp(a: &Args, im: &mut InpModel, dt_max: f64) -> Result<(), String> {
     #[allow(clippy::cast_precision_loss)]
     let per_step = secs / sum.steps.max(1) as f64;
     eprintln!(
-        "inundate bench: {} steps from t = {t0} s to {t} s in {secs:.3} s ({:.3} ms per step); \
-total |mass error| {:.3e} m³",
+        "inundate bench: {} steps from t = {t0} s to {t} s in {secs:.3} s ({:.3} ms per step, \
+{:.2} simulated s per s); total |mass error| {:.3e} m³",
         sum.steps,
         per_step * 1e3,
+        (t - t0) / secs,
         sum.mass_error
     );
     if let Some(p) = &a.out {

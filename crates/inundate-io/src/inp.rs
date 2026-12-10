@@ -1655,14 +1655,16 @@ pub struct Span {
     pub start: f64,
     /// Stop after this many steps (a step-cost benchmark), if given.
     pub max_steps: Option<usize>,
+    /// Stop at this simulation time, s, if given (the last step is shortened to land on it).
+    pub end: Option<f64>,
     /// Stop at the first report time at or after this, returning the state there.
     pub save_at: Option<f64>,
 }
 
 /// [`simulate_inp`] over part of the period, for snapshots and step-cost benchmarks: from
 /// `span.start` (with `state` the state at that time) to the end of the period, or to
-/// `span.max_steps` steps, or to the first report time at or after `span.save_at`, whichever
-/// comes first. Returns the report rows written, the summary, and the time it stopped at.
+/// `span.max_steps` steps, or to `span.end`, or to the first report time at or after
+/// `span.save_at`, whichever comes first. Returns the report rows written, the summary, and the time it stopped at.
 /// Control rules start afresh at `span.start`: rule timers (`TIMEOPEN`, `TIMECLOSED`) count
 /// from there, so a run from a snapshot is a replay of the state, not of the rules' history.
 ///
@@ -1691,6 +1693,7 @@ pub fn simulate_inp_span(
     let mut k = (span.start / im.report_step_s + 1e-9).floor() as u32 + 1;
     while t < im.duration_s - 1e-9 && span.max_steps.is_none_or(|m| sum.steps < m) {
         let next = (f64::from(k) * im.report_step_s).min(im.duration_s);
+        let next = span.end.map_or(next, |e| next.min(e));
         im.model.update_outfalls(state, opts.g);
         let limit = stable_dt(&im.model.net, state, &opts, courant);
         let cap = dt_max.min(limit);
@@ -1719,7 +1722,9 @@ pub fn simulate_inp_span(
             im.model.update_outfalls(state, opts.g);
             csv.push_str(&im.rows(state, t));
             k += 1;
-            if span.save_at.is_some_and(|s| t >= s - 1e-9) {
+            if span.save_at.is_some_and(|s| t >= s - 1e-9)
+                || span.end.is_some_and(|e| t >= e - 1e-9)
+            {
                 break;
             }
         }

@@ -1306,10 +1306,10 @@ pub fn step(
     opts: &StepOptions,
 ) -> Result<StepReport, SolveError> {
     if opts.swmm_momentum || net.conduits.is_empty() {
-        return step_once(net, state, sources, dt, opts, None).map(|(r, _)| r);
+        return step_once(net, state, sources, dt, opts, None, None).map(|(r, _)| r);
     }
     let start = state.clone();
-    let (mut rep, mut used) = step_once(net, state, sources, dt, opts, None)?;
+    let (mut rep, mut used) = step_once(net, state, sources, dt, opts, None, None)?;
     for _ in 0..MAX_PRESSURE_RESOLVES {
         let theta = opts.theta;
         let levels: Vec<f64> = state
@@ -1322,7 +1322,17 @@ pub fn step(
             break;
         }
         let mut next = start.clone();
-        let (r, a) = step_once(net, &mut next, sources, dt, opts, Some(&levels))?;
+        // The previous pass's levels start the Newton iteration: a guess only, the system is
+        // still built from time n (spec 4.2).
+        let (r, a) = step_once(
+            net,
+            &mut next,
+            sources,
+            dt,
+            opts,
+            Some(&levels),
+            Some(&state.eta),
+        )?;
         *state = next;
         let mut work = rep.work;
         work.add_work(&r.work);
@@ -1366,6 +1376,7 @@ fn step_once(
     dt: f64,
     opts: &StepOptions,
     pressure_levels: Option<&[f64]>,
+    guess: Option<&[f64]>,
 ) -> Result<(StepReport, Vec<Option<f64>>), SolveError> {
     let nv = net.volumes.len();
     let nc = net.conduits.len();
@@ -1787,6 +1798,7 @@ fn step_once(
         &big_g,
         &c,
         &q_old,
+        guess,
     )?;
     let v_new: f64 = (0..nv).map(|i| net.volumes[i].volume(sol.eta[i])).sum();
     let mass_error = v_new - v_old - dt * sources.iter().sum::<f64>() - sol.boundary_inflow;
@@ -1844,6 +1856,7 @@ fn solve_links(
     big_g: &[f64],
     c: &[f64],
     q_old: &[f64],
+    guess: Option<&[f64]>,
 ) -> Result<Solved, SolveError> {
     // One-way links (outlets and pumps, spec 6.1) whose new flow comes out negative are closed
     // and the step is solved again. Structures between two volumes whose regime changes within
@@ -2149,6 +2162,16 @@ fn solve_links(
             }
         }
         let mut eta = state.eta.clone();
+        // A re-solve's Newton iteration starts from the previous pass's levels where that pass
+        // left water; an empty volume keeps its time-n level, which an isolated empty volume
+        // keeps as its solution (spec 4.2, 5.2).
+        if let Some(g) = guess {
+            for (i, e) in eta.iter_mut().enumerate() {
+                if g[i] > net.volumes[i].bottom() {
+                    *e = g[i];
+                }
+            }
+        }
         // Volumes with clipped outflows solve with their outflow term added (spec 6.1); the
         // mass account below uses the real volumes.
         let augmented: Vec<VolumeFn>;

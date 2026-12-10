@@ -15,6 +15,7 @@ curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh
 cd proofs
 lake exe cache get   # Mathlib's prebuilt files, about 2 minutes
 lake build
+lake env leanchecker InundateProofs.MassConservation   # kernel replay, one module per call
 ```
 
 `lean-toolchain` pins Lean (v4.36.0) and `lakefile.toml` pins Mathlib to the release of the

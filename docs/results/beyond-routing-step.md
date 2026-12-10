@@ -33,7 +33,13 @@ Depths at all 1,020 nodes, every 60 s after the 4-hour warm-up (`scripts/belling
 | E3 | 4 s | 0.94 m | 0.230 m | 0.081 m |
 | E3 | 30 s | 1.00 m | 0.238 m | 0.093 m |
 
-The 4 s runs are not converged in the step at a few nodes. The largest differences, up to 2.6 m on E6 and 2.4 m on E3, are the same at 4 s and at 30 s. They are pump wet wells and nodes near them, whose pumps start and stop between steps (spec 6.1), so their cycles fall out of phase with the reference. The 1 s run of E6 also delivers 9.4 m³ less to the outfalls than either (10,792.8 against 10,802.2 m³, of 11,185 m³ in).
+The 4 s runs are not converged in the step at a few nodes. The largest differences, up to 2.6 m on E6 and 2.4 m on E3, are the same at 4 s and at 30 s:
+
+- On E6, node G72F111 (at the head of a 0.15 m pipe) fills to 2.58 m in the 1 s run and stays empty at both 4 s and 30 s.
+- On E3, nodes G72F640, G72F870 and G73F041 surcharge to 2.2–2.7 m at all three steps, but drain at different times: at 11.3 h, G72F640 is at 0.08 m in the 1 s run and 2.47 m in both others. G73F041 differs by more than 10 cm for 12 % of the event at 4 s.
+- The pump wells (G80F13P, G70F11P) cycle out of phase between runs, because their pumps start and stop between steps (spec 6.1).
+
+The 1 s run of E6 also delivers 9.4 m³ less to the outfalls than either (10,792.8 against 10,802.2 m³, of 11,185 m³ in).
 
 ## Against the sensors
 
@@ -50,4 +56,4 @@ E6 is the event where both engines score badly (`docs/results/bellinge-step-cost
 
 ## Conclusion
 
-On this network, the routing-step cap buys no accuracy that the reference can see, and a 30 s cap saves a quarter to a third of the steps. The default stays as it is until a third event and a check on pump switching (whose timing is the one visible effect) confirm this. The 4 s runs themselves differ from the 1 s reference by up to 0.23 m in peak depth at 1 % of nodes on E3, which is a separate finding: at Bellinge's pump stations, Inundate's results depend on the step.
+On this network, the routing-step cap buys no accuracy that the reference can see, and a 30 s cap saves a quarter to a third of the steps. The default stays as it is until a third event confirms this, and until the step dependence below is understood. The 4 s runs themselves differ from the 1 s reference by up to 0.23 m in peak depth at 1 % of nodes on E3, and at a few nodes they surcharge or drain at different times, or not at all. That is a separate finding, which needs its own study: on Bellinge, Inundate's results depend on the step at 4 s.

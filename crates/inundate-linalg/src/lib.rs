@@ -16,6 +16,96 @@ pub struct SymmetricCsr {
     val: Vec<f64>,
 }
 
+/// Builds [`SymmetricCsr`] matrices whose entry positions repeat from one call to the next,
+/// as a time stepper's do. The first call with a given sequence of `(i, j)` positions sorts
+/// them, as [`SymmetricCsr::from_entries`] does, and keeps the order. A later call with the
+/// same positions in the same order only gathers its values into that order, so it skips the
+/// sort. Values are added in the same order as `from_entries` adds them, so the matrix is
+/// identical, bit for bit.
+#[derive(Debug, Clone, Default)]
+pub struct CsrBuilder {
+    n: usize,
+    keys: Vec<(usize, usize)>,
+    /// For each stored triplet in sorted order: its index in the expanded triplet list
+    /// (each entry, then its mirror when off the diagonal), and whether it opens a new slot.
+    order: Vec<(usize, bool)>,
+    row_ptr: Vec<usize>,
+    col: Vec<usize>,
+}
+
+impl CsrBuilder {
+    /// An empty builder.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The matrix [`SymmetricCsr::from_entries`] builds from the same arguments, and with
+    /// the same panics.
+    pub fn build(&mut self, n: usize, entries: &[(usize, usize, f64)]) -> SymmetricCsr {
+        let same = self.n == n
+            && self.keys.len() == entries.len()
+            && self.keys.iter().zip(entries).all(|(k, e)| *k == (e.0, e.1));
+        if !same {
+            self.prepare(n, entries);
+        }
+        let mut expanded: Vec<f64> = Vec::with_capacity(2 * entries.len());
+        for &(i, j, v) in entries {
+            assert!(v.is_finite(), "non-finite entry at ({i}, {j})");
+            expanded.push(v);
+            if i != j {
+                expanded.push(v);
+            }
+        }
+        let mut val: Vec<f64> = Vec::with_capacity(self.col.len());
+        for &(src, opens) in &self.order {
+            let v = expanded[src];
+            if opens {
+                val.push(v);
+            } else {
+                *val.last_mut().expect("a previous entry exists") += v;
+            }
+        }
+        SymmetricCsr {
+            n,
+            row_ptr: self.row_ptr.clone(),
+            col: self.col.clone(),
+            val,
+        }
+    }
+
+    fn prepare(&mut self, n: usize, entries: &[(usize, usize, f64)]) {
+        let mut trip: Vec<(usize, usize, usize)> = Vec::with_capacity(2 * entries.len());
+        for &(i, j, _) in entries {
+            assert!(i < n && j < n, "entry ({i}, {j}) out of range for n = {n}");
+            trip.push((i, j, trip.len()));
+            if i != j {
+                trip.push((j, i, trip.len()));
+            }
+        }
+        // A stable sort, as in `from_entries`, so that duplicates keep their order.
+        trip.sort_by_key(|t| (t.0, t.1));
+        self.n = n;
+        self.keys = entries.iter().map(|e| (e.0, e.1)).collect();
+        self.order.clear();
+        self.col.clear();
+        self.row_ptr = vec![0; n + 1];
+        let mut last: Option<(usize, usize)> = None;
+        for (i, j, src) in trip {
+            let opens = last != Some((i, j));
+            if opens {
+                self.col.push(j);
+                self.row_ptr[i + 1] += 1;
+                last = Some((i, j));
+            }
+            self.order.push((src, opens));
+        }
+        for i in 0..n {
+            self.row_ptr[i + 1] += self.row_ptr[i];
+        }
+    }
+}
+
 impl SymmetricCsr {
     /// Builds an `n × n` matrix from `(i, j, value)` entries. Entries with `i ≠ j` are added at
     /// both `(i, j)` and `(j, i)`; duplicates are summed. Panics on an index out of range or a
@@ -269,6 +359,32 @@ pub fn norm(a: &[f64]) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A builder gives the matrix `from_entries` gives, bit for bit, on its first call, on a
+    /// repeat of the same positions with new values (duplicates included), and after the
+    /// positions change.
+    #[test]
+    fn builder_matches_from_entries() {
+        let a = [
+            (0, 0, 2.0),
+            (0, 1, -1.0),
+            (1, 0, -0.5),
+            (2, 2, 1.0),
+            (0, 0, 0.1),
+        ];
+        let b = [
+            (0, 0, 3.5),
+            (0, 1, -0.25),
+            (1, 0, -0.75),
+            (2, 2, 1e-9),
+            (0, 0, 1e9),
+        ];
+        let c = [(1, 1, 1.0), (1, 2, -0.3), (0, 0, 0.7)];
+        let mut builder = CsrBuilder::new();
+        for e in [&a[..], &b[..], &c[..], &a[..]] {
+            assert_eq!(builder.build(3, e), SymmetricCsr::from_entries(3, e));
+        }
+    }
 
     #[test]
     fn builds_symmetric_and_sums_duplicates() {

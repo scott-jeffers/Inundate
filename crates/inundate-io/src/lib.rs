@@ -1056,17 +1056,22 @@ fn build_model(mut raw: RawNetwork) -> Result<Model, ModelError> {
 }
 
 /// Mean of the piecewise-linear series `pts` (held constant beyond its ends) over
-/// `[t0, t1]`, exactly: the integral of the line, divided by the interval.
+/// `[t0, t1]`, exactly: the integral of the line, divided by the interval. `pts` must be
+/// non-empty with strictly increasing times, as every reader checks.
 #[must_use]
 pub fn series_mean(pts: &[(f64, f64)], t0: f64, t1: f64) -> f64 {
+    // The breakpoint times increase, so the piece holding `t` and the breakpoints
+    // inside [t0, t1] are found by binary search. This gives the same piece, and so the same
+    // value, as a scan from the start.
     let at = |t: f64| {
         if t <= pts[0].0 {
             return pts[0].1;
         }
-        for w in pts.windows(2) {
-            if t <= w[1].0 {
-                return w[0].1 + (w[1].1 - w[0].1) * (t - w[0].0) / (w[1].0 - w[0].0);
-            }
+        // The first k ≥ 1 with t ≤ pts[k].0: the window (k − 1, k) a scan would stop at.
+        let k = 1 + pts[1..].partition_point(|p| p.0 < t);
+        if k < pts.len() {
+            let (a, b) = (pts[k - 1], pts[k]);
+            return a.1 + (b.1 - a.1) * (t - a.0) / (b.0 - a.0);
         }
         pts[pts.len() - 1].1
     };
@@ -1075,8 +1080,11 @@ pub fn series_mean(pts: &[(f64, f64)], t0: f64, t1: f64) -> f64 {
     }
     // Integrate between consecutive breakpoints inside [t0, t1] by the trapezoid rule,
     // which is exact for a linear piece.
-    let mut cuts: Vec<f64> = vec![t0];
-    cuts.extend(pts.iter().map(|p| p.0).filter(|&t| t > t0 && t < t1));
+    let lo = pts.partition_point(|p| p.0 <= t0);
+    let hi = pts.partition_point(|p| p.0 < t1);
+    let mut cuts: Vec<f64> = Vec::with_capacity(hi.saturating_sub(lo) + 2);
+    cuts.push(t0);
+    cuts.extend(pts[lo..hi.max(lo)].iter().map(|p| p.0));
     cuts.push(t1);
     let area: f64 = cuts
         .windows(2)
@@ -1389,6 +1397,58 @@ pub fn read_state(text: &str) -> Result<(f64, State), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `series_mean` by binary search gives, bit for bit, what the scan from the start gave,
+    /// inside, at and beyond the breakpoints.
+    #[test]
+    fn series_mean_matches_the_scan() {
+        fn scan(pts: &[(f64, f64)], t0: f64, t1: f64) -> f64 {
+            let at = |t: f64| {
+                if t <= pts[0].0 {
+                    return pts[0].1;
+                }
+                for w in pts.windows(2) {
+                    if t <= w[1].0 {
+                        return w[0].1 + (w[1].1 - w[0].1) * (t - w[0].0) / (w[1].0 - w[0].0);
+                    }
+                }
+                pts[pts.len() - 1].1
+            };
+            if t1 <= t0 {
+                return at(t0);
+            }
+            let mut cuts: Vec<f64> = vec![t0];
+            cuts.extend(pts.iter().map(|p| p.0).filter(|&t| t > t0 && t < t1));
+            cuts.push(t1);
+            let area: f64 = cuts
+                .windows(2)
+                .map(|w| 0.5 * (at(w[0]) + at(w[1])) * (w[1] - w[0]))
+                .sum();
+            area / (t1 - t0)
+        }
+        let pts = [
+            (0.0, 0.3),
+            (60.0, 1.7),
+            (120.0, 0.0),
+            (180.0, 2.5),
+            (600.0, 0.1),
+        ];
+        let one = [(30.0, 4.0)];
+        let times = [
+            -5.0, 0.0, 0.7, 59.9, 60.0, 61.3, 120.0, 179.0, 180.0, 599.0, 600.0, 700.0,
+        ];
+        for p in [&pts[..], &one[..]] {
+            for &a in &times {
+                for &b in &times {
+                    assert_eq!(
+                        series_mean(p, a, b).to_bits(),
+                        scan(p, a, b).to_bits(),
+                        "{a} {b}"
+                    );
+                }
+            }
+        }
+    }
 
     /// A state written by `write_state` reads back bit for bit, signed zeros, subnormals and
     /// infinities included, and a damaged file is refused.

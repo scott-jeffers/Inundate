@@ -1058,11 +1058,24 @@ pub enum ConduitAdvection {
     Upwind,
 }
 
+/// The area at critical depth of conduit `j` for its time-`n` flow `q`, computed once per step
+/// and kept in `cache`: the conduit loop and [`conduit_node_flux`] both need it for the same
+/// `q`, and the bisection in [`critical_depth`] is the costliest part of a conduit's update.
+fn critical_area(cache: &mut [Option<f64>], j: usize, section: &Section, q: f64, g: f64) -> f64 {
+    *cache[j].get_or_insert_with(|| section.area(critical_depth(section, q.abs(), g)))
+}
+
 /// The momentum flux `Q̄ |u|` at each volume fed by a conduit at time `n` (spec 4.3): `Q̄` the
 /// mean of the total flow into and out of it through conduits, and `|u|` the speed of the
 /// conduits that feed it, weighted by their flow. `None` for a volume no conduit feeds. A
 /// conduit's speed is its flow over its area at the mean of its end depths.
-fn conduit_node_flux(net: &Network, state: &State, nv: usize, g: f64) -> Vec<Option<f64>> {
+fn conduit_node_flux(
+    net: &Network,
+    state: &State,
+    nv: usize,
+    g: f64,
+    a_crit: &mut [Option<f64>],
+) -> Vec<Option<f64>> {
     let level = |e: End| match e {
         End::Volume(i) => state.eta[i],
         End::Head(h) => h,
@@ -1077,7 +1090,7 @@ fn conduit_node_flux(net: &Network, state: &State, nv: usize, g: f64) -> Vec<Opt
         let q = state.q[j];
         // A conduit passes its flow at no less than critical depth, as at its ends below.
         let a = if q != 0.0 {
-            a.max(k.section.area(critical_depth(&k.section, q.abs(), g)))
+            a.max(critical_area(a_crit, j, &k.section, q, g))
         } else {
             a
         };
@@ -1373,11 +1386,13 @@ fn step_once(
     // Summed advective Courant number of each volume's outflowing faces (spec 4.4).
     let mut cell_courant = vec![0.0_f64; nv];
     let mut new_conduit_area = vec![0.0; if opts.swmm_momentum { nc } else { 0 }];
+    // Area at critical depth per conduit for its time-n flow, filled on first use.
+    let mut a_crit_cache: Vec<Option<f64>> = vec![None; nc];
     let node_flux = if opts.conduit_advection == ConduitAdvection::Upwind
         && opts.momentum == Momentum::Full
         && !opts.swmm_momentum
     {
-        conduit_node_flux(net, state, nv, g)
+        conduit_node_flux(net, state, nv, g, &mut a_crit_cache)
     } else {
         Vec::new()
     };
@@ -1464,13 +1479,10 @@ fn step_once(
                     // to zero, and can hold a conduit's flow out of a nearly dry node (spec 4.3).
                     // As in EPA SWMM 5's UP_CRITICAL and DN_CRITICAL ends (dwflow.c, public
                     // domain), which it applies only where the conduit is offset.
-                    let mut a_crit = None;
                     let mut end_area = |h: f64| {
                         let a = k.section.area(h.max(0.0));
                         if q * q * k.section.top_width(h.max(0.0)) >= g * a * a * a {
-                            *a_crit.get_or_insert_with(|| {
-                                k.section.area(critical_depth(&k.section, q.abs(), g))
-                            })
+                            critical_area(&mut a_crit_cache, j, &k.section, q, g)
                         } else {
                             a
                         }
@@ -1484,7 +1496,7 @@ fn step_once(
                             // node fed by no conduit, or a head boundary, passes this
                             // conduit's own `Q u` (spec 4.3).
                             let u_own = q.abs()
-                                / area.max(k.section.area(critical_depth(&k.section, q.abs(), g)));
+                                / area.max(critical_area(&mut a_crit_cache, j, &k.section, q, g));
                             let own = q.abs() * u_own;
                             let flux = |e: End| match e {
                                 End::Volume(i) => node_flux[i].unwrap_or(own),

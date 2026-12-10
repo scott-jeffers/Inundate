@@ -4,7 +4,7 @@
 
 - **Inundate:** branch `beyond-routing-step`, on PR 67 (`fused-volume`). Release build, default settings otherwise.
 - **Events:** Bellinge E6 (2021-07-31) and E3 (2020-08-26), 30 hours each, Inundate-compatible decks (`scripts/bellinge/`). DTU data, CC BY 4.0, doi:10.11583/DTU.c.5029124.
-- **Runs:** step caps of 4 s (the deck's routing step, today's behaviour), 15, 30 and 60 s (E6), 30 s (E3), and 1 s as a reference for both. Courant number 0.5 throughout, the default.
+- **Runs:** step caps of 4 s (the deck's routing step, today's behaviour), 15, 30 and 60 s (E6), 30 s (E3), and 1 s as a reference for both. Courant number 0.9 throughout, the default.
 - **Machine:** a 4-CPU cloud container, with 2 to 4 runs at a time, so wall times compare only within a batch.
 
 ## Steps and time
@@ -24,7 +24,7 @@ Above 4 s, the conduit Courant limit binds on almost every step: the mean step i
 
 ## Accuracy against the 1 s reference
 
-Depths at all 1,020 nodes, every 60 s after the 4-hour warm-up (`/tmp/cmpcsv.py` in the PR description). For each node: the largest difference over time, the difference in its peak, and the RMS difference. The figures are the 99th percentile over nodes.
+Depths at all 1,020 nodes, every 60 s after the 4-hour warm-up (`scripts/bellinge/compare_depths.py`). For each node: the largest difference over time, the difference in its peak, and the RMS difference. The figures are the 99th percentile over nodes.
 
 | Event | Cap | Largest difference | Peak difference | RMS difference |
 | :--- | ---: | ---: | ---: | ---: |
@@ -33,7 +33,7 @@ Depths at all 1,020 nodes, every 60 s after the 4-hour warm-up (`/tmp/cmpcsv.py`
 | E3 | 4 s | 0.94 m | 0.230 m | 0.081 m |
 | E3 | 30 s | 1.00 m | 0.238 m | 0.093 m |
 
-The 4 s runs are not converged in the step at a few nodes. The largest differences, up to 2.6 m on E6 and 2.4 m on E3, are the same at 4 s and at 30 s. They are pump wet wells and nodes near them, whose pumps switch between steps (spec 6.2), so their cycles fall out of phase with the reference. The 1 s run of E6 also delivers 9.4 m³ less to the outfalls than either (10,792.8 against 10,802.2 m³, of 11,185 m³ in).
+The 4 s runs are not converged in the step at a few nodes. The largest differences, up to 2.6 m on E6 and 2.4 m on E3, are the same at 4 s and at 30 s. They are pump wet wells and nodes near them, whose pumps start and stop between steps (spec 6.1), so their cycles fall out of phase with the reference. The 1 s run of E6 also delivers 9.4 m³ less to the outfalls than either (10,792.8 against 10,802.2 m³, of 11,185 m³ in).
 
 ## Against the sensors
 

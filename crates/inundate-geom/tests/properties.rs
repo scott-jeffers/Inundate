@@ -337,3 +337,66 @@ fn trapezoid_section_known_values() {
     assert!((closed.perimeter(0.5) - 3.0).abs() < 1e-12);
     assert!((closed.perimeter(1.0) - 6.0).abs() < 1e-12);
 }
+
+/// `∫ A dh` over `[a, b]` by the composite midpoint rule on `n` panels.
+#[allow(clippy::cast_precision_loss)]
+fn area_integral(s: &Section, a: f64, b: f64, n: usize) -> f64 {
+    let w = (b - a) / n as f64;
+    (0..n)
+        .map(|i| s.area(a + (i as f64 + 0.5) * w))
+        .sum::<f64>()
+        * w
+}
+
+/// The pressure area of spec 4.2: the mean of `A` over a depth range, above full depth too.
+/// It matches a fine numerical integral, lies between the areas at the two ends, adds up over
+/// adjacent ranges (so the conduit pressure terms of a chain telescope), and is the area itself
+/// on an empty range.
+#[test]
+fn mean_area_is_the_mean_of_the_area() {
+    let mut rng = Rng::new(0x4d45_414e);
+    for case in 0..400 {
+        let s = match case % 4 {
+            0 => Section::circular(rng.range(0.1, 5.0)),
+            1 => Section::Trapezoid {
+                bottom: rng.range(0.0, 5.0),
+                left: rng.range(0.0, 4.0),
+                right: rng.range(0.1, 4.0),
+                depth: rng.range(0.2, 4.0),
+                closed: rng.index(2) == 0,
+            },
+            _ => Section::Shaped(random_shape(&mut rng)),
+        };
+        let d = s.depth();
+        let mut p = [
+            rng.range(0.0, 1.6) * d,
+            rng.range(0.0, 1.6) * d,
+            rng.range(0.0, 1.6) * d,
+        ];
+        if case % 5 == 0 {
+            p[1] = p[0] + rng.range(0.0, 1e-4) * d; // short ranges: the quadrature branch
+        }
+        p.sort_by(f64::total_cmp);
+        let [a, b, c] = p;
+        let scale = s.area(1.6 * d);
+        let m = s.mean_area(a, c);
+        if c - a > 1e-9 * d {
+            let num = area_integral(&s, a, c, 200_000) / (c - a);
+            assert!(
+                (m - num).abs() <= 1e-6 * scale,
+                "{s:?} [{a}, {c}]: {m} vs {num}"
+            );
+            let sum = s.mean_area(a, b) * (b - a) + s.mean_area(b, c) * (c - b);
+            assert!(
+                (m * (c - a) - sum).abs() <= 1e-9 * scale * (c - a).max(d),
+                "{s:?}: [{a}, {b}, {c}] does not add up"
+            );
+        }
+        assert!(
+            m >= s.area(a) - 1e-12 * scale && m <= s.area(c) + 1e-12 * scale,
+            "{s:?}"
+        );
+        assert_eq!(s.mean_area(c, a), m);
+        assert_eq!(s.mean_area(b, b), s.area(b));
+    }
+}

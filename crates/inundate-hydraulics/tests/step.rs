@@ -1176,3 +1176,109 @@ fn a_conduit_film_does_not_limit_the_time_step() {
         );
     }
 }
+
+/// `∫₀ʰ A dy` for a circle of diameter `d`, by the midpoint rule; full area above the crown.
+fn circle_moment(d: f64, h: f64) -> f64 {
+    let n = 200_000;
+    let y = h.min(d);
+    #[allow(clippy::cast_precision_loss)]
+    let w = y / n as f64;
+    #[allow(clippy::cast_precision_loss)]
+    let partial: f64 = (0..n)
+        .map(|i| circle_area(d, (i as f64 + 0.5) * w))
+        .sum::<f64>()
+        * w;
+    partial + circle_area(d, d) * (h - y)
+}
+
+/// A pressurization front (spec 4.1, conduit pressure area). A horizontal, frictionless
+/// 1 m pipe 600 m long holds still water 0.5 m deep against a dead end, and a fixed level of
+/// 1.5 m is applied at its entrance. A full column then advances at a constant speed `c`
+/// behind a jump to the still water. Mass across the jump: `Q = c (A_f − A_0)`. Momentum over
+/// the pipe, whose momentum `Q x_f` grows at `Q c`: `Q c = β Q²/A_f + g (I(H) − I(y_0))`,
+/// `I` the hydrostatic force over `ρ g`, `β` 1 with advection and 0 without. The solution is
+/// self-similar, so the front at 80 s on 5 m conduits stands for the limit of refinement.
+#[test]
+fn a_pressurization_front_conserves_momentum() {
+    let (d, y0, head, total, seg, dt) = (1.0, 0.5, 1.5, 600.0, 5.0, 0.25);
+    let g = StepOptions::default().g;
+    let (af, a0) = (circle_area(d, d), circle_area(d, y0));
+    let force = circle_moment(d, head) - circle_moment(d, y0);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let nseg = (total / seg) as usize;
+    let net = Network {
+        volumes: (0..nseg)
+            .map(|i| {
+                // Half of each attached conduit; no shaft, so a full node holds no more.
+                let ends = if i + 1 < nseg { 2 } else { 1 };
+                VolumeFn::Sum(vec![
+                    VolumeFn::Circular(Circular::new(0.0, d, 0.5 * seg));
+                    ends
+                ])
+            })
+            .collect(),
+        conduits: (0..nseg)
+            .map(|i| Conduit {
+                from: if i == 0 {
+                    End::Head(head)
+                } else {
+                    End::Volume(i - 1)
+                },
+                to: End::Volume(i),
+                section: Section::circular(d),
+                length: seg,
+                n: 0.0,
+                z_from: 0.0,
+                z_to: 0.0,
+                flap_gate: false,
+                closed: false,
+            })
+            .collect(),
+        structures: Vec::new(),
+        faces: Vec::new(),
+    };
+    for momentum in [Momentum::LocalInertial, Momentum::Full] {
+        // With advection: (A_f/(A_f − A_0) − 1) Q²/A_f = g ΔI, so Q² = g ΔI (A_f − A_0) A_f / A_0.
+        let q_exact = match momentum {
+            Momentum::LocalInertial => (g * force * (af - a0)).sqrt(),
+            Momentum::Full => (g * force * (af - a0) * af / a0).sqrt(),
+        };
+        let c_exact = q_exact / (af - a0);
+        let opts = StepOptions {
+            momentum,
+            conduit_damping: false,
+            ..StepOptions::default()
+        };
+        let mut s = State {
+            eta: vec![y0; nseg],
+            q: vec![0.0; nseg],
+            face_area: Vec::new(),
+            conduit_area: Vec::new(),
+        };
+        let src = vec![0.0; nseg];
+        let front = |s: &State| {
+            let v: f64 = (0..nseg).map(|i| net.volumes[i].volume(s.eta[i])).sum();
+            (v - a0 * total) / (af - a0)
+        };
+        advance(&net, &mut s, &src, 60.0, dt, 0.9, &opts).unwrap();
+        let x60 = front(&s);
+        advance(&net, &mut s, &src, 20.0, dt, 0.9, &opts).unwrap();
+        let speed = (front(&s) - x60) / 20.0;
+        let q_err = s.q[0] / q_exact - 1.0;
+        let c_err = speed / c_exact - 1.0;
+        assert!(
+            q_err.abs() < 4e-3,
+            "{momentum:?}: Q {} against {q_exact}",
+            s.q[0]
+        );
+        assert!(
+            c_err.abs() < 6e-3,
+            "{momentum:?}: c {speed} against {c_exact}"
+        );
+        // The full column is still: every conduit behind the front carries the same flow.
+        assert!(
+            (s.q[nseg / 4] - s.q[0]).abs() < 1e-9 * q_exact,
+            "{momentum:?}"
+        );
+    }
+}

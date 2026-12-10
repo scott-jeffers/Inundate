@@ -286,6 +286,12 @@ fn bench_inp(a: &Args, im: &mut InpModel, dt_max: f64) -> Result<(), String> {
         (t - t0) / secs,
         sum.mass_error
     );
+    // Deterministic work counts: a change's effect on cost, free of timing noise.
+    let w = sum.work;
+    eprintln!(
+        "inundate bench work: {} solves, {} outer, {} linear solves, {} cg iterations",
+        w.solves, w.outer, w.linear_solves, w.cg_iterations
+    );
     if let Some(p) = &a.out {
         std::fs::write(p, write_state(t, &state)).map_err(|e| format!("{p}: {e}"))?;
     }

@@ -87,6 +87,11 @@ pub struct NewtonStats {
     /// implies the iterate is at or above the solution. (Comparing raw levels is not robust:
     /// in ill-conditioned systems round-off moves levels by more than any fixed slack.)
     pub inner_monotone: bool,
+    /// Linear solves (Newton steps) actually done, including any of a warm start that was
+    /// abandoned for a cold one: the solver's work, for performance measurement.
+    pub linear_solves: usize,
+    /// Conjugate-gradient iterations over all those linear solves.
+    pub cg_iterations: usize,
 }
 
 /// Why [`solve`] failed.
@@ -322,6 +327,8 @@ pub fn solve(
         max_residual_ratio: f64::INFINITY,
         outer_monotone: true,
         inner_monotone: true,
+        linear_solves: 0,
+        cg_iterations: 0,
     };
     let mut f = vec![0.0; n];
     let mut mag = vec![0.0; n];
@@ -407,6 +414,8 @@ pub fn solve(
             let rhs: Vec<f64> = r.iter().map(|v| -v).collect();
             let mut delta = vec![0.0; n];
             let cg = pcg(&m, &rhs, &mut delta, opts.cg);
+            stats.linear_solves += 1;
+            stats.cg_iterations += cg.iterations;
             // A linear solve that falls short of its tolerance is acceptable if it still
             // reduced the residual substantially; Newton's own test decides convergence.
             if !cg.residual.is_finite() || cg.residual > 0.5 * inundate_linalg::norm(&rhs) {

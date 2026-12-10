@@ -41,6 +41,11 @@ pub struct NewtonOptions {
     pub max_inner: usize,
     /// Linear solver settings for each Newton step.
     pub cg: CgOptions,
+    /// Start the outer iteration from the starting levels rather than from each volume's lowest
+    /// point (spec 5.2, step 2). The tangent of `Q` lies below `Q` wherever it is taken, so the
+    /// first outer solution is still at or below the true solution; if that first inner problem
+    /// cannot be solved, the iteration restarts from the lowest points.
+    pub warm_start: bool,
 }
 
 impl Default for NewtonOptions {
@@ -58,6 +63,7 @@ impl Default for NewtonOptions {
                 atol: 0.0,
                 max_iter: 10_000,
             },
+            warm_start: true,
         }
     }
 }
@@ -123,6 +129,9 @@ pub const ATOL_FLOOR: f64 = 1e-15;
 /// iteration, starting there, accepted it again without a step: the outer iteration stalled
 /// until its limit (a pipe surcharging under a free-surface reach, spec 5.2.1).
 const INNER_FRACTION: f64 = 0.5;
+/// Inner steps allowed to the first, warm-started outer iteration before it restarts cold.
+/// Converging inner iterations took at most 7 steps on the Bellinge snapshots.
+const WARM_MAX_INNER: usize = 20;
 
 /// How far above its bed each volume's inner iteration starts, m.
 const START_ABOVE_BED: f64 = 1e-6;
@@ -292,7 +301,7 @@ pub fn solve(
     let start: Vec<f64> = eta.to_vec();
     let all_convex = volumes.iter().all(VolumeFn::is_convex);
     // Step 2: the outer iteration starts from each volume's lowest point, where q = 0.
-    let mut eta_m: Vec<f64> = (0..n)
+    let cold: Vec<f64> = (0..n)
         .map(|i| {
             if connected[i] {
                 bottom(i).min(start[i])
@@ -301,6 +310,11 @@ pub fn solve(
             }
         })
         .collect();
+    // A warm start takes the first tangent at the starting levels (spec 5.2, step 2). Where the
+    // starting level lies above the solution the first inner problem need not be monotone, so
+    // it gets a short limit, and on any failure the iteration restarts cold.
+    let mut warm = opts.warm_start;
+    let mut eta_m: Vec<f64> = if warm { start.clone() } else { cold.clone() };
     let mut stats = NewtonStats {
         outer: 0,
         inner: 0,
@@ -314,7 +328,7 @@ pub fn solve(
     let mut r = vec![0.0; n];
     let mut ratio = vec![0.0; n];
 
-    while stats.outer < opts.max_outer {
+    'outer: while stats.outer < opts.max_outer {
         stats.outer += 1;
         let qm: Vec<f64> = (0..n).map(|i| q_slope(i, eta_m[i])).collect();
         let big_qm: Vec<f64> = (0..n).map(|i| big_q(i, eta_m[i])).collect();
@@ -361,6 +375,14 @@ pub fn solve(
             if max_abs(&ratio) <= INNER_FRACTION {
                 break;
             }
+            if warm && steps == WARM_MAX_INNER.min(opts.max_inner) {
+                warm = false;
+                eta_m.clone_from(&cold);
+                stats.outer = 0;
+                stats.inner = 0;
+                stats.inner_monotone = true;
+                continue 'outer;
+            }
             if steps == opts.max_inner {
                 stats.max_residual = max_abs(&r);
                 stats.max_residual_ratio = max_abs(&ratio);
@@ -388,6 +410,14 @@ pub fn solve(
             // A linear solve that falls short of its tolerance is acceptable if it still
             // reduced the residual substantially; Newton's own test decides convergence.
             if !cg.residual.is_finite() || cg.residual > 0.5 * inundate_linalg::norm(&rhs) {
+                if warm {
+                    warm = false;
+                    eta_m.clone_from(&cold);
+                    stats.outer = 0;
+                    stats.inner = 0;
+                    stats.inner_monotone = true;
+                    continue 'outer;
+                }
                 stats.max_residual = max_abs(&r);
                 stats.max_residual_ratio = max_abs(&ratio);
                 restore(eta, &x, datum);
@@ -407,6 +437,9 @@ pub fn solve(
         {
             stats.outer_monotone = false;
         }
+        // Any solution of a tangent problem is at or below the true solution, so from here on
+        // the outer iterates increase monotonically whichever start was used.
+        warm = false;
         eta_m = x;
         // Outer convergence: the true residual.
         flux(&eta_m, &mut f, &mut mag);

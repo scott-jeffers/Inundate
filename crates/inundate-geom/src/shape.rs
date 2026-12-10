@@ -1086,6 +1086,17 @@ impl ShapedVolume {
         self.length * self.eval(eta - self.invert).1.max(0.0)
     }
 
+    /// `(V, P, Q)`, as [`Self::volume`], [`Self::p`] and [`Self::q`] compute them.
+    pub(crate) fn vpq(&self, eta: f64) -> (f64, f64, f64) {
+        let h = eta - self.invert;
+        let (big_p, big_q, _, _) = self.eval(h);
+        (
+            self.length * self.shape.area(h),
+            self.length * big_p,
+            self.length * big_q.max(0.0),
+        )
+    }
+
     pub(crate) fn p_slope(&self, eta: f64) -> f64 {
         self.length * self.eval(eta - self.invert).2
     }

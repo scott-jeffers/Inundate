@@ -238,12 +238,15 @@ pub fn solve(
     for x in eta.iter_mut() {
         *x -= datum;
     }
-    let vol = |i: usize, y: f64| volumes[i].volume(y + datum);
+    // V, P and Q together: a conduit's flow area once for all three (bit-identical).
+    let vpq = |i: usize, y: f64| volumes[i].vpq(y + datum);
     let big_p = |i: usize, y: f64| volumes[i].p(y + datum);
     let big_q = |i: usize, y: f64| volumes[i].q(y + datum);
     let p_slope = |i: usize, y: f64| volumes[i].p_slope(y + datum);
     let q_slope = |i: usize, y: f64| volumes[i].q_slope(y + datum);
-    let bottom = |i: usize| volumes[i].bottom() - datum;
+    // Each volume's bottom, once: a manhole's is the lowest of its parts, found by a search.
+    let bottoms: Vec<f64> = volumes.iter().map(|v| v.bottom() - datum).collect();
+    let bottom = |i: usize| bottoms[i];
 
     // (T y)_i from level differences, and the size of its terms for the tolerance: the flux
     // magnitudes plus w (|y_a| + |y_b|), which bounds the rounding from representing levels.
@@ -356,9 +359,10 @@ pub fn solve(
             flux(&x, &mut f, &mut mag);
             for i in 0..n {
                 if connected[i] {
-                    r[i] = vol(i, x[i]) + f[i] - b[i];
+                    let (v, pv, qv) = vpq(i, x[i]);
+                    r[i] = v + f[i] - b[i];
                     // The scale of the final test below.
-                    let scale = big_p(i, x[i]).abs() + big_q(i, x[i]).abs() + mag[i] + b[i].abs();
+                    let scale = pv.abs() + qv.abs() + mag[i] + b[i].abs();
                     ratio[i] = r[i].abs() / (atol[i] + opts.rtol * scale);
                 } else {
                     r[i] = 0.0;
@@ -531,11 +535,11 @@ pub fn solve(
         // Outer convergence: the true residual.
         flux(&eta_m, &mut f, &mut mag);
         for i in 0..n {
-            let v = vol(i, eta_m[i]);
+            let (v, pv, qv) = vpq(i, eta_m[i]);
             r[i] = v + if connected[i] { f[i] } else { 0.0 } - b[i];
             // The same scale as the inner test (P and Q evaluated separately), so an inner
             // solution that passes its test cannot fail this one through scale alone.
-            let scale = big_p(i, eta_m[i]).abs() + big_q(i, eta_m[i]).abs() + mag[i] + b[i].abs();
+            let scale = pv.abs() + qv.abs() + mag[i] + b[i].abs();
             ratio[i] = r[i].abs() / (atol[i] + opts.rtol * scale);
         }
         stats.max_residual = max_abs(&r);

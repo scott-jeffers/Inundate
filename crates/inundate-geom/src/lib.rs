@@ -119,6 +119,23 @@ impl VolumeFn {
         }
     }
 
+    /// `(V(η), P(η), Q(η))` in one evaluation, each bit-identical to [`Self::volume`],
+    /// [`Self::p`] and [`Self::q`]: a circular or shaped conduit computes its flow area once
+    /// for all three, which is most of their cost.
+    #[must_use]
+    pub fn vpq(&self, eta: f64) -> (f64, f64, f64) {
+        match self {
+            Self::Circular(s) => s.vpq(eta),
+            Self::Shaped(s) => s.vpq(eta),
+            // As `Iterator::sum` for `f64`, which starts from `-0.0`.
+            Self::Sum(v) => v.iter().fold((-0.0, -0.0, -0.0), |(a, b, c), f| {
+                let (x, y, z) = f.vpq(eta);
+                (a + x, b + y, c + z)
+            }),
+            _ => (self.volume(eta), self.p(eta), self.q(eta)),
+        }
+    }
+
     /// `V(η)`, evaluated directly (not as `P − Q`) where a direct formula exists.
     #[must_use]
     pub fn volume(&self, eta: f64) -> f64 {
@@ -476,6 +493,20 @@ impl Circular {
             let lin = circle_area(self.d, half) + self.d * (h - half);
             // Non-negative in exact arithmetic (the tangent line lies above the concave half).
             (self.length * (lin - circle_area(self.d, h))).max(0.0)
+        }
+    }
+
+    /// `(V, P, Q)`, as [`Self::volume`], [`Self::p`] and [`Self::q`] compute them.
+    fn vpq(&self, eta: f64) -> (f64, f64, f64) {
+        let h = eta - self.invert;
+        let half = 0.5 * self.d;
+        let a = circle_area(self.d, h);
+        let v = self.length * a;
+        if h <= half {
+            (v, v, 0.0)
+        } else {
+            let lin = circle_area(self.d, half) + self.d * (h - half);
+            (v, self.length * lin, (self.length * (lin - a)).max(0.0))
         }
     }
 

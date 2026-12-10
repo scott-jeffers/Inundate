@@ -22,8 +22,21 @@ pub struct SymmetricCsr {
 /// same positions in the same order only gathers its values into that order, so it skips the
 /// sort. Values are added in the same order as `from_entries` adds them, so the matrix is
 /// identical, bit for bit.
+///
+/// The last [`CSR_PATTERNS`] patterns are kept, most recent first: a time step can alternate
+/// between a few (with and without its free structures, spec 6.1), and with one kept every
+/// call sorted again.
 #[derive(Debug, Clone, Default)]
 pub struct CsrBuilder {
+    patterns: Vec<Pattern>,
+}
+
+/// Patterns a [`CsrBuilder`] keeps.
+pub const CSR_PATTERNS: usize = 4;
+
+/// One sorted pattern of a [`CsrBuilder`].
+#[derive(Debug, Clone, Default)]
+struct Pattern {
     n: usize,
     keys: Vec<(usize, usize)>,
     /// For each stored triplet in sorted order: its index in the expanded triplet list
@@ -43,12 +56,21 @@ impl CsrBuilder {
     /// The matrix [`SymmetricCsr::from_entries`] builds from the same arguments, and with
     /// the same panics.
     pub fn build(&mut self, n: usize, entries: &[(usize, usize, f64)]) -> SymmetricCsr {
-        let same = self.n == n
-            && self.keys.len() == entries.len()
-            && self.keys.iter().zip(entries).all(|(k, e)| *k == (e.0, e.1));
-        if !same {
-            self.prepare(n, entries);
+        let hit = self.patterns.iter().position(|p| {
+            p.n == n
+                && p.keys.len() == entries.len()
+                && p.keys.iter().zip(entries).all(|(k, e)| *k == (e.0, e.1))
+        });
+        match hit {
+            Some(k) => self.patterns[..=k].rotate_right(1),
+            None => {
+                if self.patterns.len() == CSR_PATTERNS {
+                    self.patterns.pop();
+                }
+                self.patterns.insert(0, Pattern::new(n, entries));
+            }
         }
+        let p = &self.patterns[0];
         let mut expanded: Vec<f64> = Vec::with_capacity(2 * entries.len());
         for &(i, j, v) in entries {
             assert!(v.is_finite(), "non-finite entry at ({i}, {j})");
@@ -57,8 +79,8 @@ impl CsrBuilder {
                 expanded.push(v);
             }
         }
-        let mut val: Vec<f64> = Vec::with_capacity(self.col.len());
-        for &(src, opens) in &self.order {
+        let mut val: Vec<f64> = Vec::with_capacity(p.col.len());
+        for &(src, opens) in &p.order {
             let v = expanded[src];
             if opens {
                 val.push(v);
@@ -68,13 +90,15 @@ impl CsrBuilder {
         }
         SymmetricCsr {
             n,
-            row_ptr: self.row_ptr.clone(),
-            col: self.col.clone(),
+            row_ptr: p.row_ptr.clone(),
+            col: p.col.clone(),
             val,
         }
     }
+}
 
-    fn prepare(&mut self, n: usize, entries: &[(usize, usize, f64)]) {
+impl Pattern {
+    fn new(n: usize, entries: &[(usize, usize, f64)]) -> Self {
         let mut trip: Vec<(usize, usize, usize)> = Vec::with_capacity(2 * entries.len());
         for &(i, j, _) in entries {
             assert!(i < n && j < n, "entry ({i}, {j}) out of range for n = {n}");
@@ -85,24 +109,27 @@ impl CsrBuilder {
         }
         // A stable sort, as in `from_entries`, so that duplicates keep their order.
         trip.sort_by_key(|t| (t.0, t.1));
-        self.n = n;
-        self.keys = entries.iter().map(|e| (e.0, e.1)).collect();
-        self.order.clear();
-        self.col.clear();
-        self.row_ptr = vec![0; n + 1];
+        let mut p = Self {
+            n,
+            keys: entries.iter().map(|e| (e.0, e.1)).collect(),
+            order: Vec::with_capacity(trip.len()),
+            row_ptr: vec![0; n + 1],
+            col: Vec::with_capacity(trip.len()),
+        };
         let mut last: Option<(usize, usize)> = None;
         for (i, j, src) in trip {
             let opens = last != Some((i, j));
             if opens {
-                self.col.push(j);
-                self.row_ptr[i + 1] += 1;
+                p.col.push(j);
+                p.row_ptr[i + 1] += 1;
                 last = Some((i, j));
             }
-            self.order.push((src, opens));
+            p.order.push((src, opens));
         }
         for i in 0..n {
-            self.row_ptr[i + 1] += self.row_ptr[i];
+            p.row_ptr[i + 1] += p.row_ptr[i];
         }
+        p
     }
 }
 

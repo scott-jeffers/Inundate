@@ -68,32 +68,105 @@ pub fn normal_depth(section: &Section, n: f64, slope: f64, q: f64) -> f64 {
     0.5 * (lo + hi)
 }
 
-/// Critical depth for flow `q` (Froude number 1: `q² T = g A³`) by bisection to `1e-13` of
-/// the full depth. Returns `0` for `q ≤ 0`.
+/// Critical depth for flow `q` (Froude number 1: `q² T = g A³`), to `5e-14` of the depth
+/// itself. Returns `0` for `q ≤ 0`, and just below the crown if the flow is supercritical
+/// there.
+///
+/// The root lies between just above the invert and just below the crown, as for bisection.
+/// It is found by Brent's method (Brent 1973, *Algorithms for Minimization without
+/// Derivatives*, ch. 4) on `ln(q² T) − ln(g A³)` in `u = ln h`. Near the invert `A³` and `T`
+/// are close to powers of `h`, so in these variables the function is close to linear, and
+/// Brent's interpolation needs about 11 evaluations of the section where bisection to the
+/// same accuracy needed 45 (`docs/results/step-overhead.md`).
 #[must_use]
 pub fn critical_depth(section: &Section, q: f64, g: f64) -> f64 {
     let d = section.depth();
     if q <= 0.0 {
         return 0.0;
     }
-    let froude_sq_minus_one = |h: f64| {
+    let (lo, hi) = (1e-12 * d, (1.0 - 1e-12) * d);
+    let excess = |u: f64| {
+        let h = u.exp();
         let a = section.area(h);
-        let t = section.top_width(h);
-        q * q * t / (g * a * a * a) - 1.0
+        // A zero width or area gives an infinite log, which Brent's method cannot interpolate:
+        // a large finite value of the same sign makes it bisect there.
+        ((q * q * section.top_width(h)).ln() - (g * a * a * a).ln()).clamp(-1e300, 1e300)
     };
-    let (mut lo, mut hi) = (1e-12 * d, (1.0 - 1e-12) * d);
-    if froude_sq_minus_one(hi) > 0.0 {
+    let (u_lo, u_hi) = (lo.ln(), hi.ln());
+    let f_hi = excess(u_hi);
+    if f_hi > 0.0 {
         return hi;
     }
-    while hi - lo > 1e-13 * d {
-        let mid = 0.5 * (lo + hi);
-        if froude_sq_minus_one(mid) > 0.0 {
-            lo = mid
-        } else {
-            hi = mid
-        }
+    let f_lo = excess(u_lo);
+    if f_lo.is_nan() || f_lo <= 0.0 {
+        return lo;
     }
-    0.5 * (lo + hi)
+    brent_root(excess, u_lo, u_hi, f_lo, f_hi, 5e-14).exp()
+}
+
+/// A root of `f` in `[a, b]`, where `f(a)` and `f(b)` have opposite signs, to within `tol`
+/// (plus rounding), by Brent's method: inverse quadratic interpolation or the secant where they
+/// step well inside the bracket, bisection otherwise, so it never takes more steps than about
+/// the square of bisection's count and usually far fewer.
+fn brent_root(f: impl Fn(f64) -> f64, a: f64, b: f64, fa: f64, fb: f64, tol: f64) -> f64 {
+    let (mut a, mut b, mut fa, mut fb) = (a, b, fa, fb);
+    let (mut c, mut fc) = (a, fa);
+    let mut d = b - a;
+    let mut e = d;
+    for _ in 0..200 {
+        if (fb > 0.0) == (fc > 0.0) {
+            c = a;
+            fc = fa;
+            d = b - a;
+            e = d;
+        }
+        if fc.abs() < fb.abs() {
+            a = b;
+            b = c;
+            c = a;
+            fa = fb;
+            fb = fc;
+            fc = fa;
+        }
+        let t = 2.0 * f64::EPSILON * b.abs() + tol;
+        let m = 0.5 * (c - b);
+        if m.abs() <= t || fb == 0.0 {
+            return b;
+        }
+        if e.abs() < t || fa.abs() <= fb.abs() {
+            d = m;
+            e = m;
+        } else {
+            let s = fb / fa;
+            let (mut p, mut q);
+            if a == c {
+                p = 2.0 * m * s;
+                q = 1.0 - s;
+            } else {
+                let qa = fa / fc;
+                let r = fb / fc;
+                p = s * (2.0 * m * qa * (qa - r) - (b - a) * (r - 1.0));
+                q = (qa - 1.0) * (r - 1.0) * (s - 1.0);
+            }
+            if p > 0.0 {
+                q = -q;
+            } else {
+                p = -p;
+            }
+            if 2.0 * p < (3.0 * m * q - (t * q).abs()).min((e * q).abs()) {
+                e = d;
+                d = p / q;
+            } else {
+                d = m;
+                e = m;
+            }
+        }
+        a = b;
+        fa = fb;
+        b += if d.abs() > t { d } else { t.copysign(m) };
+        fb = f(b);
+    }
+    b
 }
 
 #[cfg(test)]
@@ -105,6 +178,58 @@ mod tests {
         // Benchmark1D2D A1D-001 reference (drainage.py): 0.252670, 0.480043, 0.764989 m.
         for (q, y) in [(0.15, 0.252_670), (0.5, 0.480_043), (1.0, 0.764_989)] {
             assert!((normal_depth(&Section::circular(1.0), 0.013, 0.002, q) - y).abs() < 1e-6);
+        }
+    }
+
+    /// The bisection that `critical_depth` replaced, to `1e-13` of the full depth.
+    fn critical_depth_by_bisection(section: &Section, q: f64, g: f64) -> f64 {
+        let d = section.depth();
+        let froude_sq_minus_one = |h: f64| {
+            let a = section.area(h);
+            q * q * section.top_width(h) / (g * a * a * a) - 1.0
+        };
+        let (mut lo, mut hi) = (1e-12 * d, (1.0 - 1e-12) * d);
+        if froude_sq_minus_one(hi) > 0.0 {
+            return hi;
+        }
+        while hi - lo > 1e-13 * d {
+            let mid = 0.5 * (lo + hi);
+            if froude_sq_minus_one(mid) > 0.0 {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        0.5 * (lo + hi)
+    }
+
+    /// Brent's method finds the root bisection found, to within bisection's own tolerance,
+    /// over flows from 1e-7 to 30 m³/s in circles and trapezoids.
+    #[test]
+    fn critical_depth_agrees_with_bisection() {
+        let g = 9.806_65;
+        let mut rng = inundate_testkit::Rng::new(41);
+        for _ in 0..3000 {
+            let section = if rng.index(2) == 0 {
+                Section::circular(rng.range(0.1, 3.0))
+            } else {
+                Section::Trapezoid {
+                    bottom: rng.range(0.1, 5.0),
+                    left: rng.range(0.0, 3.0),
+                    right: rng.range(0.0, 3.0),
+                    depth: rng.range(0.2, 4.0),
+                    closed: rng.index(2) == 0,
+                }
+            };
+            let q = 10f64.powf(rng.range(-7.0, 1.5));
+            let (a, b) = (
+                critical_depth(&section, q, g),
+                critical_depth_by_bisection(&section, q, g),
+            );
+            assert!(
+                (a - b).abs() <= 1e-13 * section.depth(),
+                "{section:?}, q {q}: {a} against {b}"
+            );
         }
     }
 

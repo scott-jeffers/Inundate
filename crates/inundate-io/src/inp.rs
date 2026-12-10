@@ -1644,8 +1644,7 @@ pub fn simulate_inp(
     dt_max: f64,
     courant: f64,
 ) -> Result<(String, InpSummary), ModelError> {
-    simulate_inp_span(im, state, dt_max, courant, &Span::default())
-        .map(|(csv, sum, _)| (csv, sum))
+    simulate_inp_span(im, state, dt_max, courant, &Span::default()).map(|(csv, sum, _)| (csv, sum))
 }
 
 /// Where [`simulate_inp_span`] starts and stops.
@@ -1772,6 +1771,56 @@ TS 2.0 5
 [COORDINATES]
 J1 0 0
 ";
+
+    /// A run saved at a report time and resumed from that state ends bit for bit where the
+    /// uninterrupted run ends (a deck without control rules), and `max_steps` and `end` stop
+    /// where they say.
+    #[test]
+    fn a_saved_state_resumes_exactly() {
+        let run = || parse_inp(TWO_PIPES, None).expect("parses");
+        let mut whole = run();
+        let mut s_whole = whole.model.initial_state();
+        simulate_inp(&mut whole, &mut s_whole, 20.0, 0.9).expect("runs");
+
+        let mut first = run();
+        let mut s = first.model.initial_state();
+        let save = Span {
+            save_at: Some(2_000.0),
+            ..Span::default()
+        };
+        let (_, _, t) = simulate_inp_span(&mut first, &mut s, 20.0, 0.9, &save).expect("runs");
+        assert!(
+            (t - 2_700.0).abs() < 1e-9,
+            "stops at the next report time, not {t}"
+        );
+        let (t, mut s) = crate::read_state(&crate::write_state(t, &s)).expect("round trip");
+        let mut second = run();
+        let resume = Span {
+            start: t,
+            ..Span::default()
+        };
+        simulate_inp_span(&mut second, &mut s, 20.0, 0.9, &resume).expect("runs");
+        let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits(&s.eta), bits(&s_whole.eta));
+        assert_eq!(bits(&s.q), bits(&s_whole.q));
+
+        let mut third = run();
+        let mut s3 = third.model.initial_state();
+        let few = Span {
+            max_steps: Some(7),
+            ..Span::default()
+        };
+        let (_, sum, _) = simulate_inp_span(&mut third, &mut s3, 20.0, 0.9, &few).expect("runs");
+        assert_eq!(sum.steps, 7);
+        let mut fourth = run();
+        let mut s4 = fourth.model.initial_state();
+        let until = Span {
+            end: Some(1_234.5),
+            ..Span::default()
+        };
+        let (_, _, t4) = simulate_inp_span(&mut fourth, &mut s4, 20.0, 0.9, &until).expect("runs");
+        assert!((t4 - 1_234.5).abs() < 1e-9, "ends at 1234.5 s, not {t4}");
+    }
 
     #[test]
     fn reads_custom_shapes_from_their_shape_curves() {

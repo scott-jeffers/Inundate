@@ -234,7 +234,10 @@ fn run_inp(a: &Args) -> Result<(), String> {
         let (_, sum, t) = simulate_inp_span(&mut im, &mut state, dt_max, a.courant, &span)
             .map_err(|e| e.to_string())?;
         std::fs::write(path, write_state(t, &state)).map_err(|e| format!("{path}: {e}"))?;
-        eprintln!("inundate: state at t = {t} s ({} steps) written to {path}", sum.steps);
+        eprintln!(
+            "inundate: state at t = {t} s ({} steps) written to {path}",
+            sum.steps
+        );
         return Ok(());
     }
     let (csv, sum) =

@@ -46,6 +46,10 @@ pub struct NewtonOptions {
     /// first outer solution is still at or below the true solution; if that first inner problem
     /// cannot be solved, the iteration restarts from the lowest points.
     pub warm_start: bool,
+    /// With a warm start, first try at most this many steps of plain Newton on `V` itself
+    /// (spec 5.2.1, step 2a). The nested iteration takes over, from the starting levels, as soon
+    /// as the largest residual ratio fails to fall. `0` turns the plain phase off.
+    pub plain_newton_steps: usize,
 }
 
 impl Default for NewtonOptions {
@@ -64,6 +68,7 @@ impl Default for NewtonOptions {
                 max_iter: 10_000,
             },
             warm_start: true,
+            plain_newton_steps: PLAIN_NEWTON_STEPS,
         }
     }
 }
@@ -137,6 +142,10 @@ const INNER_FRACTION: f64 = 0.5;
 /// Inner steps allowed to the first, warm-started outer iteration before it restarts cold.
 /// Converging inner iterations took at most 7 steps on the Bellinge snapshots.
 const WARM_MAX_INNER: usize = 20;
+
+/// Plain Newton steps tried from a warm start before the nested iteration (spec 5.2.1, step
+/// 2a). On the Bellinge fast-loop snapshots a plain phase that converged took at most 7.
+pub const PLAIN_NEWTON_STEPS: usize = 8;
 
 /// How far above its bed each volume's inner iteration starts, m.
 const START_ABOVE_BED: f64 = 1e-6;
@@ -334,6 +343,75 @@ pub fn solve(
     let mut mag = vec![0.0; n];
     let mut r = vec![0.0; n];
     let mut ratio = vec![0.0; n];
+
+    // Step 2a: from a warm start, plain Newton on V itself, which converges quadratically from
+    // a good start. It has no monotonicity guarantee (a kink can make it cycle), so it stops as
+    // soon as the largest residual ratio fails to fall, and the nested iteration then runs
+    // from the starting levels as if it had not been tried. It accepts only by the final test.
+    if warm && opts.plain_newton_steps > 0 {
+        let mut x = start.clone();
+        let mut best = f64::INFINITY;
+        let mut steps = 0;
+        loop {
+            flux(&x, &mut f, &mut mag);
+            for i in 0..n {
+                if connected[i] {
+                    r[i] = vol(i, x[i]) + f[i] - b[i];
+                    // The scale of the final test below.
+                    let scale = big_p(i, x[i]).abs() + big_q(i, x[i]).abs() + mag[i] + b[i].abs();
+                    ratio[i] = r[i].abs() / (atol[i] + opts.rtol * scale);
+                } else {
+                    r[i] = 0.0;
+                    ratio[i] = 0.0;
+                }
+            }
+            let worst = max_abs(&ratio);
+            if worst <= 1.0 {
+                stats.outer = 1;
+                stats.inner = steps;
+                stats.max_residual = max_abs(&r);
+                stats.max_residual_ratio = worst;
+                restore(eta, &x, datum);
+                return Ok(stats);
+            }
+            if worst.is_nan() || worst >= best || steps == opts.plain_newton_steps {
+                break;
+            }
+            best = worst;
+            // V's right derivative, as in the inner iteration's slope at a kink.
+            let d: Vec<f64> = (0..n)
+                .map(|i| {
+                    if connected[i] {
+                        let y = x[i] + SLOPE_PROBE * (1.0 + x[i].abs());
+                        (p_slope(i, y) - q_slope(i, y)).max(0.0)
+                    } else {
+                        1.0 // decoupled identity row; its residual is zero
+                    }
+                })
+                .collect();
+            let m = t.with_added_diagonal(&d);
+            let rhs: Vec<f64> = r.iter().map(|v| -v).collect();
+            let mut delta = vec![0.0; n];
+            let cg = pcg(&m, &rhs, &mut delta, opts.cg);
+            stats.linear_solves += 1;
+            stats.cg_iterations += cg.iterations;
+            if !cg.residual.is_finite() || cg.residual > 0.5 * inundate_linalg::norm(&rhs) {
+                break;
+            }
+            for i in 0..n {
+                let from = x[i];
+                x[i] += delta[i];
+                // A step that would carry a dry volume above its bed stops at the bed. Below
+                // it the volume's storage slope is zero, so the step knows nothing of the
+                // storage it is filling and can overshoot by metres; from the bed, the next
+                // step uses the right derivative, the volume's plan area.
+                if connected[i] && from < bottom(i) && x[i] > bottom(i) {
+                    x[i] = bottom(i);
+                }
+            }
+            steps += 1;
+        }
+    }
 
     'outer: while stats.outer < opts.max_outer {
         stats.outer += 1;

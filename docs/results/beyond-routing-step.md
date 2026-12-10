@@ -35,7 +35,7 @@ Depths at all 1,020 nodes, every 60 s after the 4-hour warm-up (`scripts/belling
 
 The 4 s runs are not converged in the step at a few nodes. The largest differences, up to 2.6 m on E6 and 2.4 m on E3, are the same at 4 s and at 30 s:
 
-- On E6, node G72F111 (at the head of a 0.15 m pipe) fills to 2.58 m in the 1 s run and stays empty at both 4 s and 30 s.
+- On E6, node G72F111 (at the head of a 0.15 m pipe) fills to 2.58 m in the 1 s run and stays empty at both 4 s and 30 s. The cause was the node momentum flux of spec 4.3, since changed (`node-flux-share.md`).
 - On E3, nodes G72F640, G72F870 and G73F041 surcharge to 2.2–2.7 m at all three steps, but drain at different times: at 11.3 h, G72F640 is at 0.08 m in the 1 s run and 2.47 m in both others. G73F041 differs by more than 10 cm for 12 % of the event at 4 s.
 - The pump wells (G80F13P, G70F11P) cycle out of phase between runs, because their pumps start and stop between steps (spec 6.1).
 

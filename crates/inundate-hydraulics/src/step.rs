@@ -1075,7 +1075,7 @@ fn conduit_node_flux(
     nv: usize,
     g: f64,
     a_crit: &mut [Option<f64>],
-) -> Vec<Option<f64>> {
+) -> Vec<Option<NodeFlux>> {
     let level = |e: End| match e {
         End::Volume(i) => state.eta[i],
         End::Head(h) => h,
@@ -1109,8 +1109,11 @@ fn conduit_node_flux(
     }
     (0..nv)
         .map(|i| {
-            (q_in[i] > 0.0 && q_out[i] > 0.0)
-                .then(|| 0.5 * (q_in[i] + q_out[i]) * (qu_in[i] / q_in[i]))
+            (q_in[i] > 0.0 && q_out[i] > 0.0).then(|| NodeFlux {
+                flux: 0.5 * (q_in[i] + q_out[i]) * (qu_in[i] / q_in[i]),
+                q_in: q_in[i],
+                q_out: q_out[i],
+            })
         })
         .collect()
 }
@@ -1306,7 +1309,16 @@ fn friction_rate(g: f64, n: f64, u: f64, r: f64) -> f64 {
 #[derive(Debug, Default)]
 struct TimeN {
     a_crit: Vec<Option<f64>>,
-    node_flux: Option<Vec<Option<f64>>>,
+    node_flux: Option<Vec<Option<NodeFlux>>>,
+}
+
+/// A node's upwinded momentum flux `F = Q̄ |u|` and the conduit flows that feed and drain it.
+/// Each conduit takes the share of `F` that its flow is of its side's flow (spec 4.3).
+#[derive(Debug, Clone, Copy)]
+struct NodeFlux {
+    flux: f64,
+    q_in: f64,
+    q_out: f64,
 }
 
 /// Advances `state` by `dt` seconds with point inflows `sources` (m³/s per volume).
@@ -1595,17 +1607,27 @@ fn step_once(
                         adv = if node_flux.is_empty() {
                             sigma * dt * q * q * (1.0 / at - 1.0 / af) / k.length
                         } else {
-                            // The momentum flux at each end is its node's upwinded flux; a
-                            // node fed by no conduit, or a head boundary, passes this
+                            // The momentum flux at each end is this conduit's share of its
+                            // node's upwinded flux: its flow over the flow of the conduits on
+                            // its side of the node (feeding or draining). A node fed by no
+                            // conduit, or drained by none, or a head boundary, passes this
                             // conduit's own `Q u` (spec 4.3).
                             let u_own = q.abs()
                                 / area.max(critical_area(a_crit_cache, j, &k.section, q, g));
                             let own = q.abs() * u_own;
-                            let flux = |e: End| match e {
-                                End::Volume(i) => node_flux[i].unwrap_or(own),
+                            let flux = |e: End, feeds: bool| match e {
+                                End::Volume(i) => match node_flux[i] {
+                                    Some(n) => {
+                                        let side = if feeds { n.q_in } else { n.q_out };
+                                        n.flux * (q.abs() / side).min(1.0)
+                                    }
+                                    None => own,
+                                },
                                 End::Head(_) => own,
                             };
-                            sigma * dt * (flux(k.to) - flux(k.from)) / k.length
+                            // A positive flow feeds its `to` node and drains its `from` node.
+                            let fwd = q > 0.0;
+                            sigma * dt * (flux(k.to, fwd) - flux(k.from, !fwd)) / k.length
                         };
                     }
                 }

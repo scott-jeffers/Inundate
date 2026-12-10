@@ -1484,7 +1484,14 @@ fn step_once(
             // A film under `SD_FILM_DEPTH` carries no advection, so it sets no Courant limit
             // (spec 4.3, 4.4): there `q / A` is unbounded as the depth goes to zero.
             if h >= SD_FILM_DEPTH {
-                max_courant = max_courant.max(u.abs() * dt / k.length);
+                // The speed the advection transports: the flow over the larger of its area and
+                // its area at critical depth, as in the node fluxes (spec 4.3, 4.4).
+                let speed = if q == 0.0 {
+                    0.0
+                } else {
+                    q.abs() / area.max(critical_area(&mut a_crit_cache, j, &k.section, q, g))
+                };
+                max_courant = max_courant.max(speed * dt / k.length);
             }
             let gamma = g * k.n * k.n * u.abs() / r.powf(4.0 / 3.0);
             let denom = 1.0 + dt * gamma;
@@ -2550,7 +2557,17 @@ pub fn stable_dt(net: &Network, state: &State, opts: &StepOptions, courant: f64)
         let area = k.section.area(h);
         // As in `step`: a film carries no advection and sets no limit (spec 4.4).
         if h >= SD_FILM_DEPTH && area > 0.0 && state.q[j] != 0.0 {
-            dt = dt.min(courant * k.length * area / state.q[j].abs());
+            // As in `step`, the speed is the flow over the larger of the area and the area at
+            // critical depth (spec 4.4). That area is at least `area`, so it is computed only
+            // where `area` alone would bind.
+            let q = state.q[j].abs();
+            // EPA SWMM 5 compatibility mode keeps its own velocity, Q / A (spec 8).
+            if courant * k.length * area / q < dt && !opts.swmm_momentum {
+                let a = area.max(k.section.area(critical_depth(&k.section, q, opts.g)));
+                dt = dt.min(courant * k.length * a / q);
+            } else {
+                dt = dt.min(courant * k.length * area / q);
+            }
         }
     }
     // Faces where advection is active, as in `step`. Explicit upwind advection

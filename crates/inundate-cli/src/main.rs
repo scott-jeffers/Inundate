@@ -188,6 +188,11 @@ in {:.6} m³, out {:.6} m³, stored {:.6} m³ (network {:.6}, surface {:.6})",
         network,
         surface
     );
+    let w = sum.work;
+    eprintln!(
+        "inundate work: {} solves, {} outer, {} linear solves, {} cg iterations",
+        w.solves, w.outer, w.linear_solves, w.cg_iterations
+    );
     match &a.out {
         Some(p) => std::fs::write(p, csv).map_err(|e| format!("{p}: {e}"))?,
         None => print!("{csv}"),

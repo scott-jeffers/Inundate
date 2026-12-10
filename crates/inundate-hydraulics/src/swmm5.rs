@@ -294,7 +294,7 @@ fn is_closed(s: &Section) -> bool {
     match *s {
         Section::Circular { .. } => true,
         Section::Trapezoid { closed, .. } => closed,
-        Section::Shaped(sh) => !sh.is_open(),
+        Section::Shaped(ref sh) => !sh.is_open(),
     }
 }
 

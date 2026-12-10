@@ -501,23 +501,26 @@ depths that control rules read"
     let mut xsec_shape: HashMap<String, String> = HashMap::new();
     for r in rows("XSECTIONS", 6)? {
         let shape = r[1].to_ascii_uppercase();
-        if matches!(
-            shape.as_str(),
-            "CUSTOM" | "IRREGULAR" | "STREET" | "FORCE_MAIN"
-        ) {
+        if matches!(shape.as_str(), "IRREGULAR" | "STREET" | "FORCE_MAIN") {
             return Err(bad(format!(
                 "link {}: shape {shape} is not supported yet",
                 r[0]
             )));
         }
         // EPA SWMM (link.c, link_readXsectParams): four numeric geometry fields, then barrels
-        // and a culvert code.
-        let g = [
-            num(&r, 2, "geometry")?,
-            num(&r, 3, "geometry")?,
-            num(&r, 4, "geometry")?,
-            num(&r, 5, "geometry")?,
-        ];
+        // and a culvert code. A CUSTOM section has its height and its SHAPE curve's name in
+        // the first two, and the other two are not read.
+        let custom = shape == "CUSTOM";
+        let g = if custom {
+            [num(&r, 2, "geometry")?, 0.0, 0.0, 0.0]
+        } else {
+            [
+                num(&r, 2, "geometry")?,
+                num(&r, 3, "geometry")?,
+                num(&r, 4, "geometry")?,
+                num(&r, 5, "geometry")?,
+            ]
+        };
         if opt_num(&r, 6).is_some_and(|b| b != 1.0) {
             return Err(bad(format!(
                 "link {}: multiple barrels are not supported yet",
@@ -546,6 +549,18 @@ depths that control rules read"
             }
         };
         let sec = match shape.as_str() {
+            "CUSTOM" => {
+                let (kind, pts) = curves
+                    .get(&r[3])
+                    .ok_or_else(|| bad(format!("link {}: unknown shape curve {}", r[0], r[3])))?;
+                if kind != "SHAPE" {
+                    return Err(bad(format!(
+                        "link {}: curve {} is a {kind} curve, not a SHAPE curve",
+                        r[0], r[3]
+                    )));
+                }
+                shaped(Shape::custom(g[0] * len, pts))?
+            }
             "CIRCULAR" => Section::circular(g[0] * len),
             "TRAPEZOIDAL" => Section::Trapezoid {
                 bottom: g[1] * len,
@@ -611,8 +626,9 @@ depths that control rules read"
     let mut conduits = Vec::new();
     for r in rows("CONDUITS", 7)? {
         let id = r[0].clone();
-        let section = *xsec
+        let section = xsec
             .get(&id)
+            .cloned()
             .ok_or_else(|| bad(format!("conduit {id} has no cross-section")))?;
         let offset = |i: usize, node: &str| -> Result<f64, ModelError> {
             let v = r.get(i).map_or("0", String::as_str);
@@ -785,8 +801,9 @@ depths that control rules read"
                 r.join(" ")
             )));
         }
-        let section = *xsec
+        let section = xsec
             .get(&id)
+            .cloned()
             .ok_or_else(|| bad(format!("orifice {id} has no cross-section")))?;
         if !matches!(
             section,
@@ -901,8 +918,9 @@ ROADWAY"
                 r.join(" ")
             )));
         }
-        let section = *xsec
+        let section = xsec
             .get(&id)
+            .cloned()
             .ok_or_else(|| bad(format!("weir {id} has no cross-section")))?;
         if xsec_shape.get(&id).map(String::as_str) != Some(shape_needed) {
             return Err(parse(format!(
@@ -1183,9 +1201,9 @@ ratings are supported",
     let crown = |id: &str| -> f64 {
         let conduit_crowns = conduits.iter().filter_map(|c| {
             if c.from == id {
-                Some(c.in_offset + c.section.map_or(c.d, |s| s.depth()))
+                Some(c.in_offset + c.section.as_ref().map_or(c.d, |s| s.depth()))
             } else if c.to == id {
-                Some(c.out_offset + c.section.map_or(c.d, |s| s.depth()))
+                Some(c.out_offset + c.section.as_ref().map_or(c.d, |s| s.depth()))
             } else {
                 None
             }
@@ -1243,7 +1261,7 @@ ratings are supported",
                 ConduitFacts {
                     from: c.from.clone(),
                     to: c.to.clone(),
-                    section: c.section.unwrap_or(Section::Circular { d: c.d }),
+                    section: c.section.clone().unwrap_or(Section::Circular { d: c.d }),
                     length: c.length,
                     n: c.n,
                     in_offset: c.in_offset,
@@ -1713,6 +1731,45 @@ J1 0 0
 ";
 
     #[test]
+    fn reads_custom_shapes_from_their_shape_curves() {
+        // A CUSTOM section 3 ft high on a SHAPE curve of constant relative width 4/3 is a
+        // closed 4 ft by 3 ft rectangle: the geometry of RECT_CLOSED, exactly.
+        let custom = TWO_PIPES
+            .replace("C2 TRAPEZOIDAL 3 4 1 1 1", "C2 CUSTOM 3 BOX 0 0 1")
+            .replace(
+                "[TIMESERIES]",
+                "[CURVES]\nBOX SHAPE 0 1.3333333333333333 1 1.3333333333333333\n[TIMESERIES]",
+            );
+        let rect = TWO_PIPES.replace("C2 TRAPEZOIDAL 3 4 1 1 1", "C2 RECT_CLOSED 3 4 0 0 1");
+        let a = parse_inp(&custom, None).expect("custom parses");
+        let b = parse_inp(&rect, None).expect("rect parses");
+        let (sa, sb) = (
+            &a.model.net.conduits.last().expect("C2").section,
+            &b.model.net.conduits.last().expect("C2").section,
+        );
+        assert!(matches!(sa, Section::Shaped(s) if s.kind() == ShapeKind::Custom));
+        for i in 0..=30 {
+            let h = sa.depth() * f64::from(i) / 30.0;
+            assert!((sa.area(h) - sb.area(h)).abs() < 1e-12, "area at {h}");
+            assert!(
+                (sa.perimeter(h) - sb.perimeter(h)).abs() < 1e-12,
+                "perimeter at {h}"
+            );
+            assert!(
+                (sa.top_width(h) - sb.top_width(h)).abs() < 1e-12,
+                "width at {h}"
+            );
+        }
+        // The curve must exist and be a SHAPE curve.
+        for (from, to) in [
+            ("C2 CUSTOM 3 BOX", "C2 CUSTOM 3 NONE"),
+            ("BOX SHAPE", "BOX STORAGE"),
+        ] {
+            assert!(parse_inp(&custom.replace(from, to), None).is_err(), "{to}");
+        }
+    }
+
+    #[test]
     fn reads_units_shapes_inflows_and_offsets() {
         let mut im = parse_inp(TWO_PIPES, None).expect("parses");
         assert!(im.us_units);
@@ -1723,7 +1780,7 @@ J1 0 0
         let m = &im.model;
         assert_eq!(m.node_ids, ["J1", "J2"]);
         assert!((m.node_inverts[0] - 100.0 * FT).abs() < 1e-12);
-        let c2 = m.net.conduits[1];
+        let c2 = &m.net.conduits[1];
         assert!(matches!(c2.section, Section::Trapezoid { .. }));
         assert!((c2.section.depth() - 3.0 * FT).abs() < 1e-12);
         assert!((c2.length - 500.0 * FT).abs() < 1e-9);
@@ -1855,7 +1912,7 @@ J1 0 0
         ] {
             let text = TWO_PIPES.replace("C2 TRAPEZOIDAL 3 4 1 1 1", xs);
             let mut im = parse_inp(&text, None).unwrap_or_else(|e| panic!("{xs}: {e:?}"));
-            let c2 = im.model.net.conduits.last().expect("C2").section;
+            let c2 = im.model.net.conduits.last().expect("C2").section.clone();
             assert!(
                 (c2.depth() - depth_ft * FT).abs() < 1e-12,
                 "{xs}: {}",
@@ -2562,7 +2619,6 @@ J1 0 0
             ("[COORDINATES]", "[SUBCATCHMENTS]"),
             ("HEAD_TOLERANCE 0.005", "WIDGETS 1"),
             ("FLOW_ROUTING DYNWAVE", "FLOW_ROUTING KINWAVE"),
-            ("C2 TRAPEZOIDAL 3 4 1 1 1", "C2 CUSTOM 3 SC 0 0 1"),
             ("C2 TRAPEZOIDAL 3 4 1 1 1", "C2 FORCE_MAIN 3 120 0 0 1"),
             ("C2 TRAPEZOIDAL 3 4 1 1 1", "C2 TRAPEZOIDAL 3 4 1 1 1 2"),
             ("C2 TRAPEZOIDAL 3 4 1 1 1", "C2 RECT_OPEN 3 4 1 0 1"),

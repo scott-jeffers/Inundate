@@ -599,7 +599,7 @@ fn split_conduits(raw: &mut RawNetwork, dx: f64) -> Result<(), ModelError> {
                 n: c.n,
                 in_offset: if k == 0 { c.in_offset } else { 0.0 },
                 out_offset: if k + 1 == n { c.out_offset } else { 0.0 },
-                section: c.section,
+                section: c.section.clone(),
             });
         }
     }
@@ -709,7 +709,7 @@ fn build_model(mut raw: RawNetwork) -> Result<Model, ModelError> {
     let mut link_ends: Vec<(String, String)> = Vec::new();
     let mut conduits = Vec::new();
     for c in &raw.conduits {
-        let section = c.section.unwrap_or(Section::circular(c.d));
+        let section = c.section.clone().unwrap_or(Section::circular(c.d));
         if !(c.length > 0.0 && section.is_valid() && c.n > 0.0) {
             return bad(format!(
                 "conduit {}: need positive length, a valid section and n",
@@ -762,7 +762,7 @@ fn build_model(mut raw: RawNetwork) -> Result<Model, ModelError> {
         let crest = (z_from + o.offset).max(z_to);
         let gate = Gate::Orifice {
             crest,
-            section: o.section,
+            section: o.section.clone(),
             cd_root_2g: o.cd_root_2g,
             cd: o.cd,
             bottom: o.bottom,
@@ -1132,7 +1132,7 @@ impl Model {
                 OutfallKind::Fixed(s) => s,
                 _ if !o.via_conduit => o.invert,
                 kind => {
-                    let k = self.net.conduits[o.link];
+                    let k = &self.net.conduits[o.link];
                     let q_out = if o.at_to_end {
                         state.q[o.link]
                     } else {
@@ -1199,7 +1199,7 @@ impl Model {
             .iter()
             .map(|o| {
                 let (from, to) = if o.via_conduit {
-                    let c = self.net.conduits[o.link];
+                    let c = &self.net.conduits[o.link];
                     (c.from, c.to)
                 } else {
                     let s = &self.net.structures[o.link - nc];
@@ -1306,7 +1306,7 @@ pub fn results_csv(model: &Model, state: &State, t: f64) -> String {
             continue;
         }
         if j < nc {
-            let k = model.net.conduits[j];
+            let k = &model.net.conduits[j];
             let h = 0.5 * ((level(k.from) - k.z_from).max(0.0) + (level(k.to) - k.z_to).max(0.0));
             let _ = writeln!(
                 s,

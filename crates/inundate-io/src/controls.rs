@@ -516,7 +516,7 @@ impl Controls {
                     inv2: invert(n2),
                     off1,
                     off2,
-                    section: c.section,
+                    section: c.section.clone(),
                     length: c.length,
                     n: c.n,
                     slope,

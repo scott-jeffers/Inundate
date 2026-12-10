@@ -21,6 +21,8 @@
 //! Depths are split into **pieces** on which the width is monotone (and smooth), the knots of
 //! [`ShapedVolume`]'s convex split.
 
+use std::sync::Arc;
+
 use crate::swmm_tables as t;
 use crate::{VolumeFn, circle_area, circle_perimeter};
 
@@ -59,6 +61,8 @@ pub enum ShapeKind {
     VertEllipse,
     /// `ARCH` (tabulated).
     Arch,
+    /// `CUSTOM`: a closed shape whose width is a polyline in depth, from a `SHAPE` curve.
+    Custom,
 }
 
 /// How a tabulated shape's area and hydraulic radius are read from EPA SWMM's tables.
@@ -80,7 +84,7 @@ enum Table {
 const FT: f64 = 0.3048;
 
 /// A cross-section shape (see the module docs). Dimensions are in metres.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Shape {
     kind: ShapeKind,
     /// Full depth.
@@ -97,6 +101,57 @@ pub struct Shape {
     /// Arc radius (`RectRound`, `ModBasket`), diameter (`FilledCircular`), width exponent
     /// (`Power`), half-width coefficient (`Parabolic`), side slope (`RectTriangular`).
     aux: f64,
+    /// `Custom` only: the width polyline (see [`CustomCurve`]).
+    curve: Option<Arc<CustomCurve>>,
+}
+
+/// A `CUSTOM` shape's width polyline in metres, as pieces between its distinct depths
+/// (`knots`): on piece `k` the width runs linearly from `w_lo[k]` at `knots[k]` to `w_hi[k]`
+/// at `knots[k + 1]`. Where `w_hi[k − 1] ≠ w_lo[k]` the curve has a ledge (a jump in width)
+/// at `knots[k]`. `area` and `perim` are the exact flow area and wetted perimeter (sides and
+/// bottom, ledges below the knot, no lid) at each knot.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CustomCurve {
+    knots: Vec<f64>,
+    w_lo: Vec<f64>,
+    w_hi: Vec<f64>,
+    area: Vec<f64>,
+    perim: Vec<f64>,
+}
+
+impl CustomCurve {
+    /// The piece holding `h` in `[0, full)`.
+    fn piece(&self, h: f64) -> usize {
+        self.knots
+            .partition_point(|&v| v <= h)
+            .saturating_sub(1)
+            .min(self.knots.len() - 2)
+    }
+
+    /// Width on piece `k` at `h` (the piece's own line, so a knot gives the limit from inside).
+    fn width_on(&self, k: usize, h: f64) -> f64 {
+        let (y0, y1) = (self.knots[k], self.knots[k + 1]);
+        self.w_lo[k] + (h - y0) / (y1 - y0) * (self.w_hi[k] - self.w_lo[k])
+    }
+
+    /// Exact area and wetted perimeter (no lid) at `h` in `[0, full]`.
+    fn area_perim(&self, h: f64) -> (f64, f64) {
+        let k = self.piece(h);
+        let y0 = self.knots[k];
+        let dy = h - y0;
+        let (w0, w) = (self.w_lo[k], self.width_on(k, h));
+        // A ledge at the piece's own knot is wetted once the water rises above it.
+        let ledge = if k > 0 && dy > 0.0 {
+            (self.w_lo[k] - self.w_hi[k - 1]).abs()
+        } else {
+            0.0
+        };
+        let side = 2.0 * dy.hypot(0.5 * (w - w0));
+        (
+            self.area[k] + 0.5 * (w0 + w) * dy,
+            self.perim[k] + ledge + side,
+        )
+    }
 }
 
 /// Positive and finite.
@@ -148,6 +203,7 @@ impl Shape {
             r_full: 0.0,
             y_bot: tri,
             aux: s,
+            curve: None,
         })
     }
 
@@ -174,6 +230,7 @@ impl Shape {
             r_full: 0.0,
             y_bot,
             aux: r,
+            curve: None,
         })
     }
 
@@ -200,6 +257,7 @@ impl Shape {
             r_full: 0.0,
             y_bot,
             aux: r,
+            curve: None,
         })
     }
 
@@ -222,6 +280,7 @@ impl Shape {
             r_full: 0.0,
             y_bot: fill,
             aux: d,
+            curve: None,
         })
     }
 
@@ -243,6 +302,7 @@ impl Shape {
             r_full: 0.0,
             y_bot: 0.0,
             aux: c,
+            curve: None,
         })
     }
 
@@ -265,6 +325,7 @@ impl Shape {
             r_full: 0.0,
             y_bot: 0.0,
             aux: m,
+            curve: None,
         })
     }
 
@@ -355,6 +416,108 @@ impl Shape {
         ))
     }
 
+    /// `CUSTOM`: full `height` and a `SHAPE` curve of `(depth / height, width / height)`
+    /// points, depths non-decreasing (EPA SWMM 5.2.4, `shape.c`, public domain). The width is
+    /// the curve's polyline exactly: as in EPA SWMM, a curve that starts above depth 0 starts
+    /// from zero width at 0, and one that ends below full keeps its last width to full. Where
+    /// a segment crosses full, Inundate cuts the polyline there; EPA SWMM instead moves the
+    /// point above full down to full, changing the shape below it. EPA SWMM then samples
+    /// area and hydraulic radius at 51 depths and interpolates; Inundate uses the exact area
+    /// and wetted perimeter of the polyline. The section is closed: the top width counts in
+    /// the perimeter when full.
+    ///
+    /// # Errors
+    ///
+    /// If the height is not positive, a point is not finite, a depth decreases or is negative,
+    /// a width is negative, the first depth is not below 1, or the area is zero.
+    pub fn custom(height: f64, curve: &[(f64, f64)]) -> Result<Self, String> {
+        if !pos(height) {
+            return Err("CUSTOM needs a positive height".into());
+        }
+        let Some(&(y_first, _)) = curve.first() else {
+            return Err("CUSTOM shape curve is empty".into());
+        };
+        if !(0.0..1.0).contains(&y_first) {
+            return Err("CUSTOM shape curve must start at a depth in [0, 1)".into());
+        }
+        let mut pts: Vec<(f64, f64)> = Vec::with_capacity(curve.len() + 2);
+        if y_first > 0.0 {
+            pts.push((0.0, 0.0));
+        }
+        for &(y, w) in curve {
+            if !(y.is_finite() && w.is_finite()) || w < 0.0 {
+                return Err("CUSTOM shape curve needs finite depths and widths ≥ 0".into());
+            }
+            if let Some(&(yl, wl)) = pts.last() {
+                if y < yl {
+                    return Err("CUSTOM shape curve depths must not decrease".into());
+                }
+                if y > 1.0 {
+                    // Cut the segment at full depth.
+                    if yl < 1.0 {
+                        pts.push((1.0, wl + (1.0 - yl) / (y - yl) * (w - wl)));
+                    }
+                    break;
+                }
+            }
+            pts.push((y, w));
+        }
+        if let Some(&(yl, wl)) = pts.last()
+            && yl < 1.0
+        {
+            pts.push((1.0, wl));
+        }
+        let (mut knots, mut w_lo, mut w_hi) = (Vec::new(), Vec::new(), Vec::new());
+        for pair in pts.windows(2) {
+            let ((y0, w0), (y1, w1)) = (pair[0], pair[1]);
+            if y1 > y0 {
+                knots.push(height * y0);
+                w_lo.push(height * w0);
+                w_hi.push(height * w1);
+            }
+        }
+        knots.push(height);
+        if w_lo.is_empty() {
+            return Err("CUSTOM shape curve has no depth".into());
+        }
+        let n = w_lo.len();
+        let (mut area, mut perim) = (vec![0.0; n + 1], vec![0.0; n + 1]);
+        perim[0] = w_lo[0];
+        for k in 0..n {
+            let dy = knots[k + 1] - knots[k];
+            let ledge = if k > 0 {
+                (w_lo[k] - w_hi[k - 1]).abs()
+            } else {
+                0.0
+            };
+            area[k + 1] = area[k] + 0.5 * (w_lo[k] + w_hi[k]) * dy;
+            perim[k + 1] = perim[k] + ledge + 2.0 * dy.hypot(0.5 * (w_hi[k] - w_lo[k]));
+        }
+        let a_full = area[n];
+        let w_max = w_lo.iter().chain(&w_hi).fold(0.0_f64, |m, &v| m.max(v));
+        if !pos(a_full) {
+            return Err("CUSTOM shape has no area".into());
+        }
+        let lid = w_hi[n - 1];
+        let r_full = a_full / (perim[n] + lid);
+        Ok(Self {
+            kind: ShapeKind::Custom,
+            y_full: height,
+            w: w_max,
+            a_full,
+            r_full,
+            y_bot: 0.0,
+            aux: 0.0,
+            curve: Some(Arc::new(CustomCurve {
+                knots,
+                w_lo,
+                w_hi,
+                area,
+                perim,
+            })),
+        })
+    }
+
     fn table_shape(kind: ShapeKind, y_full: f64, w: f64, a_full: f64, r_full: f64) -> Self {
         Self {
             kind,
@@ -364,6 +527,7 @@ impl Shape {
             r_full,
             y_bot: 0.0,
             aux: 0.0,
+            curve: None,
         }
     }
 
@@ -428,6 +592,10 @@ impl Shape {
             Some(Table::Inverse { y, .. }) => {
                 k.extend(y[1..y.len() - 1].iter().map(|&v| yf * v));
             }
+            None if self.kind == ShapeKind::Custom => {
+                let c = self.curve.as_ref().expect("custom curve");
+                return c.knots.clone();
+            }
             None => match self.kind {
                 ShapeKind::RectTriangular | ShapeKind::RectRound => k.push(self.y_bot),
                 ShapeKind::ModBasket => k.push(yf - self.y_bot),
@@ -483,6 +651,7 @@ impl Shape {
             ShapeKind::FilledCircular => circle_area(x, h + yb) - circle_area(x, yb),
             ShapeKind::Parabolic => 4.0 / 3.0 * x * h * h.sqrt(),
             ShapeKind::Power => self.a_full * (h / yf).powf(x + 1.0),
+            ShapeKind::Custom => self.curve.as_ref().expect("custom curve").area_perim(h).0,
             _ => unreachable!("tabulated shapes handled above"),
         }
     }
@@ -513,6 +682,9 @@ impl Shape {
 
     /// The piece (index into [`Shape::knots`]) holding depth `h` in `[0, full)`.
     fn piece_of(&self, h: f64) -> usize {
+        if let Some(c) = &self.curve {
+            return c.piece(h);
+        }
         let yf = self.y_full;
         match self.table() {
             Some(Table::Direct { a, .. }) => {
@@ -598,6 +770,7 @@ impl Shape {
                 ShapeKind::FilledCircular => chord(x, h + yb),
                 ShapeKind::Parabolic => 2.0 * x * h.max(0.0).sqrt(),
                 ShapeKind::Power => w * (h.max(0.0) / yf).powf(x),
+                ShapeKind::Custom => self.curve.as_ref().expect("custom curve").width_on(k, h),
                 _ => unreachable!("tabulated shapes handled above"),
             },
         }
@@ -670,6 +843,10 @@ impl Shape {
                 0.5 * x * x * (u * v + (u + v).ln())
             }
             ShapeKind::Power => power_perimeter(w, yf, x, h),
+            ShapeKind::Custom => {
+                let c = self.curve.as_ref().expect("custom curve");
+                c.area_perim(h).1 + if full { c.w_hi[c.w_hi.len() - 1] } else { 0.0 }
+            }
             _ => unreachable!("tabulated shapes handled above"),
         }
     }
@@ -677,7 +854,7 @@ impl Shape {
     /// The volume function of a segment of this shape, `length` long, invert at `invert`.
     #[must_use]
     pub fn volume_fn(&self, invert: f64, length: f64) -> VolumeFn {
-        VolumeFn::Shaped(ShapedVolume::new(invert, *self, length))
+        VolumeFn::Shaped(ShapedVolume::new(invert, self.clone(), length))
     }
 }
 
@@ -975,6 +1152,8 @@ mod tests {
             Shape::tabulated(ShapeKind::Gothic, 2.0),
             Shape::ellipse_or_arch(ShapeKind::Arch, 2.0, 3.0),
             Shape::standard_size(ShapeKind::VertEllipse, 4),
+            Shape::custom(2.0, &[(0.0, 0.2), (0.3, 1.0), (0.5, 1.1), (0.9, 0.4)]),
+            Shape::custom(1.5, &[(0.2, 0.6), (0.7, 0.8), (1.4, 0.0)]),
         ];
         for s in shapes {
             let s = s.expect("valid");
@@ -1023,5 +1202,71 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn custom_rectangle_and_trapezoid_are_exact() {
+        // A CUSTOM rectangle is RECT_CLOSED: area, wetted perimeter with the lid when full,
+        // and width, exactly.
+        let s = Shape::custom(2.0, &[(0.0, 0.75), (1.0, 0.75)]).expect("valid");
+        for h in [0.0, 0.3, 1.0, 1.999, 2.0] {
+            assert!((s.area(h) - 1.5 * h).abs() < 1e-12, "area at {h}");
+            let p = if h <= 0.0 {
+                0.0
+            } else {
+                1.5 + 2.0 * h + if h >= 2.0 { 1.5 } else { 0.0 }
+            };
+            assert!((s.perimeter(h) - p).abs() < 1e-12, "perimeter at {h}");
+        }
+        assert!((s.width(1.0) - 1.5).abs() < 1e-12);
+        // A trapezoid widening from 1 m to 3 m over 2 m: each side rises 1 m per 0.5 m out.
+        let s = Shape::custom(2.0, &[(0.0, 0.5), (1.0, 1.5)]).expect("valid");
+        let h = 0.8;
+        assert!((s.area(h) - 0.5 * (1.0 + 1.0 + h) * h).abs() < 1e-12);
+        assert!((s.perimeter(h) - (1.0 + 2.0 * h * 1.25_f64.sqrt())).abs() < 1e-12);
+    }
+
+    #[test]
+    fn custom_polygon_converges_to_its_circle() {
+        // A 400-sided inscribed polygon of a 1.2 m circle, given as a SHAPE curve: area and
+        // wetted perimeter approach the circle's at second order.
+        let n = 400;
+        let pts: Vec<(f64, f64)> = (0..=n)
+            .map(|i| {
+                let t = std::f64::consts::PI * f64::from(i) / f64::from(n);
+                let y = 0.5 * (1.0 - t.cos());
+                (y, t.sin())
+            })
+            .collect();
+        let s = Shape::custom(1.2, &pts).expect("valid");
+        for h in [0.1, 0.6, 1.1] {
+            let (a, p) = (circle_area(1.2, h), circle_perimeter(1.2, h));
+            assert!((s.area(h) - a).abs() / a < 1e-4, "area at {h}");
+            assert!((s.perimeter(h) - p).abs() / p < 1e-4, "perimeter at {h}");
+        }
+    }
+
+    #[test]
+    fn custom_curve_edges_follow_epa_swmm_or_are_refused() {
+        // Starting above the invert: a zero width at depth 0 is added (shape.c).
+        let s = Shape::custom(1.0, &[(0.5, 1.0), (1.0, 1.0)]).expect("valid");
+        assert!((s.area(0.5) - 0.25).abs() < 1e-12);
+        // Ending below full: the last width holds to full.
+        let s = Shape::custom(1.0, &[(0.0, 1.0), (0.5, 1.0)]).expect("valid");
+        assert!((s.full_area() - 1.0).abs() < 1e-12);
+        // Crossing full: cut where the polyline crosses it.
+        let s = Shape::custom(1.0, &[(0.0, 0.0), (2.0, 2.0)]).expect("valid");
+        assert!((s.full_area() - 0.5).abs() < 1e-12);
+        for bad in [
+            vec![],
+            vec![(1.0, 1.0)],
+            vec![(0.0, 1.0), (0.5, -1.0)],
+            vec![(0.5, 1.0), (0.2, 1.0)],
+            vec![(0.0, 0.0), (1.0, 0.0)],
+            vec![(0.0, f64::NAN)],
+        ] {
+            assert!(Shape::custom(1.0, &bad).is_err(), "{bad:?}");
+        }
+        assert!(Shape::custom(0.0, &[(0.0, 1.0)]).is_err());
     }
 }

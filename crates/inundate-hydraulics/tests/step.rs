@@ -725,7 +725,7 @@ fn normal_flow_limit_caps_a_steep_pipe_at_its_upstream_normal_flow() {
             conduits: vec![Conduit {
                 from: End::Volume(0),
                 to: End::Volume(1),
-                section,
+                section: section.clone(),
                 length: len,
                 n,
                 z_from: 0.0,
@@ -952,7 +952,7 @@ fn upwinded_conduit_advection_keeps_a_near_critical_chain_steady() {
             } else {
                 End::Head(yc) // a free outfall: critical depth
             },
-            section,
+            section: section.clone(),
             length: seg,
             n,
             z_from: z(i),

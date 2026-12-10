@@ -26,9 +26,9 @@ Write the hypothesis down, for example "each solve restarts the outer iteration 
 
 `scripts/fastloop/fastloop.sh BIN LABEL [flags]` runs short spans from saved states of a real network (Bellinge, a dry, a rising and a surcharged moment), and reports speed, solver work, identity with main and accuracy. See `scripts/fastloop/README.md`. Decide with these rules:
 
-- **Wall-clock speed is noisy.** The same build has scored between 0.98x and 1.22x against itself. A speed-up under 10 % is not a result. The **work** column is exact, so judge a change that targets iteration counts by work. Judge any other change by speed, with `REPEAT=5` when it is close.
+- **Wall-clock speed is noisy.** The same build has scored between 0.68x and 1.22x against itself on a cloud machine, whose CPU speed varies from minute to minute. The **work** column is exact. Judge a change that targets iteration counts by work. Judge any other change by speed only when it holds over `REPEAT=5` and again in a second run, and say in the pull request that it is a timing result.
 - **A change meant to leave results alone** must show `identical: yes` on every case.
-- **A change that moves results only at solver tolerance** (a different iteration path to the same tolerance) must show `vs main p99` below about 10⁻⁹ m. The pull request must say so.
+- **A change that moves results only at solver tolerance** (a different iteration path to the same tolerance) must show `vs main p99` (a water-depth difference) below about 10⁻⁹ m. The pull request must say so.
 - **A change to the method** (step size, scheme, tolerance) must show how far it moves results (`vs main p99`), and whether it moves them towards the converged run (`vs tight p99` falls) or away from it. It then needs tier 5 before it becomes a default.
 - **Any `FAIL` rejects the change.** The build could not run a span that main runs.
 

@@ -6,7 +6,9 @@
 # cases.txt: one case per line: NAME SNAPSHOT SPAN_S   (lines starting with # are skipped)
 # ref/NAME.main  : the final state of main (default settings) over the span  -> bit-identity
 # ref/NAME.tight : the final state of main at --courant 0.225 --dt-max 0.5   -> accuracy
-# Level differences are reported as the 99th percentile over nodes, in metres.
+# Depth differences are reported as the 99th percentile over nodes, in metres. Depths, not
+# levels: an empty node's level is any level at or below its bottom (compare_state.py).
+# bottoms.txt (each volume's lowest level) is written on the first run if it is missing.
 # ref/NAME.speed : main's simulated seconds per second over the span         -> speed-up
 # ref/NAME.work  : main's conjugate-gradient iterations over the span        -> work ratio
 # Build the refs with: FASTLOOP_REF=1 fastloop.sh MAIN_BIN main-<commit>, and again whenever
@@ -21,6 +23,7 @@ mkdir -p "$D/ref" "$D/out"
 fmt="%-10s %9s %8s %7s %6s  %-9s %12s %14s %9s\n"
 [[ -n "${FASTLOOP_REF:-}" ]] && echo "$LABEL" > "$D/ref/LABEL"
 echo "reference: $(cat "$D/ref/LABEL" 2>/dev/null || echo unknown)"
+[[ -s "$D/bottoms.txt" ]] || "$BIN" bench "$D/model.inp" --state "$D/$(awk '!/^#/ && NF {print $2; exit}' "$D/cases.txt")" --steps 1 --bottoms "$D/bottoms.txt" > /dev/null 2>&1
 printf "$fmt" case "sim s/s" speedup "work" steps identical "vs main p99" "vs tight p99" status
 logline="$(date -u +%FT%TZ),$LABEL,$*"
 prod=1; n=0
@@ -52,8 +55,8 @@ while read -r name snap span; do
   [[ -n "$cg" && -n "$bw" ]] && wr=$(python3 -c "print(f'{$bw/$cg:.2f}x')")
   base=$(cat "$D/ref/$name.speed" 2>/dev/null || echo "$sps")
   sp=$(python3 -c "print(f'{$sps/$base:.2f}')")
-  read -r same _ dmax _ _ <<< "$(python3 -I "$H/compare_state.py" "$out" "$D/ref/$name.main")"
-  read -r _ _ tmax _ _ <<< "$(python3 -I "$H/compare_state.py" "$out" "$D/ref/$name.tight")"
+  read -r same _ dmax _ _ <<< "$(python3 -I "$H/compare_state.py" "$out" "$D/ref/$name.main" "$D/bottoms.txt")"
+  read -r _ _ tmax _ _ <<< "$(python3 -I "$H/compare_state.py" "$out" "$D/ref/$name.tight" "$D/bottoms.txt")"
   printf "$fmt" "$name" "$sps" "${sp}x" "$wr" "$steps" "$([[ $same == 1 ]] && echo yes || echo no)" "$dmax" "$tmax" ok
   logline+=",$name:${sp}x:work=$wr:same=$same:dmax=$dmax:tight=$tmax"
   prod=$(python3 -c "print($prod*$sp)"); n=$((n+1))

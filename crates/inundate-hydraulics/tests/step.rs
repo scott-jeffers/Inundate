@@ -1282,3 +1282,84 @@ fn a_pressurization_front_conserves_momentum() {
         );
     }
 }
+
+/// A dead-end branch off a flowing sewer stays dry when the sewer's level stays below the
+/// branch's far invert (spec 4.3, `docs/results/node-flux-share.md`). A 0.6 m sewer carries
+/// 0.2 m³/s through junction 1, from which a 0.15 m pipe rises to a manhole whose invert the
+/// sewer's water never reaches (the branch falls 0.4 m from the manhole to the sewer's
+/// invert): as G72F111 on Bellinge, where every conduit at a node once
+/// took the node's whole momentum flux, and the through-flow pushed water up the branch.
+#[test]
+fn a_dead_end_branch_takes_no_through_flow_momentum() {
+    let (d, len, n) = (0.6, 50.0, 0.013);
+    let z = [1.0, 0.75, 0.5];
+    let z_dead = z[1] + 0.4;
+    let q_in = 0.2;
+    let sewer = |a: usize, b: End, z_to: f64| Conduit {
+        from: End::Volume(a),
+        to: b,
+        section: Section::circular(d),
+        length: len,
+        n,
+        z_from: z[a],
+        z_to,
+        flap_gate: false,
+        closed: false,
+    };
+    let yn = section_normal_depth(&Section::circular(d), n, 0.005, q_in);
+    let conduits = vec![
+        sewer(0, End::Volume(1), z[1]),
+        sewer(1, End::Head(z[2] + yn), z[2]),
+        Conduit {
+            from: End::Volume(2),
+            to: End::Volume(1),
+            section: Section::circular(0.15),
+            length: 20.0,
+            n,
+            z_from: z_dead,
+            z_to: z[1],
+            flap_gate: false,
+            closed: false,
+        },
+    ];
+    let volumes = vec![
+        junction(z[0], 1.0, &[(z[0], d, len)]),
+        junction(
+            z[1],
+            1.0,
+            &[(z[1], d, len), (z[1], d, len), (z[1], 0.15, 20.0)],
+        ),
+        junction(z_dead, 1.0, &[(z_dead, 0.15, 20.0)]),
+    ];
+    let net = Network {
+        volumes,
+        conduits,
+        structures: Vec::new(),
+        faces: Vec::new(),
+    };
+    let opts = StepOptions {
+        conduit_damping: false,
+        ..StepOptions::default()
+    };
+    let mut s = State {
+        eta: vec![z[0] + yn, z[1] + yn, z_dead],
+        // A small flow up the branch, as a wave or a filling leaves: the earlier method
+        // stacked 1.64 m in the dead end from it.
+        q: vec![q_in, q_in, -1e-4],
+        face_area: Vec::new(),
+        conduit_area: Vec::new(),
+    };
+    assert!(z[1] + yn < z_dead - 0.1, "normal depth {yn}");
+    let sources = [q_in, 0.0, 0.0];
+    let mut deepest: f64 = 0.0;
+    for _ in 0..1200 {
+        step(&net, &mut s, &sources, 1.0, &opts).expect("step");
+        deepest = deepest.max(s.eta[2] - z_dead);
+    }
+    assert!(deepest < 1e-6, "dead-end manhole reached {deepest} m");
+    assert!(
+        s.eta[1] < z_dead,
+        "junction level {} above the dead end",
+        s.eta[1]
+    );
+}

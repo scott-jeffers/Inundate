@@ -59,6 +59,10 @@ E6 (2021-07-31, 30 hours), the Inundate-compatible deck, this branch and main ru
 
 That is 1.42x faster. PR 66 alone gave 452 s against 470 s in the same kind of side-by-side run. EPA SWMM 5.2.4 takes 43 s on this storm (`docs/results/bellinge-step-cost.md`).
 
+## Follow-up: time-`n` terms once per step
+
+On the fast-loop snapshots every step makes one pressure re-solve (spec 4.2), and each pass did all its own work from the time-`n` state again. The node momentum fluxes and the conduits' areas at critical depth depend only on that state, so the re-solve now reuses the first pass's values. Results are identical. On the fast loop's dry snapshot (300 s, 75 steps), the step's instructions fall from 6.19 × 10⁹ to 5.89 × 10⁹ (5 %). The 30-minute run above makes no re-solves and is unchanged.
+
 ## What remains in a dry step
 
-The water-level solve, now about 60 % of the simulation, does 4 solves per step: two pressure passes (spec 4.2), each with a pass A and a pass B for free structures (spec 6.1). Each pass also recomputes everything that depends only on time `n`, such as the node fluxes, critical areas and friction. Computing those once per step would leave results identical. The larger levers are the two passes themselves, which are method decisions (`docs/results/bellinge-step-cost.md`).
+The water-level solve, now about 60 % of the simulation, does 4 solves per step: two pressure passes (spec 4.2), each with a pass A and a pass B for free structures (spec 6.1). The larger levers are those passes themselves, which are method decisions (`docs/results/bellinge-step-cost.md`).

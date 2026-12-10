@@ -1300,6 +1300,15 @@ fn friction_rate(g: f64, n: f64, u: f64, r: f64) -> f64 {
     }
 }
 
+/// What a step's passes compute from the time-`n` state alone: each conduit's area at
+/// critical depth for its time-`n` flow, and the node momentum fluxes (spec 4.3). Every pass
+/// of a step starts from that state, so a pressure re-solve reuses the first pass's values.
+#[derive(Debug, Default)]
+struct TimeN {
+    a_crit: Vec<Option<f64>>,
+    node_flux: Option<Vec<Option<f64>>>,
+}
+
 /// Advances `state` by `dt` seconds with point inflows `sources` (m³/s per volume).
 ///
 /// A conduit's pressure term is `g Ā (η_to − η_from)`, with `Ā` the mean flow area over the
@@ -1320,10 +1329,22 @@ pub fn step(
     opts: &StepOptions,
 ) -> Result<StepReport, SolveError> {
     if opts.swmm_momentum || net.conduits.is_empty() {
-        return step_once(net, state, sources, dt, opts, None, None).map(|(r, _)| r);
+        return step_once(
+            net,
+            state,
+            sources,
+            dt,
+            opts,
+            None,
+            None,
+            &mut TimeN::default(),
+        )
+        .map(|(r, _)| r);
     }
     let start = state.clone();
-    let (mut rep, mut used) = step_once(net, state, sources, dt, opts, None, None)?;
+    // What every pass computes from the time-n state alone, computed in the first.
+    let mut time_n = TimeN::default();
+    let (mut rep, mut used) = step_once(net, state, sources, dt, opts, None, None, &mut time_n)?;
     for _ in 0..MAX_PRESSURE_RESOLVES {
         let theta = opts.theta;
         let levels: Vec<f64> = state
@@ -1346,6 +1367,7 @@ pub fn step(
             opts,
             Some(&levels),
             Some(&state.eta),
+            &mut time_n,
         )?;
         *state = next;
         let mut work = rep.work;
@@ -1383,6 +1405,7 @@ fn pressure_areas_moved(net: &Network, used: &[Option<f64>], levels: &[f64]) -> 
 /// One solve of the step, with the conduits' pressure areas at `pressure_levels` (the time-`n`
 /// levels when `None`). Also returns each conduit's pressure area, `None` for a conduit without
 /// a pressure term: dry at time `n`, or closed at the end of the step.
+#[allow(clippy::too_many_arguments)]
 fn step_once(
     net: &Network,
     state: &mut State,
@@ -1391,6 +1414,7 @@ fn step_once(
     opts: &StepOptions,
     pressure_levels: Option<&[f64]>,
     guess: Option<&[f64]>,
+    time_n: &mut TimeN,
 ) -> Result<(StepReport, Vec<Option<f64>>), SolveError> {
     let nv = net.volumes.len();
     let nc = net.conduits.len();
@@ -1449,15 +1473,25 @@ fn step_once(
     let mut cell_courant = vec![0.0_f64; nv];
     let mut new_conduit_area = vec![0.0; if opts.swmm_momentum { nc } else { 0 }];
     // Area at critical depth per conduit for its time-n flow, filled on first use.
-    let mut a_crit_cache: Vec<Option<f64>> = vec![None; nc];
-    let node_flux = if opts.conduit_advection == ConduitAdvection::Upwind
-        && opts.momentum == Momentum::Full
-        && !opts.swmm_momentum
-    {
-        conduit_node_flux(net, state, nv, g, &mut a_crit_cache)
-    } else {
-        Vec::new()
-    };
+    // Both depend only on the time-n state, which every pass of a step starts from, so the
+    // first pass computes them and a pressure re-solve reuses them (spec 4.2).
+    if time_n.a_crit.len() != nc {
+        time_n.a_crit = vec![None; nc];
+    }
+    if time_n.node_flux.is_none() {
+        time_n.node_flux = Some(
+            if opts.conduit_advection == ConduitAdvection::Upwind
+                && opts.momentum == Momentum::Full
+                && !opts.swmm_momentum
+            {
+                conduit_node_flux(net, state, nv, g, &mut time_n.a_crit)
+            } else {
+                Vec::new()
+            },
+        );
+    }
+    let node_flux = time_n.node_flux.as_deref().unwrap_or_default();
+    let a_crit_cache = &mut time_n.a_crit;
     for (j, k) in net.conduits.iter().enumerate() {
         let (eta_f, eta_t) = (level(k.from), level(k.to));
         let q = state.q[j];
@@ -1514,7 +1548,7 @@ fn step_once(
                 let speed = if q == 0.0 {
                     0.0
                 } else {
-                    q.abs() / area.max(critical_area(&mut a_crit_cache, j, &k.section, q, g))
+                    q.abs() / area.max(critical_area(a_crit_cache, j, &k.section, q, g))
                 };
                 max_courant = max_courant.max(speed * dt / k.length);
             }
@@ -1551,7 +1585,7 @@ fn step_once(
                     let mut end_area = |h: f64| {
                         let a = k.section.area(h.max(0.0));
                         if q * q * k.section.top_width(h.max(0.0)) >= g * a * a * a {
-                            critical_area(&mut a_crit_cache, j, &k.section, q, g)
+                            critical_area(a_crit_cache, j, &k.section, q, g)
                         } else {
                             a
                         }
@@ -1565,7 +1599,7 @@ fn step_once(
                             // node fed by no conduit, or a head boundary, passes this
                             // conduit's own `Q u` (spec 4.3).
                             let u_own = q.abs()
-                                / area.max(critical_area(&mut a_crit_cache, j, &k.section, q, g));
+                                / area.max(critical_area(a_crit_cache, j, &k.section, q, g));
                             let own = q.abs() * u_own;
                             let flux = |e: End| match e {
                                 End::Volume(i) => node_flux[i].unwrap_or(own),

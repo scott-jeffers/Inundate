@@ -1,0 +1,38 @@
+[TITLE]
+Steep triangular channel to a free outfall (EXTRAN conduit 1030), steady inflow
+
+[OPTIONS]
+FLOW_UNITS           CFS
+FLOW_ROUTING         DYNWAVE
+LINK_OFFSETS         DEPTH
+ALLOW_PONDING        NO
+START_DATE           01/01/2002
+START_TIME           00:00:00
+REPORT_START_DATE    01/01/2002
+REPORT_START_TIME    00:00:00
+END_DATE             01/01/2002
+END_TIME             03:00:00
+REPORT_STEP          00:00:30
+ROUTING_STEP         0:00:20
+INERTIAL_DAMPING     NONE
+NORMAL_FLOW_LIMITED  BOTH
+MIN_SURFAREA         12.557
+
+[JUNCTIONS]
+10309            101.6      9.4        0          0          0
+
+[OUTFALLS]
+10208            89.9       FREE                        NO
+
+[CONDUITS]
+1030             10309            10208            4500       0.016      0          0          0          0
+
+[XSECTIONS]
+1030             TRAPEZOIDAL  9                0          3          3          1
+
+[INFLOWS]
+10309            FLOW             ""               FLOW     1.0      1.0      122
+
+[REPORT]
+NODES ALL
+LINKS ALL

@@ -3,12 +3,15 @@
 //! ```text
 //! inundate run <network.json | model.inp> [--duration S] [--dt-max S] [--courant C]
 //!                             [--local-inertial] [--damped-advection] [--end-area-advection] [--wave-courant C] [--theta T]
-//!                             [--max-segment M|none] [--swmm5] [--out results.csv]
+//!                             [--max-segment M|none] [--swmm5] [--beyond-routing-step] [--out results.csv]
 //! inundate couple <coupling.json> [--dt-max S] [--courant C] [--local-inertial]
 //!                             [--damped-advection] [--end-area-advection] [--wave-courant C] [--theta T] [--out results.csv]
 //! inundate run <model.inp> --save-at T --save-state snapshot.txt [options]
 //! inundate bench <model.inp> --state snapshot.txt (--steps N | --for S) [--out final-state.txt] [--bottoms bottoms.txt] [options]
 //! ```
+//!
+//! A `.inp` model's steps are at most its `ROUTING_STEP`, as in EPA SWMM. `--beyond-routing-step`
+//! lifts that cap, so that `--dt-max` and the Courant limit alone set the step (spec 4.4).
 //!
 //! `--save-at T --save-state F` stops a `.inp` run at the first report time at or after `T`
 //! seconds and writes the state there, exactly. `bench` loads such a state, takes `N` steps (or
@@ -36,7 +39,7 @@ use inundate_io::{
 use std::process::ExitCode;
 
 const USAGE: &str = "usage: inundate run <network.json | model.inp> [--duration S] \
-[--dt-max S] [--courant C] [--local-inertial] [--damped-advection] [--end-area-advection] [--wave-courant C] [--theta T] [--max-segment M|none] [--swmm5] [--out results.csv]\n       inundate couple <coupling.json> \
+[--dt-max S] [--courant C] [--local-inertial] [--damped-advection] [--end-area-advection] [--wave-courant C] [--theta T] [--max-segment M|none] [--swmm5] [--beyond-routing-step] [--out results.csv]\n       inundate couple <coupling.json> \
 [--dt-max S] [--courant C] [--local-inertial] [--damped-advection] [--end-area-advection] [--wave-courant C] [--theta T] [--out results.csv]\n       inundate run <model.inp> --save-at T --save-state snapshot.txt [options]\n       inundate bench <model.inp> --state snapshot.txt (--steps N | --for S) [--out final-state.txt] [--bottoms bottoms.txt] [options]";
 
 struct Args {
@@ -50,6 +53,8 @@ struct Args {
     network: String,
     duration: Option<f64>,
     dt_max: f64,
+    /// A `.inp` model's steps may exceed its `ROUTING_STEP` (spec 4.4).
+    beyond_routing_step: bool,
     courant: f64,
     local_inertial: bool,
     swmm5: bool,
@@ -81,6 +86,7 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
         network,
         duration: None,
         dt_max: 10.0,
+        beyond_routing_step: false,
         courant: 0.9,
         local_inertial: false,
         swmm5: false,
@@ -101,6 +107,7 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
         match flag.as_str() {
             "--duration" => a.duration = Some(num(it.next(), "--duration")?),
             "--dt-max" => a.dt_max = num(it.next(), "--dt-max")?,
+            "--beyond-routing-step" => a.beyond_routing_step = true,
             "--courant" => a.courant = num(it.next(), "--courant")?,
             "--local-inertial" => a.local_inertial = true,
             "--damped-advection" => a.damped = true,
@@ -226,7 +233,13 @@ fn run_inp(a: &Args) -> Result<(), String> {
     }
     im.options.theta = a.theta;
     im.options.conduit_advection = conduit_advection(a);
-    let dt_max = a.dt_max.min(im.routing_step_s);
+    // A `.inp` model's ROUTING_STEP caps the step, as in EPA SWMM, unless the run asks to go
+    // beyond it; then `--dt-max` and the Courant limit alone set it (spec 4.4).
+    let dt_max = if a.beyond_routing_step {
+        a.dt_max
+    } else {
+        a.dt_max.min(im.routing_step_s)
+    };
     if a.bench {
         return bench_inp(a, &mut im, dt_max);
     }

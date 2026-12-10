@@ -1000,3 +1000,125 @@ fn upwinded_conduit_advection_keeps_a_near_critical_chain_steady() {
     let (lo, hi, _) = run(ConduitAdvection::EndAreas);
     assert!(hi - lo > 0.1, "end areas: Q/Q_in from {lo} to {hi}");
 }
+
+/// Depth along a circular pipe of diameter `d` carrying `q` steadily, pressurized at its
+/// downstream end (`head` above the outlet invert) and free upstream: the semi-analytic
+/// reference of `surcharged_reach_meets_a_free_surface_profile`. Downstream of the point
+/// where the grade line meets the crown the pipe is full and the grade line falls at the
+/// full-pipe friction slope; upstream of it the free-surface (M1) profile
+/// `dy/dx = (S₀ − S_f) / (1 − Fr²)` is integrated by fourth-order Runge–Kutta in 1 cm steps,
+/// from the crown. `s` is the distance upstream of the outlet. Geometry is the circle's own,
+/// independent of `Section`.
+fn mixed_flow_depth(d: f64, n: f64, s0: f64, q: f64, head: f64, s: f64) -> f64 {
+    let g = 9.81;
+    let geom = |y: f64| {
+        let th = 2.0 * (1.0 - 2.0 * y / d).acos();
+        let a = d * d / 8.0 * (th - th.sin());
+        (a, d * th / 2.0, d * (th / 2.0).sin())
+    };
+    let a_full = std::f64::consts::PI * d * d / 4.0;
+    let sf_full = (q * n / (a_full * (d / 4.0).powf(2.0 / 3.0))).powi(2);
+    let s_crown = (head - d) / (s0 - sf_full);
+    if s <= s_crown {
+        return head - (s0 - sf_full) * s;
+    }
+    let slope = |y: f64| {
+        let (a, p, t) = geom(y);
+        let sf = (q * n / (a * (a / p).powf(2.0 / 3.0))).powi(2);
+        -(s0 - sf) / (1.0 - q * q * t / (g * a * a * a))
+    };
+    let (mut y, mut x) = (d - 1e-9, s_crown);
+    while x < s - 1e-12 {
+        let h = (s - x).min(0.01);
+        let k1 = slope(y);
+        let k2 = slope(y + 0.5 * h * k1);
+        let k3 = slope(y + 0.5 * h * k2);
+        let k4 = slope(y + h * k3);
+        y += h / 6.0 * (k1 + 2.0 * k2 + 2.0 * k3 + k4);
+        x += h;
+    }
+    y
+}
+
+#[test]
+fn surcharged_reach_meets_a_free_surface_profile() {
+    // 2 km of 1.0 m pipe at slope 0.001, n = 0.013, carrying 0.6 m³/s to an outlet held 1.5 m
+    // above its invert. The full-pipe friction slope is 6.26e-4, so the grade line meets the
+    // crown 1337.8 m upstream of the outlet, and an M1 profile rises from there to the inlet
+    // (docs/results/stage1b-surcharge-transition.md). 80 segments of 25 m.
+    let (d, n, s0, qin, head, total, nseg) = (1.0, 0.013, 0.001, 0.6, 1.5, 2000.0, 80);
+    let len = total / f64::from(nseg);
+    let nseg = nseg as usize;
+    let inverts: Vec<f64> = (0..nseg).map(|i| 10.0 - s0 * len * i as f64).collect();
+    let conduits: Vec<Conduit> = (0..nseg)
+        .map(|i| Conduit {
+            from: End::Volume(i),
+            to: if i == nseg - 1 {
+                End::Head(10.0 - s0 * total + head)
+            } else {
+                End::Volume(i + 1)
+            },
+            section: Section::circular(d),
+            length: len,
+            n,
+            z_from: inverts[i],
+            z_to: inverts[i] - s0 * len,
+            flap_gate: false,
+            closed: false,
+        })
+        .collect();
+    let volumes: Vec<VolumeFn> = (0..nseg)
+        .map(|i| {
+            let mut att = vec![(inverts[i], d, len)];
+            if i > 0 {
+                att.push((inverts[i], d, len));
+            }
+            junction(inverts[i], 1.167, &att)
+        })
+        .collect();
+    let net = Network {
+        volumes,
+        conduits,
+        structures: Vec::new(),
+        faces: Vec::new(),
+    };
+    let mut src = vec![0.0; nseg];
+    src[0] = qin;
+    let mut s = State {
+        eta: inverts.iter().map(|z| z + 0.8).collect(),
+        q: vec![0.0; nseg],
+        face_area: Vec::new(),
+        conduit_area: Vec::new(),
+    };
+    // Steady (levels changing by under 1e-10 m per 50 s) after about 580 calls. The run goes
+    // on to 1400: at call 1325 the nested Newton iteration used to stall at the edge of its
+    // tolerance in the pressurized reach (spec 5.2.1, the inner fraction).
+    for _ in 0..1400 {
+        advance(&net, &mut s, &src, 50.0, 5.0, 0.9, &StepOptions::default()).expect("advances");
+    }
+    let (mut free, mut full) = (0.0_f64, 0.0_f64);
+    for i in 0..nseg {
+        let x = total - len * i as f64;
+        let err = (s.eta[i] - inverts[i] - mixed_flow_depth(d, n, s0, qin, head, x)).abs();
+        if s.eta[i] - inverts[i] > d {
+            full = full.max(err);
+        } else {
+            free = free.max(err);
+        }
+    }
+    // Measured 0.82 mm on the free surface (worst at the inlet; first order in the segment
+    // length: 2.93 mm at 100 m, 1.32 mm at 50 m) and 0.0005 mm in the pressurized reach.
+    assert!(
+        free < 0.9e-3,
+        "free-surface depth error {:.3} mm",
+        1000.0 * free
+    );
+    assert!(
+        full < 1e-6,
+        "pressurized head error {:.4} mm",
+        1000.0 * full
+    );
+    for q in &s.q {
+        assert!((q - qin).abs() < 1e-8, "flow {q}");
+    }
+}

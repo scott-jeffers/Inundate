@@ -110,6 +110,14 @@ impl std::error::Error for SolveError {}
 /// Smallest absolute tolerance on any volume's residual, m³ (for volumes with no plan area).
 pub const ATOL_FLOOR: f64 = 1e-15;
 
+/// The inner iteration stops at this fraction of the tolerance, so that its solution passes
+/// the outer test with a margin. The inner residual (`P` less the tangent of `Q`) and the
+/// outer one (`V`) are rounded differently. With the full tolerance on both, an inner solution
+/// at the edge of its test failed the outer test by a few parts in 10⁵, and the next inner
+/// iteration, starting there, accepted it again without a step: the outer iteration stalled
+/// until its limit (a pipe surcharging under a free-surface reach, spec 5.2.1).
+const INNER_FRACTION: f64 = 0.5;
+
 /// How far above its bed each volume's inner iteration starts, m.
 const START_ABOVE_BED: f64 = 1e-6;
 
@@ -342,7 +350,7 @@ pub fn solve(
             {
                 stats.inner_monotone = false;
             }
-            if max_abs(&ratio) <= 1.0 {
+            if max_abs(&ratio) <= INNER_FRACTION {
                 break;
             }
             if steps == opts.max_inner {

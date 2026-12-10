@@ -1,5 +1,6 @@
 #!/bin/bash
-# Fast test loop: speed, accuracy and robustness of an Inundate build in about 30 s.
+# Fast test loop: speed, accuracy and robustness of an Inundate build in under a minute.
+# Speed is the best of REPEAT runs per case (default 3).
 # usage: scripts/fastloop/fastloop.sh BIN LABEL [extra inundate flags...]
 #   FASTLOOP_DIR (default ~/fastloop) holds model.inp, cases.txt, the snapshots, ref/ and log.csv.
 # cases.txt: one case per line: NAME SNAPSHOT SPAN_S   (lines starting with # are skipped)
@@ -22,12 +23,17 @@ while read -r name snap span; do
   if [[ -n "${FASTLOOP_REF:-}" ]]; then
     "$BIN" bench "$D/model.inp" --state "$D/$snap" --for "$span" --courant 0.225 --dt-max 0.5 --out "$D/ref/$name.tight" > /dev/null 2>&1
   fi
-  msg=$("$BIN" bench "$D/model.inp" --state "$D/$snap" --for "$span" "$@" --out "$out" 2>&1 | grep -E "inundate bench|failed|error" | tail -1)
+  # Best of REPEAT runs (default 3): timing noise on a shared machine is about 10 %.
+  sps=0; msg=""
+  for ((r = 0; r < ${REPEAT:-3}; r++)); do
+    msg=$("$BIN" bench "$D/model.inp" --state "$D/$snap" --for "$span" "$@" --out "$out" 2>&1 | grep -E "inundate bench|failed|error" | tail -1)
+    [[ "$msg" != inundate\ bench* ]] && break
+    sps=$(python3 -c "print(max($sps, $(sed -E 's/.*, ([0-9.]+) simulated s per s.*/\1/' <<< "$msg")))")
+  done
   if [[ "$msg" != inundate\ bench* ]]; then
     printf "%-10s %9s %8s %6s  %-9s %12s %14s %9s\n" "$name" - - - - - - FAIL
     logline+=",$name:FAIL"; continue
   fi
-  sps=$(sed -E 's/.*, ([0-9.]+) simulated s per s.*/\1/' <<< "$msg")
   steps=$(sed -E 's/inundate bench: ([0-9]+) steps.*/\1/' <<< "$msg")
   if [[ -n "${FASTLOOP_REF:-}" ]]; then cp "$out" "$D/ref/$name.main"; echo "$sps" > "$D/ref/$name.speed"; fi
   base=$(cat "$D/ref/$name.speed" 2>/dev/null || echo "$sps")

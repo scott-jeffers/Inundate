@@ -1,6 +1,6 @@
 # Fast test loop
 
-`fastloop.sh` scores an Inundate build for speed, identical results and accuracy in about 15 seconds. It does not run whole storms. Each case starts from a saved state of a real network at a chosen moment and runs a short simulated span. Full storms against measured data (`scripts/bellinge/`) confirm a milestone; they are not part of the loop.
+`fastloop.sh` scores an Inundate build for speed, identical results and accuracy in under a minute (about 15 seconds per pass, best of three passes for timing). It does not run whole storms. Each case starts from a saved state of a real network at a chosen moment and runs a short simulated span. Full storms against measured data (`scripts/bellinge/`) confirm a milestone; they are not part of the loop.
 
 ```text
 case         sim s/s  speedup  steps  identical  vs main p99   vs tight p99    status
@@ -13,7 +13,7 @@ geometric-mean speed-up vs main: 1.39x
 The columns are:
 
 - **sim s/s:** simulated seconds per wall-clock second over the span. A change to the step size counts as a change in speed.
-- **speedup:** sim s/s over main's, from the references.
+- **speedup:** sim s/s over main's, from the references. Each case runs `REPEAT` times (default 3) and keeps the fastest, because timing on a shared machine varies by about 10 % from run to run.
 - **identical:** whether the final state is bit-identical to main's. A change meant not to alter results must show `yes` on every case.
 - **vs main p99, vs tight p99:** the 99th percentile over nodes of the level difference (m) from main's final state, and from a run of main with a quarter of the Courant number and steps of at most 0.5 s. A method change shows here how far it moves results and whether it moves them towards the converged answer. The percentile is used because a few surcharged manholes with small plan areas can jump by metres within seconds.
 - **status:** `FAIL` if the build could not run the span, a robustness failure.

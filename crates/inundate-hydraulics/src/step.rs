@@ -1352,7 +1352,11 @@ pub fn step(
             let area = k.section.area(h);
             let r = area / k.section.perimeter(h);
             let u = q / area;
-            max_courant = max_courant.max(u.abs() * dt / k.length);
+            // A film under `SD_FILM_DEPTH` carries no advection, so it sets no Courant limit
+            // (spec 4.3, 4.4): there `q / A` is unbounded as the depth goes to zero.
+            if h >= SD_FILM_DEPTH {
+                max_courant = max_courant.max(u.abs() * dt / k.length);
+            }
             let gamma = g * k.n * k.n * u.abs() / r.powf(4.0 / 3.0);
             let denom = 1.0 + dt * gamma;
             c[j] = g * area / (k.length * denom);
@@ -1363,7 +1367,7 @@ pub fn step(
                 } else {
                     1.0
                 };
-                if sigma > 0.0 && q != 0.0 {
+                if sigma > 0.0 && q != 0.0 && h >= SD_FILM_DEPTH {
                     // An end shallower than the flow's critical depth passes it at critical depth
                     // (a free overfall or inlet control): the momentum flux there is at most
                     // Q²/A_c. Without this floor, Q²/A grows without bound as an end's depth goes
@@ -1396,11 +1400,7 @@ pub fn step(
                                 End::Volume(i) => node_flux[i].unwrap_or(own),
                                 End::Head(_) => own,
                             };
-                            if h < SD_FILM_DEPTH {
-                                0.0
-                            } else {
-                                sigma * dt * (flux(k.to) - flux(k.from)) / k.length
-                            }
+                            sigma * dt * (flux(k.to) - flux(k.from)) / k.length
                         };
                     }
                 }
@@ -2392,8 +2392,10 @@ pub fn stable_dt(net: &Network, state: &State, opts: &StepOptions, courant: f64)
     }
     for (j, k) in net.conduits.iter().enumerate() {
         let (h_from, h_to) = (level(k.from) - k.z_from, level(k.to) - k.z_to);
-        let area = k.section.area(0.5 * (h_from.max(0.0) + h_to.max(0.0)));
-        if area > 0.0 && state.q[j] != 0.0 {
+        let h = 0.5 * (h_from.max(0.0) + h_to.max(0.0));
+        let area = k.section.area(h);
+        // As in `step`: a film carries no advection and sets no limit (spec 4.4).
+        if h >= SD_FILM_DEPTH && area > 0.0 && state.q[j] != 0.0 {
             dt = dt.min(courant * k.length * area / state.q[j].abs());
         }
     }

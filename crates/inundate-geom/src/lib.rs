@@ -588,6 +588,54 @@ impl Section {
         }
     }
 
+    /// The mean flow area over depths from `a` to `b`, m²: `(I(b) − I(a)) / (b − a)`, with
+    /// `I(h) = ∫₀ʰ A dy` the first moment of the wet area about the free surface (the
+    /// hydrostatic pressure force over `ρ g`). Above full depth `A` is the full area. With equal
+    /// depths, the area there. Spec 4.2: the conduit pressure term `g Ā Δη` is then the
+    /// difference of the hydrostatic forces, and conserves momentum across a jump.
+    #[must_use]
+    pub fn mean_area(&self, a: f64, b: f64) -> f64 {
+        let (lo, hi) = if a <= b {
+            (a.max(0.0), b.max(0.0))
+        } else {
+            (b.max(0.0), a.max(0.0))
+        };
+        let full = self.depth();
+        if hi - lo <= 1e-12 * full {
+            return self.area(0.5 * (lo + hi));
+        }
+        if let Self::Circular { d } = *self {
+            // Closed form: I(h) = A (h − r) + (2/3) (h (d − h))^{3/2}, the segment's moment
+            // about the chord plus `A (h − r)`; constant `A_full` above the crown. Short
+            // intervals by quadrature, where the difference would cancel.
+            if hi - lo > 1e-3 * d {
+                let moment = |h: f64| {
+                    let y = h.min(d);
+                    circle_area(d, y) * (y - 0.5 * d)
+                        + 2.0 / 3.0 * (y * (d - y)).max(0.0).powf(1.5)
+                        + circle_area(d, d) * (h - y)
+                };
+                return (moment(hi) - moment(lo)) / (hi - lo);
+            }
+        }
+        // Gauss–Legendre on each smooth piece: between the shape's knots, and above full depth.
+        let mut cuts = match self {
+            Self::Shaped(s) => s.knots(),
+            _ => vec![0.0, full],
+        };
+        cuts.retain(|&k| k > lo && k < hi);
+        let mut edges = vec![lo];
+        edges.extend(cuts);
+        edges.push(hi);
+        // Adaptive, for the square-root ends of circular arcs (a segment's width at its rim).
+        let tol = 1e-12 * self.area(full) * (hi - lo);
+        let total: f64 = edges
+            .windows(2)
+            .map(|w| adaptive_gauss8(&|h| self.area(h), w[0], w[1], tol, 40))
+            .sum();
+        total / (hi - lo)
+    }
+
     /// Wetted perimeter at depth `h`, m.
     #[must_use]
     pub fn perimeter(&self, h: f64) -> f64 {
@@ -757,6 +805,42 @@ pub fn circle_perimeter(d: f64, h: f64) -> f64 {
         PI * d
     } else {
         2.0 * d * (h / d).sqrt().asin()
+    }
+}
+
+/// `∫ f` over `[a, b]` by 8-point Gauss–Legendre (exact for polynomials of degree 15).
+fn gauss8(f: &impl Fn(f64) -> f64, a: f64, b: f64) -> f64 {
+    const X: [f64; 4] = [
+        0.183_434_642_495_649_8,
+        0.525_532_409_916_329,
+        0.796_666_477_413_626_7,
+        0.960_289_856_497_536_3,
+    ];
+    const W: [f64; 4] = [
+        0.362_683_783_378_362,
+        0.313_706_645_877_887_3,
+        0.222_381_034_453_374_5,
+        0.101_228_536_290_376_3,
+    ];
+    let (m, r) = (0.5 * (a + b), 0.5 * (b - a));
+    r * X
+        .iter()
+        .zip(W)
+        .map(|(&x, w)| w * (f(m - r * x) + f(m + r * x)))
+        .sum::<f64>()
+}
+
+/// `∫ f` over `[a, b]` by 8-point Gauss–Legendre, halving the interval until the two halves
+/// agree with the whole within `tol` or `depth` halvings are spent.
+fn adaptive_gauss8(f: &impl Fn(f64) -> f64, a: f64, b: f64, tol: f64, depth: u32) -> f64 {
+    let whole = gauss8(f, a, b);
+    let m = 0.5 * (a + b);
+    let (left, right) = (gauss8(f, a, m), gauss8(f, m, b));
+    if depth == 0 || (left + right - whole).abs() <= tol {
+        left + right
+    } else {
+        adaptive_gauss8(f, a, m, 0.5 * tol, depth - 1)
+            + adaptive_gauss8(f, m, b, 0.5 * tol, depth - 1)
     }
 }
 

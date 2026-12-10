@@ -1219,6 +1219,9 @@ pub struct StepReport {
     pub limited_links: usize,
     /// Times the step was solved again because a one-way link reversed (spec 6.1).
     pub one_way_resolves: usize,
+    /// Times the step was solved again to bring the conduits' pressure areas to the new
+    /// levels (spec 4.2).
+    pub pressure_resolves: usize,
 }
 
 /// Re-solves allowed per step when one-way links reverse or structures change regime
@@ -1229,7 +1232,20 @@ pub const MAX_ONE_WAY_RESOLVES: usize = 8;
 /// source's level, m (spec 6.1).
 const LEVEL_TOL: f64 = 1e-9;
 
+/// Re-solves allowed per step to bring the conduits' pressure areas to the new levels (spec 4.2).
+pub const MAX_PRESSURE_RESOLVES: usize = 8;
+
+/// A conduit's pressure area is close enough to the new levels when updating it would change
+/// it by at most this fraction of the section's full area (spec 4.2).
+const PRESSURE_TOL: f64 = 3e-3;
+
 /// Advances `state` by `dt` seconds with point inflows `sources` (m³/s per volume).
+///
+/// A conduit's pressure term is `g Ā (η_to − η_from)`, with `Ā` the mean flow area over the
+/// depths of its two ends at the `θ`-weighted levels of the step (spec 4.2), which are not
+/// known until it is solved. The step is solved with `Ā` at the time-`n` levels, then again
+/// with `Ā` at the levels found, until no conduit's `Ā` would change by more than
+/// `PRESSURE_TOL` of its full area, at most [`MAX_PRESSURE_RESOLVES`] times.
 ///
 /// # Errors
 ///
@@ -1242,6 +1258,65 @@ pub fn step(
     dt: f64,
     opts: &StepOptions,
 ) -> Result<StepReport, SolveError> {
+    if opts.swmm_momentum || net.conduits.is_empty() {
+        return step_once(net, state, sources, dt, opts, None).map(|(r, _)| r);
+    }
+    let start = state.clone();
+    let (mut rep, mut used) = step_once(net, state, sources, dt, opts, None)?;
+    for _ in 0..MAX_PRESSURE_RESOLVES {
+        let theta = opts.theta;
+        let levels: Vec<f64> = state
+            .eta
+            .iter()
+            .zip(&start.eta)
+            .map(|(&new, &old)| theta * new + (1.0 - theta) * old)
+            .collect();
+        if !pressure_areas_moved(net, &used, &levels) {
+            break;
+        }
+        let mut next = start.clone();
+        let (r, a) = step_once(net, &mut next, sources, dt, opts, Some(&levels))?;
+        *state = next;
+        rep = StepReport {
+            pressure_resolves: rep.pressure_resolves + 1,
+            one_way_resolves: rep.one_way_resolves + r.one_way_resolves,
+            ..r
+        };
+        used = a;
+    }
+    Ok(rep)
+}
+
+/// Whether any conduit's pressure area at `levels` differs from the one its step was solved
+/// with (`used`, `None` for conduits without a pressure term) by more than `PRESSURE_TOL` of
+/// its full area (spec 4.2).
+fn pressure_areas_moved(net: &Network, used: &[Option<f64>], levels: &[f64]) -> bool {
+    let at = |e: End| match e {
+        End::Volume(i) => levels[i],
+        End::Head(h) => h,
+    };
+    net.conduits.iter().zip(used).any(|(k, &old)| {
+        old.is_some_and(|old| {
+            let new = k.section.mean_area(
+                (at(k.from) - k.z_from).max(0.0),
+                (at(k.to) - k.z_to).max(0.0),
+            );
+            (new - old).abs() > PRESSURE_TOL * k.section.area(k.section.depth())
+        })
+    })
+}
+
+/// One solve of the step, with the conduits' pressure areas at `pressure_levels` (the time-`n`
+/// levels when `None`). Also returns each conduit's pressure area, `None` for a conduit without
+/// a pressure term: dry at time `n`, or closed at the end of the step.
+fn step_once(
+    net: &Network,
+    state: &mut State,
+    sources: &[f64],
+    dt: f64,
+    opts: &StepOptions,
+    pressure_levels: Option<&[f64]>,
+) -> Result<(StepReport, Vec<Option<f64>>), SolveError> {
     let nv = net.volumes.len();
     let nc = net.conduits.len();
     let nl = net.links();
@@ -1283,6 +1358,8 @@ pub fn step(
     let mut big_g = vec![0.0; nl];
     let mut c = vec![0.0; nl];
     let mut q_old: Vec<f64> = vec![0.0; nl];
+    // Each conduit's pressure area; `None` when dry at time `n` (default momentum only).
+    let mut pressure_area: Vec<Option<f64>> = vec![None; nc];
     // Implicitness per link: θ for conduits, 1 for structures (spec 6.1).
     let mut th = vec![theta; nl];
     let ends: Vec<(End, End)> = net
@@ -1359,7 +1436,20 @@ pub fn step(
             }
             let gamma = g * k.n * k.n * u.abs() / r.powf(4.0 / 3.0);
             let denom = 1.0 + dt * gamma;
-            c[j] = g * area / (k.length * denom);
+            // The pressure area: the mean flow area over the two ends' depths (spec 4.2).
+            let (p_from, p_to) = match pressure_levels {
+                Some(l) => {
+                    let at = |e: End| match e {
+                        End::Volume(i) => l[i],
+                        End::Head(hh) => hh,
+                    };
+                    (at(k.from) - k.z_from, at(k.to) - k.z_to)
+                }
+                None => (h_from, h_to),
+            };
+            let area_p = k.section.mean_area(p_from.max(0.0), p_to.max(0.0));
+            pressure_area[j] = Some(area_p);
+            c[j] = g * area_p / (k.length * denom);
             let mut adv = 0.0;
             if opts.momentum == Momentum::Full {
                 let sigma = if opts.conduit_damping {
@@ -1406,7 +1496,7 @@ pub fn step(
                 }
             }
             big_g[j] =
-                (q - adv - g * dt * (1.0 - theta) * area / k.length * (eta_t - eta_f)) / denom;
+                (q - adv - g * dt * (1.0 - theta) * area_p / k.length * (eta_t - eta_f)) / denom;
         }
         if let (Some(rule), true) = (opts.normal_flow_limit, swmm_subcritical) {
             // EPA SWMM 5's normal flow limit (spec 8), decided at time n against the dynamic
@@ -1648,15 +1738,22 @@ pub fn step(
     state.q = sol.q;
     state.face_area = new_face_area;
     state.conduit_area = new_conduit_area;
-    Ok(StepReport {
-        newton: sol.newton,
-        boundary_inflow: sol.boundary_inflow,
-        boundary_outflow: sol.boundary_outflow,
-        mass_error,
-        max_courant,
-        limited_links: sol.limited,
-        one_way_resolves: sol.resolves,
-    })
+    let used = (0..nc)
+        .map(|j| pressure_area[j].filter(|_| !sol.closed[j]))
+        .collect();
+    Ok((
+        StepReport {
+            newton: sol.newton,
+            boundary_inflow: sol.boundary_inflow,
+            boundary_outflow: sol.boundary_outflow,
+            mass_error,
+            max_courant,
+            limited_links: sol.limited,
+            one_way_resolves: sol.resolves,
+            pressure_resolves: 0,
+        },
+        used,
+    ))
 }
 
 /// The outcome of one solve of the step's water-level system.
@@ -1668,6 +1765,8 @@ struct Solved {
     newton: NewtonStats,
     limited: usize,
     resolves: usize,
+    /// Links closed in the final solve: by the user, or one-way links that reversed.
+    closed: Vec<bool>,
 }
 
 /// Limits explicit outflows, assembles and solves `V(η) + T η = b` for the given per-link
@@ -2237,6 +2336,7 @@ fn solve_links(
             newton,
             limited,
             resolves,
+            closed,
         });
     }
 }

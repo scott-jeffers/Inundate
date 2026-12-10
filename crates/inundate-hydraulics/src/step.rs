@@ -1557,6 +1557,13 @@ fn step_once(
             if k.section.area(h_up) <= 0.0 {
                 continue; // dry link: no flow, no conductance
             }
+            // Water crosses a conduit only over its higher end: while neither level reaches that
+            // end's invert, no water can leave by it, and the conduit carries no flow. Without
+            // this a rising pipe passed water out of its raised end to a lower node, driven by
+            // the level difference of its nodes (spec 4.2).
+            if eta_f.max(eta_t) <= k.z_from.max(k.z_to) {
+                continue;
+            }
             q_old[j] = q;
             let h = 0.5 * (h_from.max(0.0) + h_to.max(0.0));
             let area = k.section.area(h);

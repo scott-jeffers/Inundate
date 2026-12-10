@@ -1363,3 +1363,42 @@ fn a_dead_end_branch_takes_no_through_flow_momentum() {
         s.eta[1]
     );
 }
+
+/// A pipe that rises to a lip passes no water while no level reaches the lip (spec 4.2). A
+/// 10 m² basin holds water 1 m deep; a 0.6 m pipe, 30 m long, rises from the basin's floor
+/// to a lip 1.5 m up at an empty manhole whose floor is level with the basin's. As basin
+/// G72R83B on Bellinge, whose overflow pipe to G72UD11 has a 1.76 m outlet offset, and which
+/// once drained through it below the lip.
+#[test]
+fn a_rising_pipe_passes_nothing_below_its_lip() {
+    let net = Network {
+        volumes: vec![
+            VolumeFn::Prismatic(Prismatic::new(0.0, 10.0)),
+            VolumeFn::Prismatic(Prismatic::new(0.0, 1.0)),
+        ],
+        conduits: vec![Conduit {
+            from: End::Volume(0),
+            to: End::Volume(1),
+            section: Section::circular(0.6),
+            length: 30.0,
+            n: 0.013,
+            z_from: 0.0,
+            z_to: 1.5,
+            flap_gate: false,
+            closed: false,
+        }],
+        structures: Vec::new(),
+        faces: Vec::new(),
+    };
+    let mut s = State {
+        eta: vec![1.0, 0.0],
+        q: vec![0.0],
+        face_area: Vec::new(),
+        conduit_area: Vec::new(),
+    };
+    for _ in 0..600 {
+        step(&net, &mut s, &[0.0, 0.0], 1.0, &StepOptions::default()).expect("step");
+    }
+    assert!(s.eta[1] <= 1e-12, "manhole filled to {} m", s.eta[1]);
+    assert!((s.eta[0] - 1.0).abs() < 1e-12, "basin at {} m", s.eta[0]);
+}

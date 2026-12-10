@@ -1286,6 +1286,20 @@ pub const MAX_PRESSURE_RESOLVES: usize = 8;
 /// it by at most this fraction of the section's full area (spec 4.2).
 const PRESSURE_TOL: f64 = 3e-3;
 
+/// Manning friction as a rate, `g n² |u| / R^{4/3}`, 1/s (spec 4.1). A film so thin that
+/// `R^{4/3}` underflows to zero has infinite friction, which takes away its conductance and
+/// flow, the limit as `R → 0`; without this, a still film gave `0 / 0`.
+fn friction_rate(g: f64, n: f64, u: f64, r: f64) -> f64 {
+    let r43 = r.powf(4.0 / 3.0);
+    if n == 0.0 {
+        0.0
+    } else if r43 > 0.0 {
+        g * n * n * u.abs() / r43
+    } else {
+        f64::INFINITY
+    }
+}
+
 /// Advances `state` by `dt` seconds with point inflows `sources` (m³/s per volume).
 ///
 /// A conduit's pressure term is `g Ā (η_to − η_from)`, with `Ā` the mean flow area over the
@@ -1504,7 +1518,7 @@ fn step_once(
                 };
                 max_courant = max_courant.max(speed * dt / k.length);
             }
-            let gamma = g * k.n * k.n * u.abs() / r.powf(4.0 / 3.0);
+            let gamma = friction_rate(g, k.n, u, r);
             let denom = 1.0 + dt * gamma;
             // The pressure area: the mean flow area over the two ends' depths (spec 4.2).
             let (p_from, p_to) = match pressure_levels {
@@ -1635,7 +1649,7 @@ fn step_once(
         q_old[j] = q;
         let r = area / width;
         let u = velocity(f_idx);
-        let gamma = g * f.n * f.n * u.abs() / r.powf(4.0 / 3.0);
+        let gamma = friction_rate(g, f.n, u, r);
         let denom = 1.0 + dt * gamma;
         c[j] = g * area / (f.length * denom);
         // The explicit discharge before advection: Q^n, or A^n u^n with the velocity as state.

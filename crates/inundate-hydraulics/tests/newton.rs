@@ -97,8 +97,22 @@ fn random_mixed_networks_converge_monotonically() {
             .map(|f| f.bottom() + rng.range(0.01, 3.0))
             .collect();
         let b = rhs_for(&v, &e, &truth);
-        let mut eta: Vec<f64> = v.iter().map(|f| f.bottom() + rng.range(0.0, 2.0)).collect();
+        let start: Vec<f64> = v.iter().map(|f| f.bottom() + rng.range(0.0, 2.0)).collect();
+        // The default solver, which may finish in its plain-Newton phase (spec 5.2.1, step 2a).
+        let mut eta = start.clone();
         let stats = solve(&v, &e, &[], &b, &mut eta, &NewtonOptions::default())
+            .unwrap_or_else(|err| panic!("case {case}: {err}"));
+        assert!(
+            residual(&v, &e, &b, &eta) <= allowed(&b),
+            "case {case}: {stats:?}"
+        );
+        // The nested iteration alone, whose monotonicity is checked below.
+        let mut eta = start;
+        let nested = NewtonOptions {
+            plain_newton_steps: 0,
+            ..NewtonOptions::default()
+        };
+        let stats = solve(&v, &e, &[], &b, &mut eta, &nested)
             .unwrap_or_else(|err| panic!("case {case}: {err}"));
         assert!(
             residual(&v, &e, &b, &eta) <= allowed(&b),
@@ -339,4 +353,70 @@ fn trace_water_in_a_walled_group() {
             "trial {trial}: {total} vs {want}"
         );
     }
+}
+
+/// The plain-Newton phase (spec 5.2.1, step 2a) is a faster route to the same solution: from
+/// starts near the solution, where it should finish, and from dry or far starts, where it may
+/// hand over to the nested iteration, the levels agree with the nested iteration's.
+#[test]
+fn plain_newton_phase_agrees_with_the_nested_iteration() {
+    let mut rng = Rng::new(31);
+    let kinds: [fn(&mut Rng) -> VolumeFn; 3] = [manhole, pipe, cell];
+    let nested = NewtonOptions {
+        plain_newton_steps: 0,
+        ..NewtonOptions::default()
+    };
+    let (mut fewer, mut cases, mut plain_total, mut nested_total) = (0, 0, 0, 0);
+    for case in 0..300 {
+        let n = 2 + rng.index(40);
+        let (v, e) = network(&mut rng, n, &kinds);
+        let truth: Vec<f64> = v.iter().map(|f| f.bottom() + rng.range(0.0, 3.0)).collect();
+        let b = rhs_for(&v, &e, &truth);
+        // A third of the starts are near the solution (as in a re-solve), the rest anywhere
+        // from below the bed to 2 m above it.
+        let start: Vec<f64> = if case % 3 == 0 {
+            truth.iter().map(|x| x + rng.range(-1e-3, 1e-3)).collect()
+        } else {
+            v.iter()
+                .map(|f| f.bottom() + rng.range(-0.5, 2.0))
+                .collect()
+        };
+        let mut a = start.clone();
+        let sa = solve(&v, &e, &[], &b, &mut a, &NewtonOptions::default())
+            .unwrap_or_else(|err| panic!("case {case}: {err}"));
+        let mut c = start;
+        let sc = solve(&v, &e, &[], &b, &mut c, &nested)
+            .unwrap_or_else(|err| panic!("case {case}: {err}"));
+        assert!(
+            residual(&v, &e, &b, &a) <= allowed(&b),
+            "case {case}: {sa:?}"
+        );
+        // Depths agree; a dry volume's level is any level at or below its bed.
+        for (i, f) in v.iter().enumerate() {
+            let (da, dc) = ((a[i] - f.bottom()).max(0.0), (c[i] - f.bottom()).max(0.0));
+            assert!(
+                (da - dc).abs() <= 1e-8,
+                "case {case}, volume {i}: {da} against {dc}"
+            );
+        }
+        if case % 3 == 0 {
+            plain_total += sa.linear_solves;
+            nested_total += sc.linear_solves;
+            cases += 1;
+            if sa.linear_solves < sc.linear_solves {
+                fewer += 1;
+            }
+        }
+    }
+    // From a start near the solution the phase pays off overall and in many cases (half of
+    // them when written). Where it fails it costs the steps it took before the nested
+    // iteration took over.
+    assert!(
+        plain_total < nested_total,
+        "near starts: {plain_total} linear solves against {nested_total}"
+    );
+    assert!(
+        3 * fewer >= cases,
+        "plain phase saved work in only {fewer} of {cases} near starts"
+    );
 }

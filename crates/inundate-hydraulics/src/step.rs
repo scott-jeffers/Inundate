@@ -29,7 +29,7 @@ pub enum End {
 }
 
 /// A conduit joining `from` to `to`. Positive flow runs from `from` to `to`.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Conduit {
     /// Upstream end (by convention, not necessarily higher).
     pub from: End,

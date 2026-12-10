@@ -87,7 +87,24 @@ fn random_shape(rng: &mut Rng) -> Shape {
         ShapeKind::BasketHandle,
         ShapeKind::SemiCircular,
     ];
-    let s = match rng.index(13) {
+    let s = match rng.index(14) {
+        12 => {
+            // CUSTOM: a random width polyline in relative depth, widening and narrowing,
+            // possibly starting above the invert or ending below the crown.
+            let n = 2 + rng.index(11);
+            let mut y = if rng.unit() < 0.3 {
+                rng.range(0.0, 0.5)
+            } else {
+                0.0
+            };
+            let mut pts = Vec::with_capacity(n);
+            for _ in 0..n {
+                pts.push((y, rng.range(0.0, 2.0)));
+                y += rng.range(0.01, 0.4);
+            }
+            pts[1].1 = pts[1].1.max(0.1); // some area
+            Shape::custom(h, &pts)
+        }
         0 => Shape::rect_triangular(h, w, rng.range(0.01, 1.0) * h),
         1 => Shape::rect_round(h.max(w), w, rng.range(0.5, 3.0) * w),
         2 => Shape::mod_basket(h.max(w), w, rng.range(0.5, 3.0) * w),

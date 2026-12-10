@@ -20,7 +20,7 @@ fn rising_limit(section: &Section) -> f64 {
     match *section {
         Section::Circular { d } => 0.9381 * d,
         Section::Trapezoid { depth, .. } => (1.0 - 1e-12) * depth,
-        Section::Shaped(s) => {
+        Section::Shaped(ref s) => {
             let d = s.depth();
             let factor = |h: f64| {
                 let a = s.area(h);

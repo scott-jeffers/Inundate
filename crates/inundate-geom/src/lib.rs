@@ -504,7 +504,7 @@ impl Circular {
 /// `RECT_OPEN`, `RECT_CLOSED` and `TRIANGULAR` (a trapezoid with no bottom), and every other
 /// closed or open SWMM shape as a [`Shape`]. Depth `h` is measured from the invert; every
 /// function clamps `h` to `[0, depth]`, so a full section behaves as closed.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Section {
     /// Circle of diameter `d`.
     Circular {
@@ -555,7 +555,7 @@ impl Section {
                     && right >= 0.0
                     && (bottom > 0.0 || left + right > 0.0)
             }
-            Self::Shaped(s) => s.depth() > 0.0 && s.full_area() > 0.0,
+            Self::Shaped(ref s) => s.depth() > 0.0 && s.full_area() > 0.0,
         }
     }
 
@@ -565,7 +565,7 @@ impl Section {
         match *self {
             Self::Circular { d } => d,
             Self::Trapezoid { depth, .. } => depth,
-            Self::Shaped(s) => s.depth(),
+            Self::Shaped(ref s) => s.depth(),
         }
     }
 
@@ -584,7 +584,7 @@ impl Section {
                 let h = h.clamp(0.0, depth);
                 h * (bottom + 0.5 * (left + right) * h)
             }
-            Self::Shaped(s) => s.area(h),
+            Self::Shaped(ref s) => s.area(h),
         }
     }
 
@@ -612,7 +612,7 @@ impl Section {
                 };
                 bottom + sides + lid
             }
-            Self::Shaped(s) => s.perimeter(h),
+            Self::Shaped(ref s) => s.perimeter(h),
         }
     }
 
@@ -640,7 +640,7 @@ impl Section {
                     bottom + (left + right) * h
                 }
             }
-            Self::Shaped(s) => s.top_width(h),
+            Self::Shaped(ref s) => s.top_width(h),
         }
     }
 
@@ -650,8 +650,10 @@ impl Section {
     pub fn volume_fn(&self, invert: f64, length: f64) -> VolumeFn {
         match *self {
             Self::Circular { d } => VolumeFn::Circular(Circular::new(invert, d, length)),
-            Self::Trapezoid { .. } => VolumeFn::Trapezoid(Trapezoid::new(invert, *self, length)),
-            Self::Shaped(s) => s.volume_fn(invert, length),
+            Self::Trapezoid { .. } => {
+                VolumeFn::Trapezoid(Trapezoid::new(invert, self.clone(), length))
+            }
+            Self::Shaped(ref s) => s.volume_fn(invert, length),
         }
     }
 }
@@ -660,7 +662,7 @@ impl Section {
 /// split: `p` is the running maximum of the top width times length, which is the top width
 /// itself below full (it only widens) and the full top width above; `q = p − V'` is zero below
 /// full and the full top width (times length) above.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Trapezoid {
     /// Invert level, m.
     pub invert: f64,

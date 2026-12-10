@@ -11,3 +11,6 @@ __pycache__/
 !Cargo.lock
 *.rpt
 .DS_Store
+
+# Lean build output and fetched packages (Mathlib).
+.lake/

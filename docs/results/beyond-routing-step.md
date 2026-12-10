@@ -106,8 +106,8 @@ The junction fix removed most of the step dependence the first study found. On E
 | E7 | 4 s | −0.854 | 0.156 m |
 | E7 | 30 s | −0.815 | 0.154 m |
 
-The one place the step matters against a sensor is G80F66Y on E3: its peak error is −0.14 m at 1 s and −0.27 m at both 4 s and 30 s. That is a step dependence the 4 s default already has, not one the longer cap adds.
+The one sensor whose score depends on the step is G80F66Y on E3. Its peak error is −0.14 m at 1 s and −0.27 m at both 4 s and 30 s. That is not a better peak at 1 s. Between 10.6 h and 11.4 h the sensor rises smoothly from 1.63 m to 2.08 m. Inundate stays near 1.84 to 1.94 m and oscillates by up to 0.2 m from one minute to the next: the standard deviation of its one-minute changes is 0.049 m at 1 s and 0.020 m at 4 s and 30 s. EPA SWMM, at 0.005 m, is smooth. The 1 s "peak" of 2.06 m is one of those spikes. G80F66Y is a 4.95 m² storage with two 5 m transverse weirs to G80F66X and a 0.2 m pipe back, a stiff, partly submerged structure. The oscillation is a defect to study on its own, and it is larger at the shorter step.
 
 ### Conclusion
 
-On three events, a 30 s cap gives the same accuracy as the 4 s routing step, against both the 1 s reference and the sensors, and saves 7 to 18 % of the wall time. Making it the default for `.inp` decks is a change to spec 4.4 and to EPA SWMM's meaning of `ROUTING_STEP`, so it is left to the owner. The larger open question is the step dependence both caps share, such as G80F66Y on E3.
+On three events, a 30 s cap gives the same accuracy as the 4 s routing step, against both the 1 s reference and the sensors, and saves 7 to 18 % of the wall time. Making it the default for `.inp` decks is a change to spec 4.4 and to EPA SWMM's meaning of `ROUTING_STEP`, so it is left to the owner. The larger open question is the oscillation at G80F66Y, which neither cap causes.

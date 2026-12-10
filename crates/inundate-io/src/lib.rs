@@ -1321,9 +1321,97 @@ pub fn results_csv(model: &Model, state: &State, t: f64) -> String {
     s
 }
 
+/// A state as text, exactly: the time, then each vector of [`State`] by name, one value per
+/// line as the hexadecimal bits of the `f64`. [`read_state`] reads it back bit for bit, so a
+/// snapshot replays the same steps on any machine.
+#[must_use]
+pub fn write_state(t: f64, state: &State) -> String {
+    let mut s = format!("inundate-state 1\nt {:016x}\n", t.to_bits());
+    for (name, v) in [
+        ("eta", &state.eta),
+        ("q", &state.q),
+        ("face_area", &state.face_area),
+        ("conduit_area", &state.conduit_area),
+    ] {
+        let _ = writeln!(s, "{name} {}", v.len());
+        for x in v {
+            let _ = writeln!(s, "{:016x}", x.to_bits());
+        }
+    }
+    s
+}
+
+/// Reads what [`write_state`] wrote: the time and the state.
+///
+/// # Errors
+///
+/// A message naming the first line that is not as `write_state` writes it.
+pub fn read_state(text: &str) -> Result<(f64, State), String> {
+    let mut lines = text.lines();
+    if lines.next() != Some("inundate-state 1") {
+        return Err("not an inundate state file (version 1)".into());
+    }
+    let bits = |l: Option<&str>| -> Result<f64, String> {
+        let l = l.ok_or("state file ends early")?;
+        u64::from_str_radix(l.trim(), 16)
+            .map(f64::from_bits)
+            .map_err(|e| format!("state value {l}: {e}"))
+    };
+    let t = bits(lines.next().and_then(|l| l.strip_prefix("t ")))?;
+    let mut vecs: Vec<Vec<f64>> = Vec::new();
+    for name in ["eta", "q", "face_area", "conduit_area"] {
+        let head = lines.next().ok_or("state file ends early")?;
+        let n: usize = head
+            .strip_prefix(name)
+            .and_then(|r| r.trim().parse().ok())
+            .ok_or_else(|| format!("expected `{name} <count>`, found `{head}`"))?;
+        vecs.push(
+            (0..n)
+                .map(|_| bits(lines.next()))
+                .collect::<Result<_, _>>()?,
+        );
+    }
+    let conduit_area = vecs.pop().unwrap_or_default();
+    let face_area = vecs.pop().unwrap_or_default();
+    let q = vecs.pop().unwrap_or_default();
+    let eta = vecs.pop().unwrap_or_default();
+    Ok((
+        t,
+        State {
+            eta,
+            q,
+            face_area,
+            conduit_area,
+        },
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A state written by `write_state` reads back bit for bit, signed zeros, subnormals and
+    /// infinities included, and a damaged file is refused.
+    #[test]
+    fn state_files_round_trip_exactly() {
+        let state = State {
+            eta: vec![1.0, -0.0, f64::MIN_POSITIVE / 2.0, 1e300],
+            q: vec![0.1 + 0.2, f64::INFINITY],
+            face_area: Vec::new(),
+            conduit_area: vec![3.5],
+        };
+        let t = 23_400.000_000_1;
+        let (t2, back) = read_state(&write_state(t, &state)).expect("reads back");
+        assert_eq!(t.to_bits(), t2.to_bits());
+        let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits(&back.eta), bits(&state.eta));
+        assert_eq!(bits(&back.q), bits(&state.q));
+        assert!(back.face_area.is_empty());
+        assert_eq!(bits(&back.conduit_area), bits(&state.conduit_area));
+        let text = write_state(t, &state);
+        assert!(read_state(&text[..text.len() - 20]).is_err());
+        assert!(read_state("something else").is_err());
+    }
 
     /// An orifice's and a weir's law at a setting (spec 6.2): fully open as read, partly open
     /// as EPA SWMM's `orifice_setSetting` and `weir_getFlow` give it, closed at 0.

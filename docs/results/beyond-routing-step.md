@@ -57,3 +57,57 @@ E6 is the event where both engines score badly (`docs/results/bellinge-step-cost
 ## Conclusion
 
 On this network, the routing-step cap buys no accuracy that the reference can see, and a 30 s cap saves a quarter to a third of the steps. The default stays as it is until a third event confirms this, and until the step dependence below is understood. The 4 s runs themselves differ from the 1 s reference by up to 0.23 m in peak depth at 1 % of nodes on E3, and at a few nodes they surcharge or drain at different times, or not at all. That is a separate finding, which needs its own study: on Bellinge, Inundate's results depend on the step at 4 s.
+
+## After the junction fix: three events (main f5b2a0f)
+
+The study was repeated on main after PR 69 (`node-flux-share.md`), with a third event, E7 (2021-08-09), as the conclusion above asked. Same settings: Courant number 0.9, caps of 4 s (default), 30 s (`--beyond-routing-step --dt-max 30`) and 1 s (`--dt-max 1`) as the reference.
+
+### Steps and time
+
+Wall times compare only within a batch. E6 4 s and 30 s ran together (2 at once); E3 and E7 ran 4 at once.
+
+| Event | Cap | Steps | Courant-limited | Wall time |
+| :--- | ---: | ---: | ---: | ---: |
+| E6 | 4 s | 30,359 | 7,825 | 300 s |
+| E6 | 30 s | 19,429 | 19,417 | 245 s |
+| E3 | 4 s | 31,382 | 11,532 | 370 s |
+| E3 | 30 s | 23,561 | 23,559 | 343 s |
+| E7 | 4 s | 36,254 | 10,754 | 379 s |
+| E7 | 30 s | 24,912 | 24,904 | 342 s |
+
+The 30 s cap saves 18 % of the wall time on E6, 7 % on E3 and 10 % on E7.
+
+### Accuracy against the 1 s reference
+
+99th percentile over nodes, after the 4-hour warm-up, as above:
+
+| Event | Cap | Largest difference | Peak difference | RMS difference |
+| :--- | ---: | ---: | ---: | ---: |
+| E6 | 4 s | 0.21 m | 0.028 m | 0.045 m |
+| E6 | 30 s | 0.23 m | 0.029 m | 0.040 m |
+| E3 | 4 s | 0.55 m | 0.114 m | 0.063 m |
+| E3 | 30 s | 0.52 m | 0.127 m | 0.058 m |
+| E7 | 4 s | 0.38 m | 0.097 m | 0.044 m |
+| E7 | 30 s | 0.41 m | 0.095 m | 0.048 m |
+
+The junction fix removed most of the step dependence the first study found. On E6 the largest difference from the 1 s run fell from 2.58 m (G72F111) to 0.75 m, and the 99th percentile from 0.33 m to 0.21 m at 4 s. At every event, 30 s and 4 s are equally far from the reference.
+
+### Against the sensors
+
+| Event | Cap | Median level NSE | Median |peak error| |
+| :--- | ---: | ---: | ---: |
+| E3 | 1 s | 0.775 | 0.141 m |
+| E3 | 4 s | 0.775 | 0.213 m |
+| E3 | 30 s | 0.775 | 0.213 m |
+| E6 | 1 s | −2.065 | 0.610 m |
+| E6 | 4 s | −2.019 | 0.613 m |
+| E6 | 30 s | −2.014 | 0.614 m |
+| E7 | 1 s | −0.880 | 0.157 m |
+| E7 | 4 s | −0.854 | 0.156 m |
+| E7 | 30 s | −0.815 | 0.154 m |
+
+The one place the step matters against a sensor is G80F66Y on E3: its peak error is −0.14 m at 1 s and −0.27 m at both 4 s and 30 s. That is a step dependence the 4 s default already has, not one the longer cap adds.
+
+### Conclusion
+
+On three events, a 30 s cap gives the same accuracy as the 4 s routing step, against both the 1 s reference and the sensors, and saves 7 to 18 % of the wall time. Making it the default for `.inp` decks is a change to spec 4.4 and to EPA SWMM's meaning of `ROUTING_STEP`, so it is left to the owner. The larger open question is the step dependence both caps share, such as G80F66Y on E3.

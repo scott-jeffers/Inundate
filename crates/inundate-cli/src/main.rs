@@ -6,7 +6,15 @@
 //!                             [--max-segment M|none] [--swmm5] [--out results.csv]
 //! inundate couple <coupling.json> [--dt-max S] [--courant C] [--local-inertial]
 //!                             [--damped-advection] [--end-area-advection] [--wave-courant C] [--theta T] [--out results.csv]
+//! inundate run <model.inp> --save-at T --save-state snapshot.txt [options]
+//! inundate bench <model.inp> --state snapshot.txt --steps N [--out final-state.txt] [options]
 //! ```
+//!
+//! `--save-at T --save-state F` stops a `.inp` run at the first report time at or after `T`
+//! seconds and writes the state there, exactly. `bench` loads such a state, takes `N` steps from
+//! it as `run` would, and prints the wall-clock time per step: a step-cost benchmark that
+//! takes seconds instead of a whole storm. Its `--out` writes the final state, so two builds
+//! can be checked for identical results by comparing those files.
 //!
 //! `--max-segment` (default 150 m) splits longer conduits into equal segments (spec 3.1);
 //! `--max-segment none` keeps one link per conduit, SWMM's layout. `--swmm5` is the SWMM 5
@@ -21,16 +29,23 @@
 
 use inundate_hydraulics::step::{ConduitAdvection, FaceAdvection, Momentum, StepOptions};
 use inundate_io::coupled::{parse_coupling, simulate_coupled};
-use inundate_io::inp::{parse_inp, simulate_inp};
-use inundate_io::{DEFAULT_MAX_SEGMENT_M, parse_network_with, results_csv, simulate};
+use inundate_io::inp::{InpModel, Span, parse_inp, simulate_inp, simulate_inp_span};
+use inundate_io::{
+    DEFAULT_MAX_SEGMENT_M, parse_network_with, read_state, results_csv, simulate, write_state,
+};
 use std::process::ExitCode;
 
 const USAGE: &str = "usage: inundate run <network.json | model.inp> [--duration S] \
 [--dt-max S] [--courant C] [--local-inertial] [--damped-advection] [--end-area-advection] [--wave-courant C] [--theta T] [--max-segment M|none] [--swmm5] [--out results.csv]\n       inundate couple <coupling.json> \
-[--dt-max S] [--courant C] [--local-inertial] [--damped-advection] [--end-area-advection] [--wave-courant C] [--theta T] [--out results.csv]";
+[--dt-max S] [--courant C] [--local-inertial] [--damped-advection] [--end-area-advection] [--wave-courant C] [--theta T] [--out results.csv]\n       inundate run <model.inp> --save-at T --save-state snapshot.txt [options]\n       inundate bench <model.inp> --state snapshot.txt --steps N [--out final-state.txt] [options]";
 
 struct Args {
     coupled: bool,
+    bench: bool,
+    save_at: Option<f64>,
+    save_state: Option<String>,
+    state: Option<String>,
+    steps: Option<usize>,
     network: String,
     duration: Option<f64>,
     dt_max: f64,
@@ -46,14 +61,20 @@ struct Args {
 }
 
 fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
-    let coupled = match it.next().as_deref() {
-        Some("run") => false,
-        Some("couple") => true,
+    let (coupled, bench) = match it.next().as_deref() {
+        Some("run") => (false, false),
+        Some("couple") => (true, false),
+        Some("bench") => (false, true),
         _ => return Err(USAGE.into()),
     };
     let network = it.next().ok_or(USAGE)?;
     let mut a = Args {
         coupled,
+        bench,
+        save_at: None,
+        save_state: None,
+        state: None,
+        steps: None,
         network,
         duration: None,
         dt_max: 10.0,
@@ -95,6 +116,19 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
                 };
             }
             "--out" => a.out = Some(it.next().ok_or("--out needs a path")?),
+            "--save-at" => a.save_at = Some(num(it.next(), "--save-at")?),
+            "--save-state" => a.save_state = Some(it.next().ok_or("--save-state needs a path")?),
+            "--state" => a.state = Some(it.next().ok_or("--state needs a path")?),
+            "--steps" => {
+                let v = num(it.next(), "--steps")?;
+                if !(v >= 1.0 && v.fract() == 0.0) {
+                    return Err("--steps needs a whole number of at least 1".into());
+                }
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                {
+                    a.steps = Some(v as usize);
+                }
+            }
             other => return Err(format!("unknown option {other}\n{USAGE}")),
         }
     }
@@ -181,8 +215,25 @@ fn run_inp(a: &Args) -> Result<(), String> {
     }
     im.options.theta = a.theta;
     im.options.conduit_advection = conduit_advection(a);
-    let mut state = im.model.initial_state();
     let dt_max = a.dt_max.min(im.routing_step_s);
+    if a.bench {
+        return bench_inp(a, &mut im, dt_max);
+    }
+    let mut state = im.model.initial_state();
+    if a.save_at.is_some() != a.save_state.is_some() {
+        return Err("--save-at and --save-state go together".into());
+    }
+    if let (Some(at), Some(path)) = (a.save_at, &a.save_state) {
+        let span = Span {
+            save_at: Some(at),
+            ..Span::default()
+        };
+        let (_, sum, t) = simulate_inp_span(&mut im, &mut state, dt_max, a.courant, &span)
+            .map_err(|e| e.to_string())?;
+        std::fs::write(path, write_state(t, &state)).map_err(|e| format!("{path}: {e}"))?;
+        eprintln!("inundate: state at t = {t} s ({} steps) written to {path}", sum.steps);
+        return Ok(());
+    }
     let (csv, sum) =
         simulate_inp(&mut im, &mut state, dt_max, a.courant).map_err(|e| e.to_string())?;
     eprintln!(
@@ -193,6 +244,40 @@ inflow {:.6} m³, outflow (outfalls and flooding) {:.6} m³",
     match &a.out {
         Some(p) => std::fs::write(p, csv).map_err(|e| format!("{p}: {e}"))?,
         None => print!("{csv}"),
+    }
+    Ok(())
+}
+
+/// `bench`: `N` steps from a saved state, timed.
+fn bench_inp(a: &Args, im: &mut InpModel, dt_max: f64) -> Result<(), String> {
+    let path = a.state.as_ref().ok_or("bench needs --state")?;
+    let steps = a.steps.ok_or("bench needs --steps")?;
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+    let (t0, mut state) = read_state(&text)?;
+    let fresh = im.model.initial_state();
+    if state.eta.len() != fresh.eta.len() || state.q.len() != fresh.q.len() {
+        return Err(format!("{path}: the state does not fit this model"));
+    }
+    let span = Span {
+        start: t0,
+        max_steps: Some(steps),
+        save_at: None,
+    };
+    let clock = std::time::Instant::now();
+    let (_, sum, t) =
+        simulate_inp_span(im, &mut state, dt_max, a.courant, &span).map_err(|e| e.to_string())?;
+    let secs = clock.elapsed().as_secs_f64();
+    #[allow(clippy::cast_precision_loss)]
+    let per_step = secs / sum.steps.max(1) as f64;
+    eprintln!(
+        "inundate bench: {} steps from t = {t0} s to {t} s in {secs:.3} s ({:.3} ms per step); \
+total |mass error| {:.3e} m³",
+        sum.steps,
+        per_step * 1e3,
+        sum.mass_error
+    );
+    if let Some(p) = &a.out {
+        std::fs::write(p, write_state(t, &state)).map_err(|e| format!("{p}: {e}"))?;
     }
     Ok(())
 }
@@ -209,6 +294,9 @@ fn run(a: &Args) -> Result<(), String> {
         .is_some_and(|e| e.eq_ignore_ascii_case("inp"))
     {
         return run_inp(a);
+    }
+    if a.bench || a.save_state.is_some() {
+        return Err("bench and --save-state apply to a .inp model".into());
     }
     if a.swmm5 {
         return Err("--swmm5 applies to a .inp model".into());

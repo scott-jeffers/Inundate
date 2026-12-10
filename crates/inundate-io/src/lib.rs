@@ -1469,3 +1469,64 @@ mod tests {
         ));
     }
 }
+
+/// A state as text, exactly: the time, then each vector of [`State`] by name, one value per
+/// line as the hexadecimal bits of the `f64`. [`read_state`] reads it back bit for bit, so a
+/// snapshot replays the same steps on any machine.
+#[must_use]
+pub fn write_state(t: f64, state: &State) -> String {
+    let mut s = format!("inundate-state 1\nt {:016x}\n", t.to_bits());
+    for (name, v) in [
+        ("eta", &state.eta),
+        ("q", &state.q),
+        ("face_area", &state.face_area),
+        ("conduit_area", &state.conduit_area),
+    ] {
+        let _ = writeln!(s, "{name} {}", v.len());
+        for x in v {
+            let _ = writeln!(s, "{:016x}", x.to_bits());
+        }
+    }
+    s
+}
+
+/// Reads what [`write_state`] wrote: the time and the state.
+///
+/// # Errors
+///
+/// A message naming the first line that is not as `write_state` writes it.
+pub fn read_state(text: &str) -> Result<(f64, State), String> {
+    let mut lines = text.lines();
+    if lines.next() != Some("inundate-state 1") {
+        return Err("not an inundate state file (version 1)".into());
+    }
+    let bits = |l: Option<&str>| -> Result<f64, String> {
+        let l = l.ok_or("state file ends early")?;
+        u64::from_str_radix(l.trim(), 16)
+            .map(f64::from_bits)
+            .map_err(|e| format!("state value {l}: {e}"))
+    };
+    let t = bits(lines.next().and_then(|l| l.strip_prefix("t ")))?;
+    let mut vecs: Vec<Vec<f64>> = Vec::new();
+    for name in ["eta", "q", "face_area", "conduit_area"] {
+        let head = lines.next().ok_or("state file ends early")?;
+        let n: usize = head
+            .strip_prefix(name)
+            .and_then(|r| r.trim().parse().ok())
+            .ok_or_else(|| format!("expected `{name} <count>`, found `{head}`"))?;
+        vecs.push((0..n).map(|_| bits(lines.next())).collect::<Result<_, _>>()?);
+    }
+    let conduit_area = vecs.pop().unwrap_or_default();
+    let face_area = vecs.pop().unwrap_or_default();
+    let q = vecs.pop().unwrap_or_default();
+    let eta = vecs.pop().unwrap_or_default();
+    Ok((
+        t,
+        State {
+            eta,
+            q,
+            face_area,
+            conduit_area,
+        },
+    ))
+}

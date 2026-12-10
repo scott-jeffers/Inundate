@@ -1644,6 +1644,38 @@ pub fn simulate_inp(
     dt_max: f64,
     courant: f64,
 ) -> Result<(String, InpSummary), ModelError> {
+    simulate_inp_span(im, state, dt_max, courant, &Span::default())
+        .map(|(csv, sum, _)| (csv, sum))
+}
+
+/// Where [`simulate_inp_span`] starts and stops.
+#[derive(Debug, Clone, Default)]
+pub struct Span {
+    /// Simulation time to start from, s: `state` is the state at that time.
+    pub start: f64,
+    /// Stop after this many steps (a step-cost benchmark), if given.
+    pub max_steps: Option<usize>,
+    /// Stop at the first report time at or after this, returning the state there.
+    pub save_at: Option<f64>,
+}
+
+/// [`simulate_inp`] over part of the period, for snapshots and step-cost benchmarks: from
+/// `span.start` (with `state` the state at that time) to the end of the period, or to
+/// `span.max_steps` steps, or to the first report time at or after `span.save_at`, whichever
+/// comes first. Returns the report rows written, the summary, and the time it stopped at.
+/// Control rules start afresh at `span.start`: rule timers (`TIMEOPEN`, `TIMECLOSED`) count
+/// from there, so a run from a snapshot is a replay of the state, not of the rules' history.
+///
+/// # Errors
+///
+/// As [`simulate_inp`].
+pub fn simulate_inp_span(
+    im: &mut InpModel,
+    state: &mut State,
+    dt_max: f64,
+    courant: f64,
+    span: &Span,
+) -> Result<(String, InpSummary, f64), ModelError> {
     let mut sum = InpSummary {
         steps: 0,
         courant_limited: 0,
@@ -1653,8 +1685,11 @@ pub fn simulate_inp(
     };
     let mut csv = String::from("t,element_id,element_type,h,Q\n");
     let opts = im.options;
-    let (mut t, mut k) = (0.0, 1_u32);
-    while t < im.duration_s - 1e-9 {
+    let mut t = span.start;
+    // The first report time after the start.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let mut k = (span.start / im.report_step_s + 1e-9).floor() as u32 + 1;
+    while t < im.duration_s - 1e-9 && span.max_steps.is_none_or(|m| sum.steps < m) {
         let next = (f64::from(k) * im.report_step_s).min(im.duration_s);
         im.model.update_outfalls(state, opts.g);
         let limit = stable_dt(&im.model.net, state, &opts, courant);
@@ -1684,9 +1719,12 @@ pub fn simulate_inp(
             im.model.update_outfalls(state, opts.g);
             csv.push_str(&im.rows(state, t));
             k += 1;
+            if span.save_at.is_some_and(|s| t >= s - 1e-9) {
+                break;
+            }
         }
     }
-    Ok((csv, sum))
+    Ok((csv, sum, t))
 }
 
 #[cfg(test)]

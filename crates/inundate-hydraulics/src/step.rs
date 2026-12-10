@@ -1235,6 +1235,40 @@ pub struct StepReport {
     /// Times the step was solved again to bring the conduits' pressure areas to the new
     /// levels (spec 4.2).
     pub pressure_resolves: usize,
+    /// Solver work over every water-level solve of the step, re-solves included.
+    pub work: SolverWork,
+}
+
+/// Solver work, summed over water-level solves: a deterministic measure of a step's cost,
+/// free of the timing noise of a shared machine (`inundate bench`, `scripts/fastloop`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SolverWork {
+    /// Water-level solves (nested Newton calls).
+    pub solves: usize,
+    /// Outer iterations.
+    pub outer: usize,
+    /// Linear solves (inner Newton steps).
+    pub linear_solves: usize,
+    /// Conjugate-gradient iterations.
+    pub cg_iterations: usize,
+}
+
+impl SolverWork {
+    /// Adds one water-level solve's statistics.
+    pub fn add(&mut self, s: &NewtonStats) {
+        self.solves += 1;
+        self.outer += s.outer;
+        self.linear_solves += s.linear_solves;
+        self.cg_iterations += s.cg_iterations;
+    }
+
+    /// Adds another total.
+    pub fn add_work(&mut self, w: &SolverWork) {
+        self.solves += w.solves;
+        self.outer += w.outer;
+        self.linear_solves += w.linear_solves;
+        self.cg_iterations += w.cg_iterations;
+    }
 }
 
 /// Re-solves allowed per step when one-way links reverse or structures change regime
@@ -1290,7 +1324,10 @@ pub fn step(
         let mut next = start.clone();
         let (r, a) = step_once(net, &mut next, sources, dt, opts, Some(&levels))?;
         *state = next;
+        let mut work = rep.work;
+        work.add_work(&r.work);
         rep = StepReport {
+            work,
             pressure_resolves: rep.pressure_resolves + 1,
             one_way_resolves: rep.one_way_resolves + r.one_way_resolves,
             ..r
@@ -1763,6 +1800,7 @@ fn step_once(
             limited_links: sol.limited,
             one_way_resolves: sol.resolves,
             pressure_resolves: 0,
+            work: sol.work,
         },
         used,
     ))
@@ -1775,6 +1813,7 @@ struct Solved {
     boundary_inflow: f64,
     boundary_outflow: f64,
     newton: NewtonStats,
+    work: SolverWork,
     limited: usize,
     resolves: usize,
     /// Links closed in the final solve: by the user, or one-way links that reversed.
@@ -1809,6 +1848,7 @@ fn solve_links(
     // Regime changes need no budget: each link only moves forward through Tangent → Free →
     // Free on the chord → Secant, so they end after at most three per link.
     let mut resolves = 0;
+    let mut work = SolverWork::default();
     let mut closings = 0;
     let vol_ends = |j: usize| match ends[j] {
         (End::Volume(f), End::Volume(t)) => Some((f, t)),
@@ -2123,6 +2163,7 @@ fn solve_links(
             &augmented
         };
         let newton = solve(volumes, &edges, &anchors, &b, &mut eta, &opts.newton)?;
+        work.add(&newton);
 
         // New flows, and the volume exchanged with boundaries.
         let mut q_new = vec![0.0; nl];
@@ -2346,6 +2387,7 @@ fn solve_links(
             boundary_inflow,
             boundary_outflow,
             newton,
+            work,
             limited,
             resolves,
             closed,

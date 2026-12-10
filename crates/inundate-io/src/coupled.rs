@@ -9,7 +9,7 @@
 
 use super::{ModelError, RawNetwork, build_model};
 use inundate_hydraulics::step::{
-    End, Network, State, StepOptions, Structure, StructureKind, stable_dt, step,
+    End, Network, SolverWork, State, StepOptions, Structure, StructureKind, stable_dt, step,
 };
 use inundate_mesh::{Grid, build};
 use serde::Deserialize;
@@ -621,6 +621,8 @@ pub struct CoupledSummary {
     pub inflow: f64,
     /// Cumulative outflow through boundaries, m³.
     pub outflow: f64,
+    /// Solver work over all steps.
+    pub work: SolverWork,
 }
 
 impl CoupledModel {
@@ -798,6 +800,7 @@ pub fn simulate_coupled(
         mass_error: 0.0,
         inflow: 0.0,
         outflow: 0.0,
+        work: SolverWork::default(),
     };
     let opts = &StepOptions { g: cm.g, ..*opts };
     let surface_only = cm.nodes == 0 && cm.exchanges.is_empty();
@@ -844,6 +847,7 @@ pub fn simulate_coupled(
         sum.mass_error += r.mass_error.abs();
         sum.inflow += dt * sources.iter().sum::<f64>() + r.boundary_inflow + r.boundary_outflow;
         sum.outflow += r.boundary_outflow;
+        sum.work.add_work(&r.work);
         t += dt;
         if t >= next_out - 1e-9 {
             t = next_out;

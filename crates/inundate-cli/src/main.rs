@@ -7,7 +7,7 @@
 //! inundate couple <coupling.json> [--dt-max S] [--courant C] [--local-inertial]
 //!                             [--damped-advection] [--end-area-advection] [--wave-courant C] [--theta T] [--out results.csv]
 //! inundate run <model.inp> --save-at T --save-state snapshot.txt [options]
-//! inundate bench <model.inp> --state snapshot.txt (--steps N | --for S) [--out final-state.txt] [options]
+//! inundate bench <model.inp> --state snapshot.txt (--steps N | --for S) [--out final-state.txt] [--bottoms bottoms.txt] [options]
 //! ```
 //!
 //! `--save-at T --save-state F` stops a `.inp` run at the first report time at or after `T`
@@ -37,7 +37,7 @@ use std::process::ExitCode;
 
 const USAGE: &str = "usage: inundate run <network.json | model.inp> [--duration S] \
 [--dt-max S] [--courant C] [--local-inertial] [--damped-advection] [--end-area-advection] [--wave-courant C] [--theta T] [--max-segment M|none] [--swmm5] [--out results.csv]\n       inundate couple <coupling.json> \
-[--dt-max S] [--courant C] [--local-inertial] [--damped-advection] [--end-area-advection] [--wave-courant C] [--theta T] [--out results.csv]\n       inundate run <model.inp> --save-at T --save-state snapshot.txt [options]\n       inundate bench <model.inp> --state snapshot.txt (--steps N | --for S) [--out final-state.txt] [options]";
+[--dt-max S] [--courant C] [--local-inertial] [--damped-advection] [--end-area-advection] [--wave-courant C] [--theta T] [--out results.csv]\n       inundate run <model.inp> --save-at T --save-state snapshot.txt [options]\n       inundate bench <model.inp> --state snapshot.txt (--steps N | --for S) [--out final-state.txt] [--bottoms bottoms.txt] [options]";
 
 struct Args {
     coupled: bool,
@@ -59,6 +59,7 @@ struct Args {
     theta: f64,
     max_segment: Option<f64>,
     out: Option<String>,
+    bottoms: Option<String>,
 }
 
 fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
@@ -89,6 +90,7 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
         theta: 1.0,
         max_segment: Some(DEFAULT_MAX_SEGMENT_M),
         out: None,
+        bottoms: None,
     };
     let num = |v: Option<String>, flag: &str| -> Result<f64, String> {
         v.ok_or(format!("{flag} needs a value"))?
@@ -118,6 +120,7 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
                 };
             }
             "--out" => a.out = Some(it.next().ok_or("--out needs a path")?),
+            "--bottoms" => a.bottoms = Some(it.next().ok_or("--bottoms needs a path")?),
             "--save-at" => a.save_at = Some(num(it.next(), "--save-at")?),
             "--save-state" => a.save_state = Some(it.next().ok_or("--save-state needs a path")?),
             "--for" => a.span_s = Some(num(it.next(), "--for")?),
@@ -187,6 +190,11 @@ in {:.6} m³, out {:.6} m³, stored {:.6} m³ (network {:.6}, surface {:.6})",
         network + surface,
         network,
         surface
+    );
+    let w = sum.work;
+    eprintln!(
+        "inundate work: {} solves, {} outer, {} linear solves, {} cg iterations",
+        w.solves, w.outer, w.linear_solves, w.cg_iterations
     );
     match &a.out {
         Some(p) => std::fs::write(p, csv).map_err(|e| format!("{p}: {e}"))?,
@@ -272,6 +280,18 @@ fn bench_inp(a: &Args, im: &mut InpModel, dt_max: f64) -> Result<(), String> {
         end: a.span_s.map(|s| t0 + s),
         save_at: None,
     };
+    // Each volume's lowest level, one per line: an empty volume's level is any level at or below
+    // it, so comparisons of states use depths above these (scripts/fastloop).
+    if let Some(p) = &a.bottoms {
+        let txt: String = im
+            .model
+            .net
+            .volumes
+            .iter()
+            .map(|v| format!("{:?}\n", v.bottom()))
+            .collect();
+        std::fs::write(p, txt).map_err(|e| format!("{p}: {e}"))?;
+    }
     let clock = std::time::Instant::now();
     let (_, sum, t) =
         simulate_inp_span(im, &mut state, dt_max, a.courant, &span).map_err(|e| e.to_string())?;
@@ -285,6 +305,12 @@ fn bench_inp(a: &Args, im: &mut InpModel, dt_max: f64) -> Result<(), String> {
         per_step * 1e3,
         (t - t0) / secs,
         sum.mass_error
+    );
+    // Deterministic work counts: a change's effect on cost, free of timing noise.
+    let w = sum.work;
+    eprintln!(
+        "inundate bench work: {} solves, {} outer, {} linear solves, {} cg iterations",
+        w.solves, w.outer, w.linear_solves, w.cg_iterations
     );
     if let Some(p) = &a.out {
         std::fs::write(p, write_state(t, &state)).map_err(|e| format!("{p}: {e}"))?;

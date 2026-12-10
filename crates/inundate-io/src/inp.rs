@@ -22,8 +22,8 @@ use super::{
 };
 use inundate_geom::{AreaCurve, Section, Shape, ShapeKind};
 use inundate_hydraulics::step::{
-    End, NormalFlowLimit, Rating, RatingCurve, State, StepOptions, Structure, StructureKind, Weir,
-    stable_dt, step,
+    End, NormalFlowLimit, Rating, RatingCurve, SolverWork, State, StepOptions, Structure,
+    StructureKind, Weir, stable_dt, step,
 };
 use std::collections::HashMap;
 
@@ -1629,6 +1629,8 @@ pub struct InpSummary {
     pub inflow: f64,
     /// Total outflow at outfalls and by flooding, m³.
     pub outflow: f64,
+    /// Solver work over all steps.
+    pub work: SolverWork,
 }
 
 /// Runs a `.inp` model over its period with steps no longer than `dt_max` (and the Courant
@@ -1683,6 +1685,7 @@ pub fn simulate_inp_span(
         mass_error: 0.0,
         inflow: 0.0,
         outflow: 0.0,
+        work: SolverWork::default(),
     };
     let mut csv = String::from("t,element_id,element_type,h,Q\n");
     let opts = im.options;
@@ -1715,6 +1718,7 @@ pub fn simulate_inp_span(
         sum.mass_error += r.mass_error.abs();
         sum.inflow += dt * sources.iter().sum::<f64>();
         sum.outflow += r.boundary_outflow;
+        sum.work.add_work(&r.work);
         t += dt;
         if t >= next - 1e-9 {
             t = next;

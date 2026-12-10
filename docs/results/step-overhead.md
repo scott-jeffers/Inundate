@@ -48,6 +48,17 @@ On the profile, critical depth fell from 2.65 × 10⁹ to 1.32 × 10⁹ instruct
   - A12-011's summed mass error goes from 5.190e-10 to 5.194e-10 m³.
   - A12-012, near-dry, takes 2,197 steps instead of 2,206. Its `surface_empty` goes from 3.989e-4 to 3.917e-4 m³ (threshold 1.8 m³).
 
+## Whole storm
+
+E6 (2021-07-31, 30 hours), the Inundate-compatible deck, this branch and main run side by side:
+
+| Build | Steps | Wall time | Mass error, summed over steps |
+| :--- | ---: | ---: | ---: |
+| main `e77d413` | 30,534 | 465 s | 1.2e-7 m³ |
+| this branch (with PR 66) | 30,534 | 327 s | 1.8e-7 m³ |
+
+That is 1.42x faster. PR 66 alone gave 452 s against 470 s in the same kind of side-by-side run. EPA SWMM 5.2.4 takes 43 s on this storm (`docs/results/bellinge-step-cost.md`).
+
 ## What remains in a dry step
 
 The water-level solve, now about 60 % of the simulation, does 4 solves per step: two pressure passes (spec 4.2), each with a pass A and a pass B for free structures (spec 6.1). Each pass also recomputes everything that depends only on time `n`, such as the node fluxes, critical areas and friction. Computing those once per step would leave results identical. The larger levers are the two passes themselves, which are method decisions (`docs/results/bellinge-step-cost.md`).

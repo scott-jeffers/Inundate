@@ -885,3 +885,63 @@ fn transects_carry_steady_flow_at_normal_depth() {
         );
     }
 }
+
+/// Spec 3.3: a conduit of `N` barrels carrying `N` times the flow of one barrel stands at the
+/// depths of that one barrel: at normal depth upstream of a long free-surface reach, and at
+/// EPA SWMM's head under a surcharge (`barrels.inp`; `docs/results/inp-barrels.md`).
+#[test]
+fn barrels_carry_their_share_at_one_barrels_depth() {
+    use inundate_io::inp::simulate_inp;
+    let mut im = parse_inp(include_str!("swmm/barrels.inp"), Some(150.0)).expect("parses");
+    let mut state = im.model.initial_state();
+    let (csv, sum) = simulate_inp(&mut im, &mut state, 5.0, 0.9).expect("runs");
+    assert!(sum.mass_error < 1e-4, "{sum:?}");
+    let at = |text: &str, id: &str, col: usize| -> f64 {
+        text.lines()
+            .filter(|l| l.starts_with("21600,"))
+            .find_map(|l| {
+                let f: Vec<&str> = l.split(',').collect();
+                (f[1] == id).then(|| f[col].parse().expect("value"))
+            })
+            .expect("element")
+    };
+    let reference = include_str!("swmm/barrels.report.csv");
+    for (one, many, link, flow) in [
+        ("JB1", "JB3", "CB3", 60.0),
+        ("JC1", "JC2", "CC2", 12.0),
+        ("JP1", "JP2", "CP2", 20.0),
+    ] {
+        let (a, b) = (at(&csv, one, 3), at(&csv, many, 3));
+        assert!((a - b).abs() < 1e-9, "{one} {a} ft, {many} {b} ft");
+        assert!((at(&csv, link, 4) - flow).abs() < 1e-6 * flow, "{link}");
+    }
+    // Normal depth of one barrel, in feet, by bisection on Manning's formula at 0.1 %.
+    let normal = |q: f64, n: f64, area_perimeter: &dyn Fn(f64) -> (f64, f64)| -> f64 {
+        let (mut lo, mut hi) = (1e-6, 1.9);
+        for _ in 0..100 {
+            let mid = 0.5 * (lo + hi);
+            let (a, p) = area_perimeter(mid);
+            if 1.486 / n * a * (a / p).powf(2.0 / 3.0) * 0.001_f64.sqrt() < q {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    };
+    let box_normal = normal(20.0, 0.015, &|y| (5.0 * y, 5.0 + 2.0 * y));
+    let pipe_normal = normal(6.0, 0.013, &|y| {
+        let t = 2.0 * (1.0 - y).acos();
+        ((t - t.sin()) / 2.0, t)
+    });
+    for (id, yn) in [("JB1", box_normal), ("JC1", pipe_normal)] {
+        let h = at(&csv, id, 3);
+        assert!(
+            (h - yn).abs() < 0.01,
+            "{id}: {h} ft against normal depth {yn} ft"
+        );
+    }
+    // Full pipes: the friction head, which EPA SWMM's single conduit also resolves.
+    let (h, swmm) = (at(&csv, "JP1", 3), at(reference, "JP1", 3));
+    assert!((h - swmm).abs() < 0.01, "JP1: {h} ft, EPA SWMM {swmm} ft");
+}

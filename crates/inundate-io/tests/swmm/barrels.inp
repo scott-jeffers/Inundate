@@ -1,0 +1,65 @@
+[TITLE]
+;;Inundate: conduits of one barrel and of several, at steady inflows in proportion (tests/inp_swmm.rs)
+
+[OPTIONS]
+FLOW_UNITS           CFS
+FLOW_ROUTING         DYNWAVE
+LINK_OFFSETS         DEPTH
+START_DATE           01/01/2020
+START_TIME           00:00:00
+REPORT_START_DATE    01/01/2020
+REPORT_START_TIME    00:00:00
+END_DATE             01/01/2020
+END_TIME             06:00:00
+REPORT_STEP          00:30:00
+ROUTING_STEP         0:00:05
+VARIABLE_STEP        0
+INERTIAL_DAMPING     PARTIAL
+MIN_SURFAREA         12.566
+
+[REPORT]
+NODES ALL
+LINKS ALL
+
+[JUNCTIONS]
+;; free-surface pairs, 20,000 ft at 0.1 % so that the upstream ends reach normal depth:
+;; a 5 x 3 ft box and a 2 ft pipe, each once and as 3 or 2 barrels
+JB1 120 10 0 0 0
+JB3 120 10 0 0 0
+JC1 120 10 0 0 0
+JC2 120 10 0 0 0
+;; a surcharged pair: 2 ft pipes under a fixed outfall head 3 ft above their crowns
+JP1 101 20 0 0 0
+JP2 101 20 0 0 0
+
+[OUTFALLS]
+OB1 100 FREE NO
+OB3 100 FREE NO
+OC1 100 FREE NO
+OC2 100 FREE NO
+OP1 100 FIXED 105 NO
+OP2 100 FIXED 105 NO
+
+[CONDUITS]
+CB1 JB1 OB1 20000 0.015 0 0 0 0
+CB3 JB3 OB3 20000 0.015 0 0 0 0
+CC1 JC1 OC1 20000 0.013 0 0 0 0
+CC2 JC2 OC2 20000 0.013 0 0 0 0
+CP1 JP1 OP1 1000 0.013 0 0 0 0
+CP2 JP2 OP2 1000 0.013 0 0 0 0
+
+[XSECTIONS]
+CB1 RECT_CLOSED 3 5 0 0 1
+CB3 RECT_CLOSED 3 5 0 0 3
+CC1 CIRCULAR 2 0 0 0 1
+CC2 CIRCULAR 2 0 0 0 2
+CP1 CIRCULAR 2 0 0 0
+CP2 CIRCULAR 2 0 0 0 2
+
+[INFLOWS]
+JB1 FLOW "" FLOW 1.0 1.0 20
+JB3 FLOW "" FLOW 1.0 1.0 60
+JC1 FLOW "" FLOW 1.0 1.0 6
+JC2 FLOW "" FLOW 1.0 1.0 12
+JP1 FLOW "" FLOW 1.0 1.0 10
+JP2 FLOW "" FLOW 1.0 1.0 20

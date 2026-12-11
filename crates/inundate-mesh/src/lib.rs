@@ -71,6 +71,21 @@ impl Grid {
 /// If the grid is empty, `dx` is not positive, `sub` is zero, or the bed is not finite.
 #[must_use]
 pub fn build(grid: &Grid, bed: impl Fn(f64, f64) -> f64, n: f64) -> Network {
+    build_with_n(grid, bed, |_, _| n)
+}
+
+/// As [`build`], with Manning's n per cell, `n_cell(i, j)`: each face takes the mean of its
+/// two cells' values (spec 7).
+///
+/// # Panics
+///
+/// As [`build`].
+#[must_use]
+pub fn build_with_n(
+    grid: &Grid,
+    bed: impl Fn(f64, f64) -> f64,
+    n_cell: impl Fn(usize, usize) -> f64,
+) -> Network {
     assert!(
         grid.nx > 0 && grid.ny > 0 && grid.dx > 0.0 && grid.sub > 0,
         "empty grid"
@@ -110,6 +125,7 @@ pub fn build(grid: &Grid, bed: impl Fn(f64, f64) -> f64, n: f64) -> Network {
     for j in 0..grid.ny {
         for i in 0..grid.nx - 1 {
             let (c, e) = (grid.cell(i, j), grid.cell(i + 1, j));
+            let n = 0.5 * (n_cell(i, j) + n_cell(i + 1, j));
             // Pixels of the right column of c and the left column of e, row by row.
             let seg: Vec<(f64, f64)> = (0..m)
                 .map(|q| (z[c][q * m + m - 1].max(z[e][q * m]), s))
@@ -146,6 +162,7 @@ pub fn build(grid: &Grid, bed: impl Fn(f64, f64) -> f64, n: f64) -> Network {
     for j in 0..grid.ny - 1 {
         for i in 0..grid.nx {
             let (c, e) = (grid.cell(i, j), grid.cell(i, j + 1));
+            let n = 0.5 * (n_cell(i, j) + n_cell(i, j + 1));
             let seg: Vec<(f64, f64)> = (0..m)
                 .map(|p| (z[c][(m - 1) * m + p].max(z[e][p]), s))
                 .collect();

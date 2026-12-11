@@ -11,7 +11,7 @@ use super::{ModelError, RawNetwork, build_model};
 use inundate_hydraulics::step::{
     End, Network, SolverWork, State, StepOptions, Structure, StructureKind, stable_dt, step,
 };
-use inundate_mesh::{Grid, build};
+use inundate_mesh::{Grid, build_with_n};
 use serde::Deserialize;
 use std::fmt::Write as _;
 
@@ -26,8 +26,13 @@ struct RawCoupling {
     #[serde(default)]
     manholes: Vec<RawManhole>,
     /// The drainage network; absent for a surface-only model.
+    network: Option<RawNetwork>,
+    /// The drainage network from an EPA SWMM file instead, relative to the coupling file
+    /// (spec 7, surfaces from terrain).
+    network_inp: Option<String>,
+    /// Outflow points: each drains the cell holding it as sheet flow (spec 7).
     #[serde(default)]
-    network: RawNetwork,
+    outflows: Vec<RawOutflow>,
     duration_s: f64,
     output_interval_s: f64,
     /// Gravitational acceleration, m/s² (default: standard gravity).
@@ -42,7 +47,9 @@ struct RawSurface {
     y0: f64,
     y1: f64,
     cell_size: f64,
-    manning_n: f64,
+    /// Subgrid pixels per cell side (default 1).
+    sub: Option<usize>,
+    manning_n: RawManning,
     bed: RawBed,
     boundaries: RawBoundaries,
     #[allow(dead_code)]
@@ -79,6 +86,26 @@ enum RawBed {
     },
     /// A bed that varies along x only: `[x, z]` points, linear between them, held beyond.
     ProfileX { points: Vec<[f64; 2]> },
+    /// An ESRI ASCII grid, in metres, whose pixels are the subgrid's (spec 7).
+    AsciiGrid { path: String },
+}
+
+/// Manning's n: one value, or an ESRI ASCII grid of one value per cell (spec 7).
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum RawManning {
+    Value(f64),
+    Grid { ascii_grid: String },
+}
+
+/// An outflow point (spec 7): sheet flow `Q = w h^(5/3) √S / n` out of the cell holding it.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawOutflow {
+    x: f64,
+    y: f64,
+    width: f64,
+    slope: f64,
 }
 
 /// A bed level function built from [`RawBed`].
@@ -98,6 +125,7 @@ enum Bed {
         s: f64,
     },
     ProfileX(Vec<(f64, f64)>),
+    Raster(super::raster::AsciiGrid),
 }
 
 impl Bed {
@@ -117,6 +145,7 @@ impl Bed {
                 }
                 p[p.len() - 1].1
             }
+            Self::Raster(g) => g.at(x, y).unwrap_or(f64::NAN),
         }
     }
 }
@@ -188,7 +217,7 @@ pub struct CoupledModel {
     pub cell_bed: Vec<f64>,
     /// Each manhole: its id and the index of its exchange link.
     pub exchanges: Vec<(String, usize)>,
-    /// Link indices of the open-boundary outflows.
+    /// Link indices of the open-boundary outflows: outflow points, then normal-depth edges.
     pub boundary_links: Vec<usize>,
     /// Point inflow per volume, m³/s (nodes, then cells).
     pub sources: Vec<f64>,
@@ -219,10 +248,38 @@ pub struct CoupledModel {
 /// for anything outside what is modelled.
 #[allow(clippy::too_many_lines)]
 pub fn parse_coupling(json: &str) -> Result<CoupledModel, ModelError> {
+    parse_coupling_in(json, std::path::Path::new("."))
+}
+
+/// As [`parse_coupling`], with the files it names relative to `base`.
+///
+/// # Errors
+///
+/// As [`parse_coupling`], and [`ModelError::Parse`] for a file that cannot be read.
+#[allow(clippy::too_many_lines)]
+pub fn parse_coupling_in(json: &str, base: &std::path::Path) -> Result<CoupledModel, ModelError> {
     let raw: RawCoupling =
         serde_json::from_str(json).map_err(|e| ModelError::Parse(e.to_string()))?;
     let bad = |m: String| Err(ModelError::Unsupported(m));
-    let mut model = build_model(raw.network)?;
+    let read = |path: &str| {
+        std::fs::read_to_string(base.join(path))
+            .map_err(|e| ModelError::Parse(format!("{path}: {e}")))
+    };
+    let mut model = match &raw.network_inp {
+        None => build_model(raw.network.unwrap_or_default())?,
+        Some(path) => {
+            if raw.network.is_some() {
+                return bad("give network or network_inp, not both".into());
+            }
+            let im = super::inp::parse_inp(&read(path)?, Some(super::DEFAULT_MAX_SEGMENT_M))?;
+            if !im.controls.is_empty() || !im.model.pump_switches.is_empty() {
+                return bad(format!(
+                    "{path}: control rules and pump switches are not read in a coupled model yet"
+                ));
+            }
+            im.model
+        }
+    };
     let nodes = model.node_ids.len();
     let sf = &raw.surface;
     let dx = sf.cell_size;
@@ -234,7 +291,12 @@ pub fn parse_coupling(json: &str) -> Result<CoupledModel, ModelError> {
     #[allow(clippy::cast_precision_loss)]
     let fits = (sf.x0 + nx as f64 * dx - sf.x1).abs() < 1e-9 * dx
         && (sf.y0 + ny as f64 * dx - sf.y1).abs() < 1e-9 * dx;
-    if !(dx > 0.0 && nx > 1 && ny >= 1 && fits && sf.manning_n >= 0.0) {
+    let sub = sf.sub.unwrap_or(1);
+    let n_ok = match sf.manning_n {
+        RawManning::Value(n) => n >= 0.0,
+        RawManning::Grid { .. } => true,
+    };
+    if !(dx > 0.0 && nx > 1 && ny >= 1 && fits && n_ok && sub >= 1) {
         return bad(
             "surface: need a positive cell size that divides the extent, ≥ 2 cells \
                     along x, and Manning's n ≥ 0"
@@ -282,6 +344,26 @@ pub fn parse_coupling(json: &str) -> Result<CoupledModel, ModelError> {
             }
             Bed::ProfileX(p)
         }
+        RawBed::AsciiGrid { path } => {
+            let g = super::raster::AsciiGrid::parse(&read(path)?)?;
+            #[allow(clippy::cast_precision_loss)]
+            let pixel = dx / sub as f64;
+            let aligned = |a: f64| {
+                let k = a / pixel;
+                (k - k.round()).abs() < 1e-6
+            };
+            if (g.cellsize - pixel).abs() > 1e-9 * pixel
+                || !aligned(sf.x0 - g.x0)
+                || !aligned(sf.y0 - g.y0)
+            {
+                return bad(format!(
+                    "bed grid {path}: its pixels ({} m) must be the subgrid's ({pixel} m: the \
+                     cell size over sub) and align with the cells",
+                    g.cellsize
+                ));
+            }
+            Bed::Raster(g)
+        }
     };
     let bed = |x: f64, y: f64| bed_fn.at(x, y);
     let grid = Grid {
@@ -290,9 +372,55 @@ pub fn parse_coupling(json: &str) -> Result<CoupledModel, ModelError> {
         dx,
         nx,
         ny,
-        sub: 1,
+        sub,
     };
-    let surface = build(&grid, bed, sf.manning_n);
+    if let Bed::Raster(_) = bed_fn {
+        // Every pixel needs a bed: the grid must cover the surface, with data throughout.
+        #[allow(clippy::cast_precision_loss)]
+        let s = dx / sub as f64;
+        #[allow(clippy::cast_precision_loss)]
+        for q in 0..ny * sub {
+            for p in 0..nx * sub {
+                let (x, y) = (x0 + (p as f64 + 0.5) * s, y0 + (q as f64 + 0.5) * s);
+                if !bed(x, y).is_finite() {
+                    return bad(format!("bed grid: no data at ({x}, {y})"));
+                }
+            }
+        }
+    }
+    // Manning's n per cell.
+    let n_grid = match &sf.manning_n {
+        RawManning::Value(_) => None,
+        RawManning::Grid { ascii_grid } => {
+            let g = super::raster::AsciiGrid::parse(&read(ascii_grid)?)?;
+            let mut v = vec![0.0; nx * ny];
+            for j in 0..ny {
+                for i in 0..nx {
+                    let (x, y) = grid.centre(i, j);
+                    match g.at(x, y) {
+                        Some(n)
+                            if n > 0.0 && n.is_finite() && (g.cellsize - dx).abs() <= 1e-9 * dx =>
+                        {
+                            v[grid.cell(i, j)] = n;
+                        }
+                        _ => {
+                            return bad(format!(
+                                "Manning's n grid {ascii_grid}: needs a positive value per cell, \
+                                 with pixels the size of the cells, at ({x}, {y})"
+                            ));
+                        }
+                    }
+                }
+            }
+            Some(v)
+        }
+    };
+    let n_of = |i: usize, j: usize| match (&n_grid, &sf.manning_n) {
+        (Some(v), _) => v[grid.cell(i, j)],
+        (None, RawManning::Value(n)) => *n,
+        (None, RawManning::Grid { .. }) => unreachable!("read above"),
+    };
+    let surface = build_with_n(&grid, bed, n_of);
     let cell_bed: Vec<f64> = surface.volumes.iter().map(|v| v.bottom()).collect();
 
     // Combine: nodes, then cells. Surface faces join cells, offset by the node count.
@@ -350,12 +478,57 @@ pub fn parse_coupling(json: &str) -> Result<CoupledModel, ModelError> {
             .map_err(|e| ModelError::Unsupported(format!("manhole {}: {e}", m.id)))?;
         exchanges.push((m.id.clone(), net.conduits.len() + net.structures.len()));
         net.structures.push(st);
+        // A junction read from an EPA SWMM file loses water above its rim by a flooding
+        // overflow (spec 8). Joined to the surface, its water goes there instead.
+        for f in &mut net.structures {
+            if let (End::Volume(v), End::Head(h), StructureKind::Outlet { z_outlet, c, .. }) =
+                (f.from, f.to, &f.kind)
+                && v == node
+                && *c == super::inp::FLOOD_CONDUCTANCE
+                && h == z_outlet - 1.0
+            {
+                f.kind = StructureKind::Closed;
+            }
+        }
+    }
+
+    // Outflow points (spec 7): sheet flow out of the cell holding each point,
+    // Q = w h^(5/3) √S / n over the cell's lowest pixel, an outlet clipped and solved exactly.
+    let mut outflow_links = Vec::new();
+    for (k, o) in raw.outflows.iter().enumerate() {
+        let inside = o.x >= sf.x0 && o.x < sf.x1 && o.y >= sf.y0 && o.y < sf.y1;
+        if !(inside && o.width > 0.0 && o.slope > 0.0 && o.width.is_finite() && o.slope.is_finite())
+        {
+            return bad(format!(
+                "outflow {k}: needs a point on the surface, a positive width and a positive slope"
+            ));
+        }
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let (i, j) = (
+            ((o.x - sf.x0) / dx).floor() as usize,
+            ((o.y - sf.y0) / dx).floor() as usize,
+        );
+        let cell = grid.cell(i, j);
+        let z = cell_bed[cell];
+        let st = Structure {
+            from: End::Volume(nodes + cell),
+            to: End::Head(z - 1.0),
+            kind: StructureKind::Outlet {
+                z_outlet: z,
+                c: o.width * o.slope.sqrt() / n_of(i, j),
+                b: 5.0 / 3.0,
+            },
+        };
+        st.validate()
+            .map_err(|e| ModelError::Unsupported(format!("outflow {k}: {e}")))?;
+        outflow_links.push(net.conduits.len() + net.structures.len());
+        net.structures.push(st);
     }
 
     // Boundaries: walls need nothing (no face). A normal-depth edge drains each edge cell by
     // the Manning rating of uniform sheet flow, Q = dx h^(5/3) √S / n, with S the bed slope
     // across that edge and h the cell's depth (spec 7).
-    let mut boundary_links = Vec::new();
+    let mut boundary_links = outflow_links;
     let mut edge_inflow: Vec<(usize, f64)> = Vec::new();
     let mut boundary_face_along_x: Vec<bool> = Vec::new();
     let mut cell_hydrographs: Vec<CellHydrograph> = Vec::new();
@@ -458,7 +631,7 @@ pub fn parse_coupling(json: &str) -> Result<CoupledModel, ModelError> {
                         to: End::Head(z - 1.0),
                         kind: StructureKind::Outlet {
                             z_outlet: z,
-                            c: dx * slope.sqrt() / sf.manning_n,
+                            c: dx * slope.sqrt() / n_of(c % nx, c / nx),
                             b: 5.0 / 3.0,
                         },
                     };
@@ -514,7 +687,7 @@ pub fn parse_coupling(json: &str) -> Result<CoupledModel, ModelError> {
                         from,
                         to,
                         length: 0.5 * dx,
-                        n: sf.manning_n,
+                        n: n_of(c % nx, c / nx),
                         section,
                         prev,
                         next,
@@ -973,7 +1146,7 @@ mod surface_tests {
         assert_eq!(cm.nodes, 0);
         let mut st = cm.initial_state();
         let (csv, sum) =
-            simulate_coupled(&mut cm, &mut st, 10.0, 0.9, &StepOptions::default()).expect("runs");
+            simulate_coupled(&mut cm, &mut st, 1.0, 0.9, &StepOptions::default()).expect("runs");
         assert!(sum.mass_error < 1e-8, "{sum:?}");
         assert!(csv.starts_with(SURFACE_HEADER));
         for (c, &z) in cm.cell_bed.iter().enumerate() {
@@ -1083,9 +1256,237 @@ mod hydrograph_tests {
         );
         let mut st = cm.initial_state();
         let (_, sum) =
-            simulate_coupled(&mut cm, &mut st, 7.0, 0.9, &StepOptions::default()).expect("runs");
+            simulate_coupled(&mut cm, &mut st, 1.0, 0.9, &StepOptions::default()).expect("runs");
         // 60 s ramp to 2, 60 s at 2, 60 s ramp down: 60 + 120 + 60 = 240 m³.
         assert!((sum.inflow - 240.0).abs() < 1e-9, "{}", sum.inflow);
         assert!((cm.stored(&st).1 - 240.0).abs() < 1e-8);
+    }
+}
+
+#[cfg(test)]
+mod terrain_tests {
+    use super::*;
+
+    /// A fresh directory for one test's files.
+    fn dir(name: &str) -> std::path::PathBuf {
+        let d =
+            std::env::temp_dir().join(format!("inundate-terrain-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).expect("temp dir");
+        d
+    }
+
+    /// An ESRI ASCII grid of `f(x, y)` at pixel centres, rows from the north.
+    fn ascii(
+        nc: usize,
+        nr: usize,
+        x0: f64,
+        y0: f64,
+        s: f64,
+        f: impl Fn(f64, f64) -> f64,
+    ) -> String {
+        let mut t = format!(
+            "ncols {nc}\nnrows {nr}\nxllcorner {x0}\nyllcorner {y0}\ncellsize {s}\nNODATA_value -9999\n"
+        );
+        for r in (0..nr).rev() {
+            #[allow(clippy::cast_precision_loss)]
+            let row: Vec<String> = (0..nc)
+                .map(|c| {
+                    format!(
+                        "{:e}",
+                        f(x0 + (c as f64 + 0.5) * s, y0 + (r as f64 + 0.5) * s)
+                    )
+                })
+                .collect();
+            let _ = writeln!(t, "{}", row.join(" "));
+        }
+        t
+    }
+
+    /// A tilted yard with a manhole, its bed given by a formula or read from a grid.
+    fn yard(bed: &str, n: &str, extra: &str) -> String {
+        format!(
+            r#"{{
+          "surface": {{"x0": 0.0, "x1": 6.0, "y0": 0.0, "y1": 4.0, "cell_size": 1.0, "sub": 2,
+                      "manning_n": {n}, "bed": {bed}, "initial_level": 0.2,
+                      "boundaries": {{"left": "wall", "right": "wall", "top": "wall",
+                                      "bottom": "wall"}}}},
+          "manholes": [{{"id": "M1", "x": 3.0, "y": 2.0, "crest": 0.05, "perimeter": 1.884956,
+                        "area": 0.282743, "cw": 0.5, "co": 0.6}}],
+          {extra}
+          "duration_s": 600, "output_interval_s": 60
+        }}"#
+        )
+    }
+
+    const NETWORK: &str = r#""network": {"junctions": [{"id": "M1", "invert": -2.0, "max_depth": 2.05}],
+                  "outfalls": [{"id": "O1", "invert": -3.0, "type": "FREE"}],
+                  "conduits": [{"id": "P1", "from": "M1", "to": "O1", "length": 100.0,
+                                "D": 0.3, "n": 0.013}]},"#;
+
+    const PLANE: &str = r#"{"type": "plane", "z0": 0.1, "slope_x": 0.01, "slope_y": -0.005}"#;
+    fn plane(x: f64, y: f64) -> f64 {
+        0.1 - 0.01 * x + 0.005 * y
+    }
+
+    fn run(cm: &mut CoupledModel) -> (String, CoupledSummary) {
+        let mut s = cm.initial_state();
+        simulate_coupled(cm, &mut s, 5.0, 0.9, &StepOptions::default()).expect("runs")
+    }
+
+    /// A bed read from a grid of the formula's pixel values, and a Manning's n grid of one
+    /// value, build the same model as the formula and the value: the same run to round-off.
+    #[test]
+    fn grids_reproduce_the_formulas() {
+        let d = dir("same");
+        std::fs::write(d.join("bed.asc"), ascii(12, 8, 0.0, 0.0, 0.5, plane)).expect("write");
+        std::fs::write(d.join("n.asc"), ascii(6, 4, 0.0, 0.0, 1.0, |_, _| 0.03)).expect("write");
+        let mut a = parse_coupling(&yard(PLANE, "0.03", NETWORK)).expect("parses");
+        let grids = yard(
+            r#"{"type": "ascii_grid", "path": "bed.asc"}"#,
+            r#"{"ascii_grid": "n.asc"}"#,
+            NETWORK,
+        );
+        let mut b = parse_coupling_in(&grids, &d).expect("parses");
+        for (x, y) in a.cell_bed.iter().zip(&b.cell_bed) {
+            assert!((x - y).abs() < 1e-12, "{x} {y}");
+        }
+        let ((_, sa), (_, sb)) = (run(&mut a), run(&mut b));
+        assert_eq!(sa.steps, sb.steps);
+        assert!((sa.outflow - sb.outflow).abs() < 1e-9 * sa.outflow.abs().max(1.0));
+        let (va, vb) = (a.stored(&a.initial_state()), b.stored(&b.initial_state()));
+        assert!((va.1 - vb.1).abs() < 1e-9 && va.0 == vb.0);
+        assert!(sa.mass_error < 1e-9 && sb.mass_error < 1e-9);
+    }
+
+    /// Grids that do not fit the surface are refused rather than resampled.
+    #[test]
+    fn refuses_grids_that_do_not_fit() {
+        let d = dir("refuse");
+        let bed = r#"{"type": "ascii_grid", "path": "bed.asc"}"#;
+        let cases = [
+            ascii(12, 8, 0.0, 0.0, 1.0 / 3.0, plane), // pixels not the subgrid's
+            ascii(13, 9, 0.25, 0.25, 0.5, plane),     // not aligned with the cells
+            ascii(12, 8, 0.0, 0.0, 0.5, |x, y| {
+                if x > 5.0 && y < 1.0 { -9999.0 } else { 0.0 }
+            }),
+            ascii(11, 8, 0.0, 0.0, 0.5, plane), // does not cover the surface
+        ];
+        for (k, c) in cases.iter().enumerate() {
+            std::fs::write(d.join("bed.asc"), c).expect("write");
+            let r = parse_coupling_in(&yard(bed, "0.03", NETWORK), &d);
+            assert!(
+                matches!(r, Err(ModelError::Unsupported(_))),
+                "case {k}: {:?}",
+                r.err()
+            );
+        }
+        std::fs::write(d.join("n.asc"), ascii(12, 8, 0.0, 0.0, 0.5, |_, _| 0.03)).expect("write");
+        let r = parse_coupling_in(&yard(PLANE, r#"{"ascii_grid": "n.asc"}"#, NETWORK), &d);
+        assert!(
+            matches!(r, Err(ModelError::Unsupported(_))),
+            "{:?}",
+            r.err()
+        );
+        let r = parse_coupling_in(
+            &yard(PLANE, r#"{"ascii_grid": "missing.asc"}"#, NETWORK),
+            &d,
+        );
+        assert!(matches!(r, Err(ModelError::Parse(_))), "{:?}", r.err());
+    }
+
+    /// An outflow point drains a flat pond as sheet flow, A dh/dt = −c h^(5/3) with
+    /// c = w √S / n, whose solution is h = (h0^(−2/3) + 2ct / 3A)^(−3/2).
+    #[test]
+    fn outflow_point_drains_by_sheet_flow() {
+        let (w, s, n, h0, area) = (0.2_f64, 0.004_f64, 0.05_f64, 0.3_f64, 200.0_f64);
+        let json = format!(
+            r#"{{
+          "surface": {{"x0": 0.0, "x1": 20.0, "y0": 0.0, "y1": 10.0, "cell_size": 10.0,
+                      "manning_n": {n}, "bed": {{"type": "flat", "z": 1.0}},
+                      "initial_level": {},
+                      "boundaries": {{"left": "wall", "right": "wall", "top": "wall",
+                                      "bottom": "wall"}}}},
+          "outflows": [{{"x": 12.0, "y": 3.0, "width": {w}, "slope": {s}}}],
+          "duration_s": 3600, "output_interval_s": 3600
+        }}"#,
+            1.0 + h0
+        );
+        let mut cm = parse_coupling(&json).expect("parses");
+        assert_eq!(cm.boundary_links.len(), 1);
+        let v0 = cm.stored(&cm.initial_state()).1;
+        let mut st = cm.initial_state();
+        let (_, sum) =
+            simulate_coupled(&mut cm, &mut st, 1.0, 0.9, &StepOptions::default()).expect("runs");
+        let v1 = cm.stored(&st).1;
+        assert!(
+            ((v0 - v1) - sum.outflow).abs() < 1e-9 * v0,
+            "{v0} {v1} {}",
+            sum.outflow
+        );
+        let c = w * s.sqrt() / n;
+        let h = (h0.powf(-2.0 / 3.0) + 2.0 * c * 3600.0 / (3.0 * area)).powf(-1.5);
+        // The outlet is narrow beside two wide cells, so the pond stays level as it drains:
+        // only the time step and the small slope towards the outlet cell separate it from the
+        // ODE.
+        let got = v1 / area;
+        assert!((got - h).abs() < 1e-3 * h, "depth {got} against {h}");
+        let bad = json.replace("\"width\": 0.2", "\"width\": 0");
+        assert!(matches!(
+            parse_coupling(&bad),
+            Err(ModelError::Unsupported(_))
+        ));
+        let outside = json.replace("\"x\": 12.0", "\"x\": 21.0");
+        assert!(matches!(
+            parse_coupling(&outside),
+            Err(ModelError::Unsupported(_))
+        ));
+    }
+
+    /// A network read from an EPA SWMM file builds the same coupled model as the same
+    /// network given in the coupling file, and a coupled node's own flooding is closed:
+    /// its overflow goes to the surface through the manhole.
+    #[test]
+    fn network_from_an_inp_file() {
+        let d = dir("inp");
+        std::fs::write(
+            d.join("net.inp"),
+            "[OPTIONS]\nFLOW_UNITS CMS\nFLOW_ROUTING DYNWAVE\nSTART_DATE 01/01/2000\nSTART_TIME 00:00\n\
+             END_DATE 01/01/2000\nEND_TIME 00:10\n\
+             [JUNCTIONS]\nM1 -2.0 2.05 0 0 0\n\
+             [OUTFALLS]\nO1 -3.0 FREE NO\n\
+             [CONDUITS]\nP1 M1 O1 100.0 0.013 0 0 0 0\n\
+             [XSECTIONS]\nP1 CIRCULAR 0.3 0 0 0 1\n",
+        )
+        .expect("write");
+        let mut a = parse_coupling(&yard(PLANE, "0.03", NETWORK)).expect("parses");
+        let from_inp = yard(PLANE, "0.03", r#""network_inp": "net.inp","#);
+        let mut b = parse_coupling_in(&from_inp, &d).expect("parses");
+        assert_eq!(a.nodes, b.nodes);
+        assert!(b.model.net.structures.iter().all(|s| !matches!(
+            s.kind,
+            StructureKind::Outlet { c, .. } if c == super::super::inp::FLOOD_CONDUCTANCE
+        )));
+        let ((ca, sa), (cb, sb)) = (run(&mut a), run(&mut b));
+        assert!(sb.mass_error < 1e-9, "{sb:?}");
+        let last = |csv: &str| -> f64 {
+            csv.lines()
+                .find(|l| l.starts_with("600,M1,exchange,"))
+                .and_then(|l| l.split(',').nth(10))
+                .and_then(|v| v.parse().ok())
+                .expect("exchange row")
+        };
+        assert!(
+            (last(&ca) - last(&cb)).abs() < 1e-6,
+            "{} {}",
+            last(&ca),
+            last(&cb)
+        );
+        assert!((sa.outflow - sb.outflow).abs() < 1e-6 * sa.outflow.max(1.0));
+        let both = from_inp.replace("\"network_inp\"", &format!("{NETWORK} \"network_inp\""));
+        assert!(matches!(
+            parse_coupling_in(&both, &d),
+            Err(ModelError::Unsupported(_))
+        ));
     }
 }

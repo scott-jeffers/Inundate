@@ -1026,3 +1026,56 @@ fn culverts_pass_their_inlet_rating() {
     }
     assert!(at(&csv, "PN", 3) < 0.5 * at(&csv, "PB", 3));
 }
+
+/// Spec 6.1: roadway weirs over culverts follow EPA SWMM 5.2.4's `roadway.c` (`roadways.inp`;
+/// `docs/results/inp-roadways.md`): pond levels as EPA SWMM's on paved and gravel roads, with a
+/// fixed coefficient, and under tailwater, where the flow over the road is HDS-5's law at the
+/// levels found.
+#[test]
+fn roadway_weirs_pass_their_hds5_flow() {
+    use inundate_io::inp::simulate_inp;
+    let mut im = parse_inp(include_str!("swmm/roadways.inp"), Some(150.0)).expect("parses");
+    let mut state = im.model.initial_state();
+    let (csv, sum) = simulate_inp(&mut im, &mut state, 5.0, 0.9).expect("runs");
+    assert!(sum.mass_error < 1e-4, "{sum:?}");
+    let at = |text: &str, t: &str, id: &str, col: usize| -> f64 {
+        text.lines()
+            .filter(|l| l.starts_with(&format!("{t},")))
+            .find_map(|l| {
+                let f: Vec<&str> = l.split(',').collect();
+                (f[1] == id).then(|| f[col].parse().expect("value"))
+            })
+            .expect("element")
+    };
+    let reference = include_str!("swmm/roadways.report.csv");
+    for (pond, tol) in [("PA", 1e-3), ("PB", 1e-3), ("PC", 1e-3), ("PD", 5e-3)] {
+        for t in ["3600", "21600"] {
+            let (h, swmm) = (at(&csv, t, pond, 3), at(reference, t, pond, 3));
+            assert!(
+                (h - swmm).abs() < tol,
+                "{pond} at {t} s: {h} ft, EPA SWMM {swmm} ft"
+            );
+        }
+    }
+    for n in ["A", "B", "C", "D"] {
+        let flow = at(&csv, "21600", &format!("C{n}"), 4) + at(&csv, "21600", &format!("R{n}"), 4);
+        assert!(
+            (flow - 600.0).abs() < 1e-6 * 600.0,
+            "system {n}: {flow} cfs"
+        );
+    }
+    // Under tailwater: Q = C_r k_t L h^1.5 at the steady levels, in feet (pond and road
+    // crest at 100 + 6 ft, junction invert 96 ft).
+    let h = at(&csv, "21600", "PD", 3) - 6.0;
+    let t = at(&csv, "21600", "DD", 3) - 10.0;
+    let r = t / h;
+    assert!((0.8..0.85).contains(&r), "submergence ratio {r}");
+    let cr = 3.03 + 0.02 * (h - 0.7) / 3.3;
+    let kt = 1.0 - 0.02 * (r - 0.8) / 0.05;
+    let q = cr * kt * 200.0 * h.powf(1.5);
+    let road = at(&csv, "21600", "RD", 4);
+    assert!(
+        (road - q).abs() < 1e-6 * q,
+        "RD {road} cfs against HDS-5's {q} cfs"
+    );
+}

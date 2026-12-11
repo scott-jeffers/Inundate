@@ -180,6 +180,9 @@ struct RawWeir {
 /// at the new crest.
 #[derive(Debug, Clone, PartialEq)]
 pub enum WeirOpening {
+    /// A roadway weir, whose law EPA SWMM computes before it applies a setting
+    /// (`weir_getInflow`): open at any setting above zero.
+    Road,
     /// Transverse and side-flow weirs: a rectangle, so the length is unchanged.
     Rectangle,
     /// A trapezoidal weir: bottom width, m, and mean side slope (run over rise).
@@ -262,7 +265,7 @@ impl Gate {
                 }
             }
             Self::Weir { full, opening } => {
-                if s >= 1.0 {
+                if s >= 1.0 || *opening == WeirOpening::Road {
                     return StructureKind::Weir(*full);
                 }
                 let rise = (1.0 - s) * full.height;
@@ -272,7 +275,7 @@ impl Gate {
                     ..*full
                 };
                 StructureKind::Weir(match *opening {
-                    WeirOpening::Rectangle => w,
+                    WeirOpening::Road | WeirOpening::Rectangle => w,
                     WeirOpening::Trapezoid { bottom, slope } => Weir {
                         length: bottom + 2.0 * slope * rise,
                         ..w
@@ -1532,6 +1535,7 @@ mod tests {
             villemonte: 2.5,
             c2: 1.2,
             surcharge: true,
+            roadway: None,
         };
         let vnotch = Gate::Weir {
             full: v,

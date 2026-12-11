@@ -869,6 +869,7 @@ fn random_weir(rng: &mut Rng, crest: f64) -> Weir {
             0.0
         },
         surcharge: rng.unit() < 0.5,
+        roadway: None,
     }
 }
 
@@ -889,6 +890,7 @@ fn weir_law_follows_epa_swmm_and_is_monotone() {
         villemonte: 1.5,
         c2: 0.0,
         surcharge: true,
+        roadway: None,
     };
     let q = |w: &Weir, a: f64, b: f64| {
         let st = Structure {
@@ -1577,6 +1579,107 @@ fn pumps_between_volumes_never_draw_below_the_inlet() {
             s.eta,
             s.q[0],
             net.structures[0]
+        );
+    }
+}
+
+/// Spec 6.1: a roadway weir follows EPA SWMM 5.2.4's `roadway.c` (HDS-5 coefficients in feet),
+/// and its law rises with the upstream level, falls with the downstream one, and is continuous,
+/// including across the blend of EPA SWMM's two coefficient tables at `h/W = 0.15`.
+#[test]
+fn roadway_weir_follows_epa_swmm_and_is_monotone() {
+    use inundate_hydraulics::step::Roadway;
+    const FT: f64 = 0.3048;
+    let road = |roadway: Roadway| Weir {
+        crest: 1.0,
+        height: 2.0,
+        c1: 3.0 * FT.sqrt(),
+        length: 200.0 * FT,
+        end_con: 0.0,
+        side_flow: false,
+        villemonte: 1.5,
+        c2: 0.0,
+        surcharge: true,
+        roadway: Some(roadway),
+    };
+    let q = |w: &Weir, a: f64, b: f64| {
+        let st = Structure {
+            from: End::Head(a),
+            to: End::Head(b),
+            kind: StructureKind::Weir(*w),
+        };
+        let (c0, k) = st.linearize(a, b);
+        c0 + k * (a - b)
+    };
+    let cfs = FT * FT * FT;
+    let close = |x: f64, y: f64| (x - y).abs() <= 1e-9 * (1.0 + y.abs());
+    let paved = road(Roadway::Hds5 {
+        width: 50.0 * FT,
+        gravel: false,
+    });
+    // Free, 1 ft over a paved road 50 ft wide: C_r = 3.03 + 0.02 (0.3/3.3), k_t = 1.
+    let cr = 3.03 + 0.02 * 0.3 / 3.3;
+    assert!(close(q(&paved, 1.0 + FT, 0.0), cr * 200.0 * cfs));
+    // Submerged to 0.9 of the head: k_t = 0.92.
+    assert!(close(
+        q(&paved, 1.0 + FT, 1.0 + 0.9 * FT),
+        0.92 * cr * 200.0 * cfs
+    ));
+    // A fixed coefficient: C L h^1.5 whatever the tailwater.
+    let fixed = road(Roadway::Fixed);
+    assert!(close(q(&fixed, 1.0 + FT, 0.0), 3.0 * 200.0 * cfs));
+    assert!(close(
+        q(&fixed, 1.0 + FT, 1.0 + 0.5 * FT),
+        3.0 * 200.0 * cfs
+    ));
+    // Gravel, 10 ft wide, 2 ft over the road: h/W = 0.2 on the high table, 2.95 + 0.15 · 1/3.
+    let gravel = road(Roadway::Hds5 {
+        width: 10.0 * FT,
+        gravel: true,
+    });
+    assert!(close(
+        q(&gravel, 1.0 + 2.0 * FT, 0.0),
+        (2.95 + 0.15 / 3.0) * 200.0 * 2f64.powf(1.5) * cfs
+    ));
+
+    let mut rng = Rng::new(63);
+    for i in 0..40_000 {
+        let w = road(match i % 3 {
+            0 => Roadway::Fixed,
+            k => Roadway::Hds5 {
+                width: rng.range(1.0, 40.0),
+                gravel: k == 2,
+            },
+        });
+        let a = rng.range(0.5, 4.0);
+        let b = rng.range(0.5, 4.0);
+        assert!(
+            close(q(&w, a, b), -q(&w, b, a)),
+            "antisymmetric at {a} {b}: {w:?}"
+        );
+        if a <= 1.0 && b <= 1.0 {
+            assert_eq!(q(&w, a, b), 0.0);
+        }
+        let (up, down) = (a.max(b), a.min(b));
+        let d = 1e-7;
+        let q0 = q(&w, up, down);
+        let tol = 1e-12 * (1.0 + q0.abs());
+        assert!(
+            q(&w, up + d, down) >= q0 - tol,
+            "rises in up at {up} {down}: {w:?}"
+        );
+        if down + d < up {
+            assert!(
+                q(&w, up, down + d) <= q0 + tol,
+                "falls in down at {up} {down}: {w:?}"
+            );
+        }
+        // Continuous: within 1 mm of equal levels the law is ramped to zero over that
+        // millimetre (EPA SWMM's own jumps there), so its slope is then up to |Q| / 1 mm.
+        let slope_bound = q(&w, up + 1e-3, up).abs() / 1e-3 + 1e4;
+        assert!(
+            (q(&w, up + d, down) - q0).abs() < d * slope_bound,
+            "continuous at {up} {down}: {w:?}"
         );
     }
 }

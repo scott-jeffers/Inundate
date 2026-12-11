@@ -508,6 +508,8 @@ depths that control rules read"
     let mut xsec_shape: HashMap<String, String> = HashMap::new();
     // Each conduit's number of barrels, where more than one.
     let mut barrels: HashMap<String, u32> = HashMap::new();
+    // Each conduit's culvert code, where it has one.
+    let mut culverts: HashMap<String, u32> = HashMap::new();
     for r in rows("XSECTIONS", 6)? {
         let shape = r[1].to_ascii_uppercase();
         if shape == "IRREGULAR" {
@@ -552,11 +554,19 @@ depths that control rules read"
                 barrels.insert(r[0].clone(), count.trunc() as u32);
             }
         }
-        if opt_num(&r, 7).is_some_and(|c| c != 0.0) {
-            return Err(bad(format!(
-                "link {}: culvert inlet control (code {}) is not supported yet",
-                r[0], r[7]
-            )));
+        // Culvert code (EPA SWMM reads it with `atoi`, refuses a negative one, and ignores
+        // codes above 57 in `culvert_getInflow`); conduits only, applied when read.
+        if let Some(code) = r.get(7) {
+            let v = code
+                .parse::<f64>()
+                .ok()
+                .filter(|c| c.is_finite() && *c >= 0.0)
+                .ok_or_else(|| bad(format!("link {}: invalid culvert code {code}", r[0])))?;
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let v = v.trunc().min(f64::from(u32::MAX)) as u32;
+            if v > 0 {
+                culverts.insert(r[0].clone(), v);
+            }
         }
         let shaped = |s: Result<Shape, String>| {
             s.map(Section::Shaped)
@@ -705,6 +715,7 @@ depths that control rules read"
                 },
                 None => section,
             }),
+            culvert: culverts.get(&id).copied().unwrap_or(0),
         });
     }
 
@@ -2855,7 +2866,6 @@ J1 0 0
             ("HEAD_TOLERANCE 0.005", "WIDGETS 1"),
             ("FLOW_ROUTING DYNWAVE", "FLOW_ROUTING KINWAVE"),
             ("C2 TRAPEZOIDAL 3 4 1 1 1", "C2 FORCE_MAIN 3 120 0 0 1"),
-            ("C2 TRAPEZOIDAL 3 4 1 1 1", "C2 TRAPEZOIDAL 3 4 1 1 1 2"),
             ("C2 TRAPEZOIDAL 3 4 1 1 1", "C2 RECT_OPEN 3 4 1 0 1"),
             ("C2 TRAPEZOIDAL 3 4 1 1 1", "C2 WIDGET 3 4 1 0 1"),
             ("O1 98 FREE NO", "O1 98 TIDAL T1 NO"),

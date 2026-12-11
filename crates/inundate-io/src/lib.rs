@@ -14,6 +14,7 @@ pub mod inp;
 pub mod mathexpr;
 
 use inundate_geom::{AreaCurve, Prismatic, Section, StorageVolume, VolumeFn};
+use inundate_hydraulics::culvert::InletControl;
 use inundate_hydraulics::newton::SolveError;
 use inundate_hydraulics::section::{critical_depth, normal_depth};
 use inundate_hydraulics::step::{
@@ -118,6 +119,9 @@ struct RawConduit {
     /// Set by the `.inp` reader for non-circular sections; `D` is then the full depth.
     #[serde(skip)]
     section: Option<Section>,
+    /// EPA SWMM's culvert code (spec 6.1), set by the `.inp` reader; 0 for none.
+    #[serde(skip)]
+    culvert: u32,
 }
 
 #[derive(Debug, Deserialize)]
@@ -600,6 +604,8 @@ fn split_conduits(raw: &mut RawNetwork, dx: f64) -> Result<(), ModelError> {
                 in_offset: if k == 0 { c.in_offset } else { 0.0 },
                 out_offset: if k + 1 == n { c.out_offset } else { 0.0 },
                 section: c.section.clone(),
+                // Inlet control acts at the culvert's inlet: its first segment.
+                culvert: if k == 0 { c.culvert } else { 0 },
             });
         }
     }
@@ -719,6 +725,8 @@ fn build_model(mut raw: RawNetwork) -> Result<Model, ModelError> {
         let (from, to) = (end(&c.from, &c.id)?, end(&c.to, &c.id)?);
         let z_from = invert_of(&c.from).expect("checked by end()") + c.in_offset;
         let z_to = invert_of(&c.to).expect("checked by end()") + c.out_offset;
+        let inlet_control = InletControl::new(c.culvert, &section, (z_from - z_to) / c.length)
+            .map_err(|e| ModelError::Unsupported(format!("conduit {}: {e}", c.id)))?;
         conduits.push(Conduit {
             from,
             to,
@@ -729,6 +737,7 @@ fn build_model(mut raw: RawNetwork) -> Result<Model, ModelError> {
             z_to,
             flap_gate: false,
             closed: false,
+            inlet_control,
         });
         link_ids.push(c.id.clone());
         link_ends.push((c.from.clone(), c.to.clone()));

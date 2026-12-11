@@ -6,6 +6,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod culvert;
 pub mod newton;
 pub mod section;
 pub mod step;

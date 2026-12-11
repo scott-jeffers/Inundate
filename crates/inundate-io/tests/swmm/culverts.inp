@@ -1,0 +1,72 @@
+[TITLE]
+;;Inundate: culverts under inlet control at a peaked, then steady, inflow (tests/inp_swmm.rs)
+
+[OPTIONS]
+FLOW_UNITS           CFS
+FLOW_ROUTING         DYNWAVE
+LINK_OFFSETS         DEPTH
+START_DATE           01/01/2020
+START_TIME           00:00:00
+REPORT_START_DATE    01/01/2020
+REPORT_START_TIME    00:00:00
+END_DATE             01/01/2020
+END_TIME             06:00:00
+REPORT_STEP          00:15:00
+ROUTING_STEP         0:00:05
+VARIABLE_STEP        0
+INERTIAL_DAMPING     PARTIAL
+MIN_SURFAREA         12.566
+
+[REPORT]
+NODES ALL
+LINKS ALL
+
+[JUNCTIONS]
+;; each culvert: 200 ft at 2 %, from a pond (storage) to a junction, then a wide channel
+DB 96 10 0 0 0
+DC 96 10 0 0 0
+DN 96 10 0 0 0
+
+[OUTFALLS]
+OB 95 FREE NO
+OC 95 FREE NO
+ON 95 FREE NO
+
+[STORAGE]
+;; ponds of 2000 ft² behind each culvert
+PB 100 30 0 FUNCTIONAL 0 0 2000 0 0
+PC 100 30 0 FUNCTIONAL 0 0 2000 0 0
+PN 100 30 0 FUNCTIONAL 0 0 2000 0 0
+
+[CONDUITS]
+CB PB DB 200 0.013 0 0 0 0
+CC PC DC 200 0.024 0 0 0 0
+CN PN DN 200 0.013 0 0 0 0
+XB DB OB 100 0.03 0 0 0 0
+XC DC OC 100 0.03 0 0 0 0
+XN DN ON 100 0.03 0 0 0 0
+
+[XSECTIONS]
+;; a 3 x 5 ft box with 30-75 deg wingwalls (code 9, as in Exton_2D); a 3 ft corrugated
+;; metal pipe with a headwall (code 4); the box again without a culvert code
+CB RECT_CLOSED 3 5 0 0 1 9
+CC CIRCULAR 3 0 0 0 1 4
+CN RECT_CLOSED 3 5 0 0 1 0
+XB TRAPEZOIDAL 6 20 2 2
+XC TRAPEZOIDAL 6 20 2 2
+XN TRAPEZOIDAL 6 20 2 2
+
+[INFLOWS]
+PB FLOW BOX "" 1.0 1.0
+PC FLOW PIPE "" 1.0 1.0
+PN FLOW BOX "" 1.0 1.0
+
+[TIMESERIES]
+BOX 0:00 0
+BOX 1:00 250
+BOX 2:00 150
+BOX 6:00 150
+PIPE 0:00 0
+PIPE 1:00 80
+PIPE 2:00 50
+PIPE 6:00 50

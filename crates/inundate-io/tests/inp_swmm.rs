@@ -823,3 +823,65 @@ fn expressions_run_as_in_epa_swmm() {
     }
     assert_eq!(checked, 6 * 143);
 }
+
+/// Natural channels on `[TRANSECTS]` (`transects.inp`; spec 3.3), at steady inflow:
+/// - **A transect trapezoid is the trapezoid.** Transect `TZ` (10 ft bottom, 2:1 sides, one n)
+///   gives the upstream depth of the `TRAPEZOIDAL` conduit beside it, to 1e-9 ft.
+/// - **Compound channels reach their normal depth.** A 20 ft channel between flood plains 4 ft
+///   higher (n 0.08 left, 0.035 channel, 0.06 right), 20,000 ft at 0.1 %, carrying 900 cfs,
+///   and the same with a meander factor of 1.4: the upstream depths are the normal depths of
+///   the summed subsection conveyances, to 0.01 ft.
+/// - EPA SWMM 5.2.4's depths are in `transects.report.csv` for comparison: its transect
+///   trapezoid is within 0.2 % of its own trapezoid, and its compound channels stand 1.5 ft
+///   above their normal depth (`docs/results/inp-transects.md`).
+#[test]
+fn transects_carry_steady_flow_at_normal_depth() {
+    use inundate_io::inp::simulate_inp;
+    let mut im = parse_inp(include_str!("swmm/transects.inp"), Some(150.0)).expect("parses");
+    let mut state = im.model.initial_state();
+    let (csv, sum) = simulate_inp(&mut im, &mut state, 5.0, 0.9).expect("runs");
+    assert!(sum.mass_error < 1e-4, "{sum:?}");
+    let depth = |id: &str| -> f64 {
+        csv.lines()
+            .filter(|l| l.starts_with("21600,"))
+            .find_map(|l| {
+                let f: Vec<&str> = l.split(',').collect();
+                (f[1] == id).then(|| f[3].parse().expect("h"))
+            })
+            .expect("node")
+    };
+    let (tz, tr) = (depth("JTZ"), depth("JTR"));
+    assert!(
+        (tz - tr).abs() < 1e-9,
+        "transect {tz} ft, trapezoid {tr} ft"
+    );
+    // Normal depth of the compound channel, in feet, by bisection on the summed conveyance.
+    let normal = |n_ch: f64| -> f64 {
+        let q = |y: f64| -> f64 {
+            let k = |a: f64, p: f64, n: f64| a * (a / p).powf(2.0 / 3.0) / n;
+            let mut c = k(20.0 * y, 20.0 + 2.0 * y.min(4.0), n_ch);
+            if y > 4.0 {
+                let d = y - 4.0;
+                c += k(100.0 * d, 100.0 + d, 0.08) + k(100.0 * d, 100.0 + d, 0.06);
+            }
+            1.486 * c * 0.001_f64.sqrt()
+        };
+        let (mut lo, mut hi) = (0.1, 10.0);
+        for _ in 0..100 {
+            let mid = 0.5 * (lo + hi);
+            if q(mid) < 900.0 {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    };
+    for (id, n_ch) in [("JCP", 0.035), ("JME", 0.035 * 1.4_f64.sqrt())] {
+        let (h, yn) = (depth(id), normal(n_ch));
+        assert!(
+            (h - yn).abs() < 0.01,
+            "{id}: {h} ft against normal depth {yn} ft"
+        );
+    }
+}

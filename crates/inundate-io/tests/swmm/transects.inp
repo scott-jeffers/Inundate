@@ -1,0 +1,80 @@
+[TITLE]
+;;Inundate: four natural channels on [TRANSECTS] and a trapezoid at steady inflow (tests/inp_swmm.rs)
+
+[OPTIONS]
+FLOW_UNITS           CFS
+FLOW_ROUTING         DYNWAVE
+LINK_OFFSETS         DEPTH
+START_DATE           01/01/2020
+START_TIME           00:00:00
+REPORT_START_DATE    01/01/2020
+REPORT_START_TIME    00:00:00
+END_DATE             01/01/2020
+END_TIME             06:00:00
+REPORT_STEP          00:30:00
+ROUTING_STEP         0:00:05
+VARIABLE_STEP        0
+INERTIAL_DAMPING     PARTIAL
+MIN_SURFAREA         12.566
+
+[REPORT]
+NODES ALL
+LINKS ALL
+
+[JUNCTIONS]
+;; 0.1 % slopes: 1000 ft reaches, and 20,000 ft for the compound channels so that their
+;; upstream ends reach normal depth
+JTZ 101 20 0 0 0
+JCP 120 20 0 0 0
+JME 120 20 0 0 0
+JNA 101 20 0 0 0
+JTR 101 20 0 0 0
+
+[OUTFALLS]
+OTZ 100 FREE NO
+OCP 100 FREE NO
+OME 100 FREE NO
+ONA 100 FREE NO
+OTR 100 FREE NO
+
+[CONDUITS]
+CTZ JTZ OTZ 1000 0.05 0 0 0 0
+CCP JCP OCP 20000 0.05 0 0 0 0
+CME JME OME 20000 0.05 0 0 0 0
+CNA JNA ONA 1000 0.05 0 0 0 0
+CTR JTR OTR 1000 0.035 0 0 0 0
+
+[XSECTIONS]
+CTZ IRREGULAR TZ 0 0 0 1
+CCP IRREGULAR CP 0 0 0 1
+CME IRREGULAR ME 0 0 0 1
+CNA IRREGULAR NA 0 0 0 1
+CTR TRAPEZOIDAL 8 10 2 2 1
+
+[TRANSECTS]
+;; a trapezoid: 10 ft bottom, 2:1 sides, 8 ft deep, one n
+NC 0.0 0.0 0.035
+X1 TZ 4 0 52 0 0 0 0 0 0
+GR 8 0 0 16 0 26 8 42
+;; a compound channel: 20 ft main channel 4 ft deep between 100 ft flood plains 4 ft higher
+NC 0.08 0.06 0.035
+X1 CP 8 100 120 0 0 0 0 0 0
+GR 10 0 4 0 4 100 0 100 0 120 4 120
+GR 4 220 10 220
+NC 0.08 0.06 0.035
+;; the same, with a meandering main channel (1.4 times the flood plain's length)
+X1 ME 8 100 120 0 0 1.4 0 0 0
+GR 10 0 4 0 4 100 0 100 0 120 4 120
+GR 4 220 10 220
+;; a natural profile, its distances halved (xFactor 0.5) and its elevations lowered 2 ft
+NC 0.06 0.07 0.04
+X1 NA 12 35 85 0 0 0 0.5 -2
+GR 14 0 11 10 8 25 6 35 4 45 2 55
+GR 2.5 65 3 75 5 85 7 100 10 115 14 130
+
+[INFLOWS]
+JTZ FLOW "" FLOW 1.0 1.0 150
+JCP FLOW "" FLOW 1.0 1.0 900
+JME FLOW "" FLOW 1.0 1.0 900
+JNA FLOW "" FLOW 1.0 1.0 300
+JTR FLOW "" FLOW 1.0 1.0 150

@@ -2,8 +2,8 @@
 //!
 //! ```text
 //! inundate run <network.json | model.inp> [--duration S] [--dt-max S] [--courant C]
-//!                             [--local-inertial] [--damped-advection] [--end-area-advection] [--wave-courant C] [--theta T]
-//!                             [--max-segment M|none] [--swmm5] [--beyond-routing-step] [--out results.csv]
+//!                             [--local-inertial] [--damped-advection] [--end-area-advection] [--partial-damping]
+//!                             [--wave-courant C] [--theta T] [--max-segment M|none] [--swmm5] [--beyond-routing-step] [--out results.csv]
 //! inundate couple <coupling.json> [--dt-max S] [--courant C] [--local-inertial]
 //!                             [--damped-advection] [--end-area-advection] [--wave-courant C] [--theta T] [--out results.csv]
 //! inundate run <model.inp> --save-at T --save-state snapshot.txt [options]
@@ -22,7 +22,8 @@
 //! `--max-segment` (default 150 m) splits longer conduits into equal segments (spec 3.1);
 //! `--max-segment none` keeps one link per conduit, SWMM's layout. `--swmm5` is the SWMM 5
 //! compatibility mode for parity runs of a `.inp` file (spec 8): one link per conduit and the
-//! file's `NORMAL_FLOW_LIMITED`.
+//! file's `NORMAL_FLOW_LIMITED` and `INERTIAL_DAMPING`. `--partial-damping` applies EPA SWMM's
+//! partial inertial damping to conduits in the core engine, for comparison (spec 4.3).
 //!
 //! `run` writes the final state of a `network.json`, or every report step of an EPA SWMM 5
 //! `.inp` file (in the file's units); `couple` writes every output interval of a coupled
@@ -39,7 +40,7 @@ use inundate_io::{
 use std::process::ExitCode;
 
 const USAGE: &str = "usage: inundate run <network.json | model.inp> [--duration S] \
-[--dt-max S] [--courant C] [--local-inertial] [--damped-advection] [--end-area-advection] [--wave-courant C] [--theta T] [--max-segment M|none] [--swmm5] [--beyond-routing-step] [--out results.csv]\n       inundate couple <coupling.json> \
+[--dt-max S] [--courant C] [--local-inertial] [--damped-advection] [--end-area-advection] [--partial-damping] [--wave-courant C] [--theta T] [--max-segment M|none] [--swmm5] [--beyond-routing-step] [--out results.csv]\n       inundate couple <coupling.json> \
 [--dt-max S] [--courant C] [--local-inertial] [--damped-advection] [--end-area-advection] [--wave-courant C] [--theta T] [--out results.csv]\n       inundate run <model.inp> --save-at T --save-state snapshot.txt [options]\n       inundate bench <model.inp> --state snapshot.txt (--steps N | --for S) [--out final-state.txt] [--bottoms bottoms.txt] [options]";
 
 struct Args {
@@ -58,6 +59,7 @@ struct Args {
     courant: f64,
     local_inertial: bool,
     swmm5: bool,
+    partial_damping: bool,
     damped: bool,
     end_area: bool,
     wave_courant: Option<f64>,
@@ -90,6 +92,7 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
         courant: 0.9,
         local_inertial: false,
         swmm5: false,
+        partial_damping: false,
         damped: false,
         end_area: false,
         wave_courant: None,
@@ -113,6 +116,8 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
             "--damped-advection" => a.damped = true,
             // Stage 1a conduit advection, for comparison (spec 4.3).
             "--end-area-advection" => a.end_area = true,
+            // EPA SWMM's partial inertial damping of conduit advection, for comparison (spec 4.3).
+            "--partial-damping" => a.partial_damping = true,
             // The default since spec 4.3 adopted it; still accepted.
             "--stelling-duinmeijer" => a.damped = false,
             "--wave-courant" => a.wave_courant = Some(num(it.next(), "--wave-courant")?),
@@ -169,6 +174,7 @@ fn options(a: &Args) -> StepOptions {
             FaceAdvection::StellingDuinmeijer
         },
         conduit_advection: conduit_advection(a),
+        conduit_damping: a.partial_damping,
         wave_courant: a.wave_courant,
         theta: a.theta,
         ..StepOptions::default()
@@ -218,9 +224,21 @@ fn run_inp(a: &Args) -> Result<(), String> {
     if a.swmm5 {
         im.options.normal_flow_limit = im.swmm_normal_flow;
         im.options.swmm_momentum = true;
-    } else if im.swmm_normal_flow.is_some() {
-        im.notes
-            .push("option NORMAL_FLOW_LIMITED: applied only under --swmm5 (spec 8)".to_string());
+        im.options.conduit_damping = im.swmm_damping;
+    } else {
+        if im.swmm_normal_flow.is_some() {
+            im.notes.push(
+                "option NORMAL_FLOW_LIMITED: applied only under --swmm5 (spec 8)".to_string(),
+            );
+        }
+        if im.swmm_damping && !a.partial_damping {
+            im.notes.push(
+                "option INERTIAL_DAMPING PARTIAL (EPA SWMM's default): applied only under \
+--swmm5; conduits keep full advection (spec 4.3)"
+                    .to_string(),
+            );
+        }
+        im.options.conduit_damping = a.partial_damping;
     }
     for n in &im.notes {
         eprintln!("inundate: note: {n}");

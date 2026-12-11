@@ -22,7 +22,7 @@ use super::{
 };
 use inundate_geom::{AreaCurve, Section, Shape, ShapeKind};
 use inundate_hydraulics::step::{
-    End, NormalFlowLimit, Rating, RatingCurve, SolverWork, State, StepOptions, Structure,
+    End, NormalFlowLimit, Rating, RatingCurve, Roadway, SolverWork, State, StepOptions, Structure,
     StructureKind, Weir, stable_dt, step,
 };
 use std::collections::HashMap;
@@ -900,11 +900,7 @@ limit)"
             "TRANSVERSE" | "SIDEFLOW" => "RECT_OPEN",
             "V-NOTCH" => "TRIANGULAR",
             "TRAPEZOIDAL" => "TRAPEZOIDAL",
-            "ROADWAY" => {
-                return Err(bad(format!(
-                    "weir {id}: a roadway weir is not supported yet"
-                )));
-            }
+            "ROADWAY" => "RECT_OPEN",
             t => {
                 return Err(parse(format!(
                     "weir {id}: type {t} is not TRANSVERSE, SIDEFLOW, V-NOTCH, TRAPEZOIDAL or \
@@ -954,7 +950,21 @@ ROADWAY"
         let cd2 = non_neg(8, "end discharge coefficient")?;
         let surcharge = yes_no(9, "surcharge")?.unwrap_or(true);
         // Fields 10 and 11 (road width and surface) apply to roadway weirs only, which EPA
-        // SWMM alone reads.
+        // SWMM alone reads (weir_readParams): a surface other than PAVED or GRAVEL is none.
+        // With both a width and a surface, HDS-5's coefficients replace the file's.
+        let road = if kind == "ROADWAY" {
+            let width = non_neg(10, "road width")? * len;
+            let surface = field(11).map(|t| t.to_ascii_uppercase());
+            Some(match surface.as_deref() {
+                Some(sf @ ("PAVED" | "GRAVEL")) if width > 0.0 => Roadway::Hds5 {
+                    width,
+                    gravel: sf == "GRAVEL",
+                },
+                _ => Roadway::Fixed,
+            })
+        } else {
+            None
+        };
         if field(12).is_some() {
             return Err(bad(format!(
                 "weir {id}: a discharge coefficient curve is not supported yet"
@@ -994,6 +1004,20 @@ rule)"
         // Mean side slope, EPA SWMM's sBot (xsect.c, xsect_setParams).
         let slope = 0.5 * (left + right);
         let weir = match kind.as_str() {
+            // Q = C L h^(3/2) over the road: no crown, end sections or Villemonte factor
+            // (roadway.c); its section gives only the length.
+            "ROADWAY" => Weir {
+                crest: 0.0,
+                height: depth,
+                c1: cd * c_si,
+                length: bottom,
+                end_con: 0.0,
+                side_flow: false,
+                villemonte: 1.5,
+                c2: 0.0,
+                surcharge,
+                roadway: road,
+            },
             "TRANSVERSE" | "SIDEFLOW" => Weir {
                 crest: 0.0,
                 height: depth,
@@ -1004,6 +1028,7 @@ rule)"
                 villemonte: if kind == "SIDEFLOW" { 5.0 / 3.0 } else { 1.5 },
                 c2: 0.0,
                 surcharge,
+                roadway: None,
             },
             // Q = Cd · sBot · h^(5/2), with Villemonte's exponent 5/2.
             "V-NOTCH" => Weir {
@@ -1016,6 +1041,7 @@ rule)"
                 villemonte: 2.5,
                 c2: cd * slope * c_si,
                 surcharge,
+                roadway: None,
             },
             // Q = Cd · b · h^(3/2) + Cd2 · sBot · h^(5/2); EPA SWMM ignores end contractions.
             _ => Weir {
@@ -1028,11 +1054,13 @@ rule)"
                 villemonte: 1.5,
                 c2: cd2 * slope * c_si,
                 surcharge,
+                roadway: None,
             },
         };
         // Partly open (spec 6.2; weir_getFlow): a V-notch weir becomes a trapezoidal one,
         // with its own coefficient on the central section and the end coefficient on the ends.
         let opening = match kind.as_str() {
+            "ROADWAY" => WeirOpening::Road,
             "TRANSVERSE" | "SIDEFLOW" => WeirOpening::Rectangle,
             "V-NOTCH" => WeirOpening::VNotch {
                 slope,
@@ -2415,6 +2443,7 @@ J1 0 0
             villemonte: 1.5,
             c2: 0.0,
             surcharge: true,
+            roadway: None,
         };
         for (line, xs, want) in [
             (
@@ -2436,6 +2465,7 @@ J1 0 0
                     side_flow: true,
                     villemonte: 5.0 / 3.0,
                     surcharge: false,
+                    roadway: None,
                     ..weir(99.5, 2.0)
                 },
             ),
@@ -2482,7 +2512,8 @@ J1 0 0
                     && got.end_con == want.end_con
                     && got.side_flow == want.side_flow
                     && got.villemonte == want.villemonte
-                    && got.surcharge == want.surcharge,
+                    && got.surcharge == want.surcharge
+                    && got.roadway == want.roadway,
                 "{line}: {got:?} vs {want:?}"
             );
             assert!(im.model.link_ids.iter().any(|l| l == "W"));
@@ -2515,7 +2546,6 @@ J1 0 0
             });
         assert_eq!(rim.map(|z| (z / FT * 1e9).round() / 1e9), Some(99.0 + 13.0));
         for (line, xs) in [
-            ("W J2 O1 ROADWAY 0.5 3.33", "W RECT_OPEN 2 4 0 0"),
             ("W J2 O1 TRANSVERSE 0.5 3.33 YES", "W RECT_OPEN 2 4 0 0"),
             ("W J2 O1 TRANSVERSE 0.5 0", "W RECT_OPEN 2 4 0 0"),
             (

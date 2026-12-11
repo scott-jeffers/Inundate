@@ -168,8 +168,8 @@ const MONO_SLACK: f64 = 1e-9;
 /// # Errors
 ///
 /// [`SolveError`] on bad input, an infeasible isolated volume, or non-convergence.
-pub fn solve(
-    volumes: &[VolumeFn],
+pub fn solve<V: std::borrow::Borrow<VolumeFn>>(
+    volumes: &[V],
     edges: &[Edge],
     anchors: &[(usize, f64, f64)],
     b: &[f64],
@@ -216,36 +216,40 @@ pub fn solve(
     // Absolute tolerance of each volume: a level tolerance over its full plan area.
     let atol: Vec<f64> = volumes
         .iter()
-        .map(|v| opts.atol_level * v.full_area() + ATOL_FLOOR)
+        .map(|v| opts.atol_level * v.borrow().full_area() + ATOL_FLOOR)
         .collect();
 
     // Step 4: isolated volumes are scalar equations.
     for i in (0..n).filter(|&i| !connected[i]) {
         let tol = atol[i] + opts.rtol * b[i].abs();
-        eta[i] = solve_scalar(&volumes[i], b[i], eta[i], tol).ok_or(SolveError::Infeasible {
-            index: i,
-            target: b[i],
-        })?;
+        eta[i] =
+            solve_scalar(volumes[i].borrow(), b[i], eta[i], tol).ok_or(SolveError::Infeasible {
+                index: i,
+                target: b[i],
+            })?;
     }
 
     // Iterates are held relative to a datum (the lowest connected bottom), so that rounding
     // in representing levels scales with depths, not with absolute elevations.
     let datum = (0..n)
         .filter(|&i| connected[i])
-        .map(|i| volumes[i].bottom())
+        .map(|i| volumes[i].borrow().bottom())
         .fold(f64::INFINITY, f64::min);
     let datum = if datum.is_finite() { datum } else { 0.0 };
     for x in eta.iter_mut() {
         *x -= datum;
     }
     // V, P and Q together: a conduit's flow area once for all three (bit-identical).
-    let vpq = |i: usize, y: f64| volumes[i].vpq(y + datum);
-    let big_p = |i: usize, y: f64| volumes[i].p(y + datum);
-    let big_q = |i: usize, y: f64| volumes[i].q(y + datum);
-    let p_slope = |i: usize, y: f64| volumes[i].p_slope(y + datum);
-    let q_slope = |i: usize, y: f64| volumes[i].q_slope(y + datum);
+    let vpq = |i: usize, y: f64| volumes[i].borrow().vpq(y + datum);
+    let big_p = |i: usize, y: f64| volumes[i].borrow().p(y + datum);
+    let big_q = |i: usize, y: f64| volumes[i].borrow().q(y + datum);
+    let p_slope = |i: usize, y: f64| volumes[i].borrow().p_slope(y + datum);
+    let q_slope = |i: usize, y: f64| volumes[i].borrow().q_slope(y + datum);
     // Each volume's bottom, once: a manhole's is the lowest of its parts, found by a search.
-    let bottoms: Vec<f64> = volumes.iter().map(|v| v.bottom() - datum).collect();
+    let bottoms: Vec<f64> = volumes
+        .iter()
+        .map(|v| v.borrow().bottom() - datum)
+        .collect();
     let bottom = |i: usize| bottoms[i];
 
     // (T y)_i from level differences, and the size of its terms for the tolerance: the flux
@@ -316,7 +320,7 @@ pub fn solve(
     }
 
     let start: Vec<f64> = eta.to_vec();
-    let all_convex = volumes.iter().all(VolumeFn::is_convex);
+    let all_convex = volumes.iter().all(|v| v.borrow().is_convex());
     // Step 2: the outer iteration starts from each volume's lowest point, where q = 0.
     let cold: Vec<f64> = (0..n)
         .map(|i| {

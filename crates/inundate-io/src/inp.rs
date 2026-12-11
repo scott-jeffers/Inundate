@@ -88,13 +88,16 @@ pub struct InpModel {
     pub report_step_s: f64,
     /// Routing step from the file, s (an upper bound on Inundate's step).
     pub routing_step_s: f64,
-    /// Step options implied by the file (inertial damping).
+    /// Step options for the model.
     pub options: StepOptions,
     /// Number of links in the file (flooding overflows follow them in the network).
     pub file_links: usize,
     /// The file's `NORMAL_FLOW_LIMITED` (EPA SWMM's default `BOTH` when absent; `None` for
     /// `NONE`). Applied only in the SWMM 5 compatibility mode (spec 8).
     pub swmm_normal_flow: Option<NormalFlowLimit>,
+    /// The file's `INERTIAL_DAMPING` is `PARTIAL` (EPA SWMM's default when absent). Applied
+    /// only in the SWMM 5 compatibility mode (spec 4.3, 8).
+    pub swmm_damping: bool,
     /// Options and settings read but not used, with the reason.
     pub notes: Vec<String>,
     /// Control rules and pump switches, with their state (spec 6.2).
@@ -312,15 +315,17 @@ pub fn parse_inp(text: &str, max_segment: Option<f64>) -> Result<InpModel, Model
     }
     let offsets_are_depths =
         !opt("LINK_OFFSETS").is_some_and(|v| v.eq_ignore_ascii_case("ELEVATION"));
-    let mut options = StepOptions::default();
-    match opt("INERTIAL_DAMPING")
+    let options = StepOptions::default();
+    // EPA SWMM's partial damping is its default when absent. The core engine keeps full
+    // advection at every Froude number; the damping applies only under --swmm5 (spec 4.3, 8).
+    let swmm_damping = match opt("INERTIAL_DAMPING")
         .map(str::to_ascii_uppercase)
         .as_deref()
     {
-        None | Some("PARTIAL") => {}
-        Some("NONE") => options.conduit_damping = false,
+        None | Some("PARTIAL") => true,
+        Some("NONE") => false,
         Some(o) => return Err(bad(format!("INERTIAL_DAMPING {o} is not supported"))),
-    }
+    };
     // EPA SWMM 5.2 reads NORMAL_FLOW_LIMITED as SLOPE, FROUDE, BOTH or NONE, BOTH by default
     // (keywords.c, NormalFlowWords; project.c).
     let swmm_normal_flow = match opt("NORMAL_FLOW_LIMITED")
@@ -1394,6 +1399,7 @@ conduits in the file, {} segments; --max-segment none keeps one link per conduit
         options,
         file_links,
         swmm_normal_flow,
+        swmm_damping,
         notes,
         controls,
     })

@@ -1018,8 +1018,10 @@ pub struct StepOptions {
     pub momentum: Momentum,
     /// The advection scheme of conduits (spec 4.3).
     pub conduit_advection: ConduitAdvection,
-    /// SWMM's partial inertial damping of conduit advection (`INERTIAL_DAMPING PARTIAL`,
-    /// spec 4.3). `false` keeps the full advection term at every Froude number (`NONE`).
+    /// EPA SWMM's partial inertial damping of conduit advection (`INERTIAL_DAMPING PARTIAL`).
+    /// Off by default: conduits keep the full advection term at every Froude number (spec 4.3).
+    /// The SWMM 5 compatibility mode sets it from the file (spec 8); `--partial-damping` turns
+    /// it on in the core engine, for comparison.
     pub conduit_damping: bool,
     /// Least weight of the new flow in each structure's volume transfer over a step: 1/2 is
     /// trapezoidal (EPA SWMM averages old and new flows), 1 fully implicit. Each structure
@@ -1174,7 +1176,7 @@ impl Default for StepOptions {
             theta: 1.0,
             experimental_theta: false,
             momentum: Momentum::Full,
-            conduit_damping: true,
+            conduit_damping: false,
             conduit_advection: ConduitAdvection::Upwind,
             structure_theta: 0.5,
             g: STANDARD_GRAVITY,

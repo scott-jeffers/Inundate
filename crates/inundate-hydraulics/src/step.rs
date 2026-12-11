@@ -2466,25 +2466,28 @@ fn solve_links(
         }
         // Volumes with clipped outflows solve with their outflow term added (spec 6.1); the
         // mass account below uses the real volumes.
-        let augmented: Vec<VolumeFn>;
-        let volumes: &[VolumeFn] = if extra.iter().all(Vec::is_empty) {
-            &net.volumes
+        let augmented: Vec<std::borrow::Cow<VolumeFn>>;
+        let newton = if extra.iter().all(Vec::is_empty) {
+            solve(&net.volumes, &edges, &anchors, &b, &mut eta, &opts.newton)?
         } else {
+            // Borrowed where nothing is added: cloning every volume (a surface cell's pixels
+            // included) on each solve cost a quarter of a coupled run's time.
             augmented = net
                 .volumes
                 .iter()
                 .zip(extra)
                 .map(|(v, x)| {
                     if x.is_empty() {
-                        v.clone()
+                        std::borrow::Cow::Borrowed(v)
                     } else {
-                        VolumeFn::Sum(std::iter::once(v.clone()).chain(x).collect())
+                        std::borrow::Cow::Owned(VolumeFn::Sum(
+                            std::iter::once(v.clone()).chain(x).collect(),
+                        ))
                     }
                 })
                 .collect();
-            &augmented
+            solve(&augmented, &edges, &anchors, &b, &mut eta, &opts.newton)?
         };
-        let newton = solve(volumes, &edges, &anchors, &b, &mut eta, &opts.newton)?;
         last = Some(eta.clone());
         work.add(&newton);
 

@@ -12,6 +12,7 @@ pub mod controls;
 pub mod coupled;
 pub mod inp;
 pub mod mathexpr;
+pub mod raster;
 
 use inundate_geom::{AreaCurve, Prismatic, Section, StorageVolume, VolumeFn};
 use inundate_hydraulics::culvert::InletControl;

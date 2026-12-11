@@ -352,7 +352,18 @@ pub fn solve(
     // soon as the largest residual ratio fails to fall, and the nested iteration then runs
     // from the starting levels as if it had not been tried. It accepts only by the final test.
     if warm && opts.plain_newton_steps > 0 {
-        let mut x = start.clone();
+        // A volume below its bed starts at its bed: there V's right derivative is its plan
+        // area, so the first step sees the storage that water arriving fills. Below the bed
+        // the slope is zero, and the first step was spent reaching the bed (spec 5.2.1).
+        let mut x: Vec<f64> = (0..n)
+            .map(|i| {
+                if connected[i] {
+                    start[i].max(bottom(i))
+                } else {
+                    start[i]
+                }
+            })
+            .collect();
         let mut best = f64::INFINITY;
         let mut steps = 0;
         loop {

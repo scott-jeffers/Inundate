@@ -295,6 +295,7 @@ fn is_closed(s: &Section) -> bool {
         Section::Circular { .. } => true,
         Section::Trapezoid { closed, .. } => closed,
         Section::Shaped(ref sh) => !sh.is_open(),
+        Section::Barrels { ref one, .. } => is_closed(one),
     }
 }
 

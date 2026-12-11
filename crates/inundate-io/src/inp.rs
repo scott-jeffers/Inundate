@@ -506,6 +506,8 @@ depths that control rules read"
     let mut xsec: HashMap<String, Section> = HashMap::new();
     // The shape keyword of each link's section, for the weirs' shape checks.
     let mut xsec_shape: HashMap<String, String> = HashMap::new();
+    // Each conduit's number of barrels, where more than one.
+    let mut barrels: HashMap<String, u32> = HashMap::new();
     for r in rows("XSECTIONS", 6)? {
         let shape = r[1].to_ascii_uppercase();
         if shape == "IRREGULAR" {
@@ -537,11 +539,18 @@ depths that control rules read"
                 num(&r, 5, "geometry")?,
             ]
         };
-        if opt_num(&r, 6).is_some_and(|b| b != 1.0) {
-            return Err(bad(format!(
-                "link {}: multiple barrels are not supported yet",
-                r[0]
-            )));
+        // Barrels (EPA SWMM reads them with `atoi` and refuses fewer than one; they count for
+        // conduits only, so they are applied when the conduit is read).
+        if let Some(b) = r.get(6) {
+            let count = b
+                .parse::<f64>()
+                .ok()
+                .filter(|c| c.is_finite() && *c >= 1.0 && *c < 256.0)
+                .ok_or_else(|| bad(format!("link {}: invalid number of barrels {b}", r[0])))?;
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            if count.trunc() > 1.0 {
+                barrels.insert(r[0].clone(), count.trunc() as u32);
+            }
         }
         if opt_num(&r, 7).is_some_and(|c| c != 0.0) {
             return Err(bad(format!(
@@ -689,7 +698,13 @@ depths that control rules read"
             .map_or_else(|| num(&r, 4, "conduit roughness"), Ok)?,
             in_offset: offset(5, &r[1])?,
             out_offset: offset(6, &r[2])?,
-            section: Some(section),
+            section: Some(match barrels.get(&id) {
+                Some(&count) => Section::Barrels {
+                    count,
+                    one: Box::new(section),
+                },
+                None => section,
+            }),
         });
     }
 

@@ -40,6 +40,7 @@ fn random_network(rng: &mut Rng, n: usize) -> Network {
             z_to: inverts[b],
             flap_gate: false,
             closed: false,
+            inlet_control: None,
         });
     }
     let volumes = (0..n)
@@ -325,6 +326,7 @@ fn draining_to_a_boundary_balances() {
             z_to: -1.0,
             flap_gate: false,
             closed: false,
+            inlet_control: None,
         });
         let mut s = State {
             eta: net
@@ -410,6 +412,7 @@ fn a1d001_normal_depth_by_time_stepping() {
                 z_to: inverts[i] - 0.2,
                 flap_gate: false,
                 closed: false,
+                inlet_control: None,
             })
             .collect();
         conduits.shrink_to_fit();
@@ -492,6 +495,7 @@ fn a1d002_surcharged_grade_line_by_time_stepping() {
             z_to: inverts[i] - 0.1,
             flap_gate: false,
             closed: false,
+            inlet_control: None,
         })
         .collect();
     let volumes: Vec<VolumeFn> = (0..5)
@@ -587,6 +591,7 @@ fn a1d005_backwater_through_manholes() {
             z_to: inverts[i] - 0.05,
             flap_gate: false,
             closed: false,
+            inlet_control: None,
         })
         .collect();
     let volumes: Vec<VolumeFn> = (0..20)
@@ -672,6 +677,7 @@ fn backflow_fills_a_nearly_dry_storage() {
             z_to: z_out,
             flap_gate: false,
             closed: false,
+            inlet_control: None,
         }],
         structures: Vec::new(),
         faces: Vec::new(),
@@ -732,6 +738,7 @@ fn normal_flow_limit_caps_a_steep_pipe_at_its_upstream_normal_flow() {
                 z_to: -drop,
                 flap_gate: false,
                 closed: false,
+                inlet_control: None,
             }],
             structures: Vec::new(),
             faces: Vec::new(),
@@ -789,6 +796,7 @@ fn swmm_momentum_reproduces_epa_swmm_conduit_update() {
             z_to: z2,
             flap_gate: false,
             closed: false,
+            inlet_control: None,
         }],
         structures: Vec::new(),
         faces: Vec::new(),
@@ -866,6 +874,7 @@ fn swmm_end_conditions_hold_an_offset_end_at_critical_depth() {
             z_to,
             flap_gate: false,
             closed: false,
+            inlet_control: None,
         }],
         structures: Vec::new(),
         faces: Vec::new(),
@@ -959,6 +968,7 @@ fn upwinded_conduit_advection_keeps_a_near_critical_chain_steady() {
             z_to: z(i + 1),
             flap_gate: false,
             closed: false,
+            inlet_control: None,
         })
         .collect();
     let net = Network {
@@ -1065,6 +1075,7 @@ fn surcharged_reach_meets_a_free_surface_profile() {
             z_to: inverts[i] - s0 * len,
             flap_gate: false,
             closed: false,
+            inlet_control: None,
         })
         .collect();
     let volumes: Vec<VolumeFn> = (0..nseg)
@@ -1145,6 +1156,7 @@ fn a_conduit_film_does_not_limit_the_time_step() {
             z_to: z_dn,
             flap_gate: false,
             closed: false,
+            inlet_control: None,
         }],
         structures: Vec::new(),
         faces: Vec::new(),
@@ -1232,6 +1244,7 @@ fn a_pressurization_front_conserves_momentum() {
                 z_to: 0.0,
                 flap_gate: false,
                 closed: false,
+                inlet_control: None,
             })
             .collect(),
         structures: Vec::new(),
@@ -1305,6 +1318,7 @@ fn a_dead_end_branch_takes_no_through_flow_momentum() {
         z_to,
         flap_gate: false,
         closed: false,
+        inlet_control: None,
     };
     let yn = section_normal_depth(&Section::circular(d), n, 0.005, q_in);
     let conduits = vec![
@@ -1320,6 +1334,7 @@ fn a_dead_end_branch_takes_no_through_flow_momentum() {
             z_to: z[1],
             flap_gate: false,
             closed: false,
+            inlet_control: None,
         },
     ];
     let volumes = vec![
@@ -1386,6 +1401,7 @@ fn a_rising_pipe_passes_nothing_below_its_lip() {
             z_to: 1.5,
             flap_gate: false,
             closed: false,
+            inlet_control: None,
         }],
         structures: Vec::new(),
         faces: Vec::new(),

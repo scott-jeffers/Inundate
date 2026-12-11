@@ -945,3 +945,84 @@ fn barrels_carry_their_share_at_one_barrels_depth() {
     let (h, swmm) = (at(&csv, "JP1", 3), at(reference, "JP1", 3));
     assert!((h - swmm).abs() < 0.01, "JP1: {h} ft, EPA SWMM {swmm} ft");
 }
+
+/// Spec 6.1: a culvert under inlet control passes, at steady inflow, exactly its inlet's
+/// rating, so its headwater is the rating's inverse at that flow, as in EPA SWMM
+/// (`culverts.inp`; `docs/results/inp-culverts.md`). The same box without a culvert code
+/// stands far lower: its flow is then limited by its momentum equation alone.
+#[test]
+fn culverts_pass_their_inlet_rating() {
+    use inundate_geom::Section;
+    use inundate_hydraulics::culvert::InletControl;
+    use inundate_io::inp::simulate_inp;
+    const FT: f64 = 0.3048;
+    let mut im = parse_inp(include_str!("swmm/culverts.inp"), Some(150.0)).expect("parses");
+    let mut state = im.model.initial_state();
+    let (csv, sum) = simulate_inp(&mut im, &mut state, 5.0, 0.9).expect("runs");
+    assert!(sum.mass_error < 1e-4, "{sum:?}");
+    let at = |text: &str, id: &str, col: usize| -> f64 {
+        text.lines()
+            .filter(|l| l.starts_with("21600,"))
+            .find_map(|l| {
+                let f: Vec<&str> = l.split(',').collect();
+                (f[1] == id).then(|| f[col].parse().expect("value"))
+            })
+            .expect("element")
+    };
+    let reference = include_str!("swmm/culverts.report.csv");
+    let boxed = Section::Trapezoid {
+        bottom: 5.0 * FT,
+        left: 0.0,
+        right: 0.0,
+        depth: 3.0 * FT,
+        closed: true,
+    };
+    for (pond, link, code, section, q_cfs) in [
+        ("PB", "CB", 9, boxed, 150.0),
+        ("PC", "CC", 4, Section::circular(3.0 * FT), 50.0),
+    ] {
+        let ic = InletControl::new(code, &section, 0.02)
+            .expect("rises")
+            .expect("a culvert");
+        let q = q_cfs * FT * FT * FT;
+        let (mut lo, mut hi) = (0.0, 30.0);
+        for _ in 0..200 {
+            let mid = 0.5 * (lo + hi);
+            if ic.rate(mid).0 < q {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        let headwater = lo / FT;
+        // At every reported time the flow is at most the rating of the headwater.
+        let series = |id: &str, col: usize| -> Vec<f64> {
+            csv.lines()
+                .filter_map(|l| {
+                    let f: Vec<&str> = l.split(',').collect();
+                    (f.len() > col && f[1] == id).then(|| f[col].parse().expect("value"))
+                })
+                .collect()
+        };
+        let (hw, flow) = (series(pond, 3), series(link, 4));
+        assert!(hw.len() > 20 && hw.len() == flow.len());
+        for (h, q) in hw.iter().zip(&flow) {
+            let cap = ic.rate(h * FT).0 / (FT * FT * FT);
+            assert!(
+                *q <= cap * (1.0 + 1e-9) + 1e-9,
+                "{link}: {q} cfs over the rating {cap} cfs at {h} ft"
+            );
+        }
+        let (h, swmm) = (at(&csv, pond, 3), at(reference, pond, 3));
+        assert!((at(&csv, link, 4) - q_cfs).abs() < 1e-6 * q_cfs, "{link}");
+        assert!(
+            (h - headwater).abs() < 1e-6,
+            "{pond}: {h} ft against the rating's {headwater} ft"
+        );
+        assert!(
+            (h - swmm).abs() < 1e-3,
+            "{pond}: {h} ft, EPA SWMM {swmm} ft"
+        );
+    }
+    assert!(at(&csv, "PN", 3) < 0.5 * at(&csv, "PB", 3));
+}

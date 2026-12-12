@@ -676,6 +676,12 @@ impl Section {
                 return (moment(hi) - moment(lo)) / (hi - lo);
             }
         }
+        // A transect's area is piecewise quadratic: its integral in closed form, piece by piece.
+        if let Self::Shaped(sh) = self
+            && let Some(total) = sh.area_integral(lo, hi)
+        {
+            return total / (hi - lo);
+        }
         // Gauss–Legendre on each smooth piece: between the shape's knots, and above full depth.
         let mut cuts = match self {
             Self::Shaped(s) => s.knots(),

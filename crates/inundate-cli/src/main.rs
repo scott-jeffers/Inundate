@@ -6,6 +6,8 @@
 //!                             [--wave-courant C] [--theta T] [--max-segment M|none] [--swmm5] [--beyond-routing-step] [--out results.csv]
 //! inundate couple <coupling.json> [--dt-max S] [--courant C] [--local-inertial]
 //!                             [--damped-advection] [--end-area-advection] [--wave-courant C] [--theta T] [--out results.csv]
+//! inundate couple <coupling.json> --save-at T --save-state snapshot.txt [options]
+//! inundate couple <coupling.json> --state snapshot.txt [--for S | --steps N] [--final-state final.txt] [--out results.csv] [options]
 //! inundate run <model.inp> --save-at T --save-state snapshot.txt [options]
 //! inundate bench <model.inp> --state snapshot.txt (--steps N | --for S) [--out final-state.txt] [--bottoms bottoms.txt] [options]
 //! ```
@@ -18,6 +20,12 @@
 //! `S` simulated seconds) from it as `run` would, and prints the wall-clock time per step: a step-cost benchmark that
 //! takes seconds instead of a whole storm. Its `--out` writes the final state, so two builds
 //! can be checked for identical results by comparing those files.
+//!
+//! `couple` takes the same `--save-at T --save-state F`, stopping at the first output time at
+//! or after `T`. With `--state F` it resumes from a saved state, for `S` simulated seconds or
+//! `N` steps if given, else to the end, and prints the wall time; `--final-state` writes the
+//! state it stops at. A resumed run takes the same steps, bit for bit, as one that did not
+//! stop. Every run prints the solver's work, and its breakdown by cause.
 //!
 //! `--max-segment` (default 150 m) splits longer conduits into equal segments (spec 3.1);
 //! `--max-segment none` keeps one link per conduit, SWMM's layout. `--swmm5` is the SWMM 5
@@ -32,7 +40,7 @@
 #![forbid(unsafe_code)]
 
 use inundate_hydraulics::step::{ConduitAdvection, FaceAdvection, Momentum, StepOptions};
-use inundate_io::coupled::{parse_coupling_in, simulate_coupled};
+use inundate_io::coupled::{parse_coupling_in, simulate_coupled_span};
 use inundate_io::inp::{InpModel, Span, parse_inp, simulate_inp, simulate_inp_span};
 use inundate_io::{
     DEFAULT_MAX_SEGMENT_M, parse_network_with, read_state, results_csv, simulate, write_state,
@@ -41,7 +49,7 @@ use std::process::ExitCode;
 
 const USAGE: &str = "usage: inundate run <network.json | model.inp> [--duration S] \
 [--dt-max S] [--courant C] [--local-inertial] [--damped-advection] [--end-area-advection] [--partial-damping] [--wave-courant C] [--theta T] [--max-segment M|none] [--swmm5] [--beyond-routing-step] [--out results.csv]\n       inundate couple <coupling.json> \
-[--dt-max S] [--courant C] [--local-inertial] [--damped-advection] [--end-area-advection] [--wave-courant C] [--theta T] [--out results.csv]\n       inundate run <model.inp> --save-at T --save-state snapshot.txt [options]\n       inundate bench <model.inp> --state snapshot.txt (--steps N | --for S) [--out final-state.txt] [--bottoms bottoms.txt] [options]";
+[--dt-max S] [--courant C] [--local-inertial] [--damped-advection] [--end-area-advection] [--wave-courant C] [--theta T] [--out results.csv]\n       inundate couple <coupling.json> --save-at T --save-state snapshot.txt [options]\n       inundate couple <coupling.json> --state snapshot.txt [--for S | --steps N] [--final-state final.txt] [--out results.csv] [options]\n       inundate run <model.inp> --save-at T --save-state snapshot.txt [options]\n       inundate bench <model.inp> --state snapshot.txt (--steps N | --for S) [--out final-state.txt] [--bottoms bottoms.txt] [options]";
 
 struct Args {
     coupled: bool,
@@ -67,6 +75,8 @@ struct Args {
     max_segment: Option<f64>,
     out: Option<String>,
     bottoms: Option<String>,
+    /// Where `couple` writes the state it stops at.
+    final_state: Option<String>,
 }
 
 fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
@@ -100,6 +110,7 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
         max_segment: Some(DEFAULT_MAX_SEGMENT_M),
         out: None,
         bottoms: None,
+        final_state: None,
     };
     let num = |v: Option<String>, flag: &str| -> Result<f64, String> {
         v.ok_or(format!("{flag} needs a value"))?
@@ -132,6 +143,9 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
                 };
             }
             "--out" => a.out = Some(it.next().ok_or("--out needs a path")?),
+            "--final-state" => {
+                a.final_state = Some(it.next().ok_or("--final-state needs a path")?);
+            }
             "--bottoms" => a.bottoms = Some(it.next().ok_or("--bottoms needs a path")?),
             "--save-at" => a.save_at = Some(num(it.next(), "--save-at")?),
             "--save-state" => a.save_state = Some(it.next().ok_or("--save-state needs a path")?),
@@ -190,14 +204,38 @@ fn couple(a: &Args) -> Result<(), String> {
     if a.duration.is_some() {
         return Err("couple takes its duration from the file".into());
     }
+    if a.save_at.is_some() != a.save_state.is_some() {
+        return Err("--save-at and --save-state go together".into());
+    }
+    if a.state.is_none() && (a.steps.is_some() || a.span_s.is_some()) {
+        return Err("--steps and --for apply to a run from --state".into());
+    }
     let mut state = cm.initial_state();
-    let (csv, sum) = simulate_coupled(&mut cm, &mut state, a.dt_max, a.courant, &options(a))
-        .map_err(|e| e.to_string())?;
+    let mut t0 = 0.0;
+    if let Some(path) = &a.state {
+        let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+        let (t, s) = read_state(&text)?;
+        if s.eta.len() != state.eta.len() || s.q.len() != state.q.len() {
+            return Err(format!("{path}: the state does not fit this model"));
+        }
+        (t0, state) = (t, s);
+    }
+    let span = Span {
+        start: t0,
+        max_steps: a.steps,
+        end: a.span_s.map(|s| t0 + s),
+        save_at: a.save_at,
+    };
+    let clock = std::time::Instant::now();
+    let (csv, sum, t) =
+        simulate_coupled_span(&mut cm, &mut state, a.dt_max, a.courant, &options(a), &span)
+            .map_err(|e| e.to_string())?;
+    let secs = clock.elapsed().as_secs_f64();
     let (network, surface) = cm.stored(&state);
     eprintln!(
-        "inundate: {} s in {} steps ({} Courant-limited); total |mass error| {:.3e} m³; \
-in {:.6} m³, out {:.6} m³, stored {:.6} m³ (network {:.6}, surface {:.6})",
-        cm.duration_s,
+        "inundate: t = {t0} s to {t} s in {} steps ({} Courant-limited), {secs:.3} s wall; \
+total |mass error| {:.3e} m³; in {:.6} m³, out {:.6} m³, stored {:.6} m³ (network {:.6}, \
+surface {:.6})",
         sum.steps,
         sum.courant_limited,
         sum.mass_error,
@@ -212,8 +250,17 @@ in {:.6} m³, out {:.6} m³, stored {:.6} m³ (network {:.6}, surface {:.6})",
         "inundate work: {} solves, {} outer, {} linear solves, {} cg iterations",
         w.solves, w.outer, w.linear_solves, w.cg_iterations
     );
+    eprintln!("inundate work by cause: {}", w.breakdown());
+    if let Some(path) = &a.save_state {
+        std::fs::write(path, write_state(t, &state)).map_err(|e| format!("{path}: {e}"))?;
+        eprintln!("inundate: state at t = {t} s written to {path}");
+    }
+    if let Some(path) = &a.final_state {
+        std::fs::write(path, write_state(t, &state)).map_err(|e| format!("{path}: {e}"))?;
+    }
     match &a.out {
         Some(p) => std::fs::write(p, csv).map_err(|e| format!("{p}: {e}"))?,
+        None if a.save_state.is_some() || a.final_state.is_some() => {}
         None => print!("{csv}"),
     }
     Ok(())
@@ -346,6 +393,7 @@ fn bench_inp(a: &Args, im: &mut InpModel, dt_max: f64) -> Result<(), String> {
         "inundate bench work: {} solves, {} outer, {} linear solves, {} cg iterations",
         w.solves, w.outer, w.linear_solves, w.cg_iterations
     );
+    eprintln!("inundate bench work by cause: {}", w.breakdown());
     if let Some(p) = &a.out {
         std::fs::write(p, write_state(t, &state)).map_err(|e| format!("{p}: {e}"))?;
     }

@@ -97,6 +97,13 @@ pub struct NewtonStats {
     pub linear_solves: usize,
     /// Conjugate-gradient iterations over all those linear solves.
     pub cg_iterations: usize,
+    /// Of the linear solves, those of the plain-Newton phase (step 2a), kept or abandoned.
+    pub plain_linear_solves: usize,
+    /// Of the conjugate-gradient iterations, those of the plain-Newton phase.
+    pub plain_cg_iterations: usize,
+    /// Linear solves whose conjugate gradient stopped short of its tolerance (at its
+    /// iteration limit), whether or not Newton then accepted the step.
+    pub unconverged_linear_solves: usize,
 }
 
 /// Why [`solve`] failed.
@@ -345,6 +352,9 @@ pub fn solve<V: std::borrow::Borrow<VolumeFn>>(
         inner_monotone: true,
         linear_solves: 0,
         cg_iterations: 0,
+        plain_linear_solves: 0,
+        plain_cg_iterations: 0,
+        unconverged_linear_solves: 0,
     };
     let mut f = vec![0.0; n];
     let mut mag = vec![0.0; n];
@@ -414,6 +424,9 @@ pub fn solve<V: std::borrow::Borrow<VolumeFn>>(
             let cg = pcg(&m, &rhs, &mut delta, opts.cg);
             stats.linear_solves += 1;
             stats.cg_iterations += cg.iterations;
+            stats.plain_linear_solves += 1;
+            stats.plain_cg_iterations += cg.iterations;
+            stats.unconverged_linear_solves += usize::from(!cg.converged);
             if !cg.residual.is_finite() || cg.residual > 0.5 * inundate_linalg::norm(&rhs) {
                 break;
             }
@@ -513,6 +526,7 @@ pub fn solve<V: std::borrow::Borrow<VolumeFn>>(
             let cg = pcg(&m, &rhs, &mut delta, opts.cg);
             stats.linear_solves += 1;
             stats.cg_iterations += cg.iterations;
+            stats.unconverged_linear_solves += usize::from(!cg.converged);
             // A linear solve that falls short of its tolerance is acceptable if it still
             // reduced the residual substantially; Newton's own test decides convergence.
             if !cg.residual.is_finite() || cg.residual > 0.5 * inundate_linalg::norm(&rhs) {

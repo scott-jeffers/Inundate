@@ -4,8 +4,8 @@
 
 use inundate_geom::{Prismatic, Section, VolumeFn};
 use inundate_hydraulics::step::{
-    Conduit, End, Network, Rating, RatingCurve, State, StepOptions, Structure, StructureKind, Weir,
-    step,
+    Conduit, End, Network, Rating, RatingCurve, SolverWork, State, StepOptions, Structure,
+    StructureKind, Weir, step,
 };
 use inundate_testkit::Rng;
 
@@ -239,6 +239,7 @@ fn pumped_wet_well_settles_on_the_curve() {
 #[test]
 fn random_networks_with_structures_conserve_mass() {
     let mut rng = Rng::new(52);
+    let mut total_work = SolverWork::default();
     for case in 0..100 {
         let n = 2 + rng.index(12);
         let volumes: Vec<VolumeFn> = (0..n)
@@ -293,6 +294,20 @@ fn random_networks_with_structures_conserve_mass() {
                 &StepOptions::default(),
             )
             .unwrap_or_else(|e| panic!("case {case}: {e}"));
+            // Every solve after the step's first has one counted cause.
+            assert_eq!(
+                r.work.solves,
+                1 + r.work.resolves(),
+                "case {case}: {:?}",
+                r.work
+            );
+            assert_eq!(r.work.pressure_resolves, r.pressure_resolves, "case {case}");
+            assert_eq!(
+                r.work.reversal_resolves + r.work.regime_resolves + r.work.culvert_resolves,
+                r.one_way_resolves,
+                "case {case}"
+            );
+            total_work.add_work(&r.work);
             let total: f64 = net
                 .volumes
                 .iter()
@@ -312,6 +327,13 @@ fn random_networks_with_structures_conserve_mass() {
             );
         }
     }
+    // The causes checked above occur: reversed pumps, outlets changing regime, and pass B.
+    assert!(
+        total_work.reversal_resolves > 0
+            && total_work.regime_resolves > 0
+            && total_work.pass_b_resolves > 0,
+        "{total_work:?}"
+    );
 }
 
 fn exchange(crest: f64) -> StructureKind {

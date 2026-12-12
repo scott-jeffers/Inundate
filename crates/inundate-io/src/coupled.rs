@@ -8,6 +8,7 @@
 //! error, never ignored.
 
 use super::{ModelError, RawNetwork, build_model};
+use crate::inp::Span;
 use inundate_hydraulics::step::{
     End, Network, SolverWork, State, StepOptions, Structure, StructureKind, stable_dt, step,
 };
@@ -967,6 +968,32 @@ pub fn simulate_coupled(
     courant: f64,
     opts: &StepOptions,
 ) -> Result<(String, CoupledSummary), ModelError> {
+    simulate_coupled_span(cm, state, dt_max, courant, opts, &Span::default())
+        .map(|(csv, sum, _)| (csv, sum))
+}
+
+/// [`simulate_coupled`] over part of the duration, for snapshots and step-cost benchmarks, as
+/// [`crate::inp::simulate_inp_span`] does for a `.inp` model: from `span.start` (with `state`
+/// the state at that time) to the end of the duration, or to `span.max_steps` steps, or to
+/// `span.end`, or to the first output time at or after `span.save_at`, whichever comes first.
+/// Returns the rows written (at `t = 0` only when starting there, then at each output time),
+/// the summary, and the time it stopped at.
+///
+/// A run's steps depend only on the state and the time, so a run resumed from a state saved
+/// at an output time takes the same steps, bit for bit, as one that did not stop there. The
+/// summary's accounts (inflow, outflow, mass error, work) count from `span.start`.
+///
+/// # Errors
+///
+/// As [`simulate_coupled`].
+pub fn simulate_coupled_span(
+    cm: &mut CoupledModel,
+    state: &mut State,
+    dt_max: f64,
+    courant: f64,
+    opts: &StepOptions,
+    span: &Span,
+) -> Result<(String, CoupledSummary, f64), ModelError> {
     let mut sum = CoupledSummary {
         steps: 0,
         courant_limited: 0,
@@ -985,13 +1012,16 @@ pub fn simulate_coupled(
     } else {
         COUPLED_HEADER
     });
-    if !surface_only {
+    if !surface_only && span.start == 0.0 {
         csv.push_str(&cm.rows(state, 0.0, &sum));
     }
-    let mut t = 0.0;
-    let mut k_out = 1_u32;
-    while t < cm.duration_s - 1e-9 {
+    let mut t = span.start;
+    // The first output time after the start.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let mut k_out = (span.start / cm.output_interval_s + 1e-9).floor() as u32 + 1;
+    while t < cm.duration_s - 1e-9 && span.max_steps.is_none_or(|m| sum.steps < m) {
         let next_out = (f64::from(k_out) * cm.output_interval_s).min(cm.duration_s);
+        let next_out = span.end.map_or(next_out, |e| next_out.min(e));
         cm.model.update_outfalls(state, opts.g);
         // Split what is left of the output interval into equal steps no longer than the
         // limits, rather than ending it with a short step: a step much shorter than its
@@ -1037,9 +1067,14 @@ pub fn simulate_coupled(
                 csv.push_str(&rows);
             }
             k_out += 1;
+            if span.save_at.is_some_and(|s| t >= s - 1e-9)
+                || span.end.is_some_and(|e| t >= e - 1e-9)
+            {
+                break;
+            }
         }
     }
-    Ok((csv, sum))
+    Ok((csv, sum, t))
 }
 
 #[cfg(test)]
@@ -1118,6 +1153,62 @@ mod tests {
             parse_coupling(&uphill),
             Err(ModelError::Unsupported(_))
         ));
+    }
+    #[test]
+    fn a_run_resumed_from_a_saved_state_takes_the_same_steps() {
+        let opts = StepOptions::default();
+        let mut cm = parse_coupling(YARD).expect("parses");
+        let mut whole = cm.initial_state();
+        let (csv, sum) = simulate_coupled(&mut cm, &mut whole, 10.0, 0.9, &opts).expect("runs");
+        // Every solve after a step's first has one counted cause.
+        assert_eq!(
+            sum.work.solves,
+            sum.steps + sum.work.resolves(),
+            "{:?}",
+            sum.work
+        );
+
+        let mut cm = parse_coupling(YARD).expect("parses");
+        let mut part = cm.initial_state();
+        let save = Span {
+            save_at: Some(290.0),
+            ..Span::default()
+        };
+        let (_, first, t) =
+            simulate_coupled_span(&mut cm, &mut part, 10.0, 0.9, &opts, &save).expect("runs");
+        assert!(
+            (t - 300.0).abs() < 1e-12,
+            "stopped at the next output time, {t}"
+        );
+        let (t, mut part) = crate::read_state(&crate::write_state(t, &part)).expect("reads");
+        let resume = Span {
+            start: t,
+            ..Span::default()
+        };
+        let mut cm = parse_coupling(YARD).expect("parses");
+        let (rest_csv, rest, end) =
+            simulate_coupled_span(&mut cm, &mut part, 10.0, 0.9, &opts, &resume).expect("runs");
+        assert!((end - 900.0).abs() < 1e-12);
+        assert_eq!(first.steps + rest.steps, sum.steps);
+        let mut work = first.work;
+        work.add_work(&rest.work);
+        assert_eq!(work, sum.work);
+        let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits(&part.eta), bits(&whole.eta));
+        assert_eq!(bits(&part.q), bits(&whole.q));
+        assert_eq!(bits(&part.face_area), bits(&whole.face_area));
+        // The rows after the save are the same, except the accounts, which count from it.
+        let after = |c: &str| -> Vec<String> {
+            c.lines()
+                .filter(|l| {
+                    l.split(',').next().and_then(|t| t.parse::<f64>().ok()) > Some(300.0)
+                        && !l.contains(",account,")
+                })
+                .map(str::to_string)
+                .collect()
+        };
+        assert!(!after(&csv).is_empty());
+        assert_eq!(after(&rest_csv), after(&csv));
     }
 }
 

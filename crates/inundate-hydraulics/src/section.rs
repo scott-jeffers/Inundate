@@ -20,6 +20,8 @@ fn rising_limit(section: &Section) -> f64 {
     match *section {
         Section::Circular { d } => 0.9381 * d,
         Section::Trapezoid { depth, .. } => (1.0 - 1e-12) * depth,
+        // The section factor of `count` barrels is `count` times one barrel's.
+        Section::Barrels { ref one, .. } => rising_limit(one),
         Section::Shaped(ref s) => {
             let d = s.depth();
             let factor = |h: f64| {

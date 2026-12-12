@@ -559,6 +559,16 @@ pub enum Section {
     },
     /// Any other EPA SWMM shape (design spec 3.3).
     Shaped(Shape),
+    /// `count` identical barrels side by side, each of section `one` (EPA SWMM's barrels;
+    /// spec 3.3). Areas, wetted perimeters, widths and volumes are `count` times those of one
+    /// barrel, so the hydraulic radius, the velocity, the hydraulic depth and the critical
+    /// depth of the flow are those of one barrel carrying its share.
+    Barrels {
+        /// Number of barrels, at least 2.
+        count: u32,
+        /// One barrel's section (not itself `Barrels`).
+        one: Box<Section>,
+    },
 }
 
 impl Section {
@@ -587,6 +597,18 @@ impl Section {
                     && (bottom > 0.0 || left + right > 0.0)
             }
             Self::Shaped(ref s) => s.depth() > 0.0 && s.full_area() > 0.0,
+            Self::Barrels { count, ref one } => {
+                count >= 2 && !matches!(**one, Self::Barrels { .. }) && one.is_valid()
+            }
+        }
+    }
+
+    /// One barrel's section, and the number of barrels (1 unless [`Section::Barrels`]).
+    #[must_use]
+    pub fn barrel(&self) -> (&Section, u32) {
+        match self {
+            Self::Barrels { count, one } => (one, *count),
+            s => (s, 1),
         }
     }
 
@@ -597,6 +619,7 @@ impl Section {
             Self::Circular { d } => d,
             Self::Trapezoid { depth, .. } => depth,
             Self::Shaped(ref s) => s.depth(),
+            Self::Barrels { ref one, .. } => one.depth(),
         }
     }
 
@@ -616,6 +639,7 @@ impl Section {
                 h * (bottom + 0.5 * (left + right) * h)
             }
             Self::Shaped(ref s) => s.area(h),
+            Self::Barrels { count, ref one } => f64::from(count) * one.area(h),
         }
     }
 
@@ -631,6 +655,9 @@ impl Section {
         } else {
             (b.max(0.0), a.max(0.0))
         };
+        if let Self::Barrels { count, one } = self {
+            return f64::from(*count) * one.mean_area(a, b);
+        }
         let full = self.depth();
         if hi - lo <= 1e-12 * full {
             return self.area(0.5 * (lo + hi));
@@ -692,6 +719,7 @@ impl Section {
                 bottom + sides + lid
             }
             Self::Shaped(ref s) => s.perimeter(h),
+            Self::Barrels { count, ref one } => f64::from(count) * one.perimeter(h),
         }
     }
 
@@ -720,6 +748,7 @@ impl Section {
                 }
             }
             Self::Shaped(ref s) => s.top_width(h),
+            Self::Barrels { count, ref one } => f64::from(count) * one.top_width(h),
         }
     }
 
@@ -733,6 +762,9 @@ impl Section {
                 VolumeFn::Trapezoid(Trapezoid::new(invert, self.clone(), length))
             }
             Self::Shaped(ref s) => s.volume_fn(invert, length),
+            // Volume is length times area: `count` barrels hold what one `count` times as
+            // long would.
+            Self::Barrels { count, ref one } => one.volume_fn(invert, f64::from(count) * length),
         }
     }
 }
@@ -902,6 +934,48 @@ pub fn circle_area(d: f64, h: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Spec 3.3: `N` barrels are `N` times one barrel's area, perimeter, width, pressure area
+    /// and volume, so the hydraulic radius is one barrel's.
+    #[test]
+    fn barrels_are_copies_of_one_barrel() {
+        for one in [
+            Section::circular(0.9),
+            Section::Trapezoid {
+                bottom: 1.5,
+                left: 0.0,
+                right: 0.0,
+                depth: 0.9,
+                closed: true,
+            },
+        ] {
+            let three = Section::Barrels {
+                count: 3,
+                one: Box::new(one.clone()),
+            };
+            assert!(three.is_valid());
+            assert_eq!(three.barrel(), (&one, 3));
+            assert!((three.depth() - one.depth()).abs() < 1e-15);
+            let (vf1, vf3) = (one.volume_fn(10.0, 30.0), three.volume_fn(10.0, 10.0));
+            for i in 0..=24 {
+                let h = 1.2 * f64::from(i) / 20.0;
+                assert!((three.area(h) - 3.0 * one.area(h)).abs() < 1e-12);
+                assert!((three.perimeter(h) - 3.0 * one.perimeter(h)).abs() < 1e-12);
+                assert!((three.top_width(h) - 3.0 * one.top_width(h)).abs() < 1e-12);
+                assert!((three.mean_area(0.1, h) - 3.0 * one.mean_area(0.1, h)).abs() < 1e-12);
+                assert!((vf3.volume(10.0 + h) - vf1.volume(10.0 + h)).abs() < 1e-9);
+                assert!((vf3.slope(10.0 + h) - vf1.slope(10.0 + h)).abs() < 1e-9);
+            }
+        }
+        let nested = Section::Barrels {
+            count: 2,
+            one: Box::new(Section::Barrels {
+                count: 2,
+                one: Box::new(Section::circular(1.0)),
+            }),
+        };
+        assert!(!nested.is_valid());
+    }
 
     #[test]
     fn circle_area_known_values() {

@@ -7,6 +7,12 @@
 
 #![forbid(unsafe_code)]
 
+pub mod amg;
+
+/// Coupled rows from which [`pcg`] preconditions by smoothed-aggregation multigrid instead of
+/// Jacobi (spec 5.1).
+pub const AMG_MIN_ROWS: usize = 1000;
+
 /// A symmetric matrix in compressed sparse row form, storing both triangles.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SymmetricCsr {
@@ -272,50 +278,159 @@ pub struct CgStats {
     pub converged: bool,
 }
 
-/// Solves `A x = b` for symmetric positive definite `A` by conjugate gradients with a Jacobi
-/// preconditioner, starting from the given `x`. Zero diagonal entries are preconditioned by 1.
-pub fn pcg(a: &SymmetricCsr, b: &[f64], x: &mut [f64], opts: CgOptions) -> CgStats {
-    let n = a.dim();
-    assert!(b.len() == n && x.len() == n, "dimension mismatch");
-    let inv_d: Vec<f64> = a
-        .diagonal()
-        .iter()
-        .map(|&d| if d > 0.0 { 1.0 / d } else { 1.0 })
-        .collect();
-    let mut r = vec![0.0; n];
-    a.mul_vec(x, &mut r);
-    for i in 0..n {
-        r[i] = b[i] - r[i];
-    }
-    let target = opts.rtol * norm(b) + opts.atol;
-    let mut z: Vec<f64> = r.iter().zip(&inv_d).map(|(r, d)| r * d).collect();
+/// Jacobi iterations [`pcg`] takes on a large system before it turns to multigrid.
+pub const JACOBI_FIRST: usize = 30;
+
+/// Conjugate gradients over the active rows from the current `x` and its residual `r`, with
+/// preconditioner `m`, for at most `limit` iterations; returns the iterations taken.
+#[allow(clippy::too_many_arguments)]
+fn cg_phase(
+    active: &[usize],
+    mul: &impl Fn(&[f64], &mut [f64]),
+    dot: &impl Fn(&[f64], &[f64]) -> f64,
+    mut m: impl FnMut(&[f64], &mut [f64]),
+    x: &mut [f64],
+    r: &mut [f64],
+    target: f64,
+    limit: usize,
+) -> usize {
+    let n = x.len();
+    let mut z = vec![0.0; n];
+    m(r, &mut z);
     let mut p = z.clone();
-    let mut rz = dot(&r, &z);
+    let mut rz = dot(r, &z);
     let mut ap = vec![0.0; n];
     let mut it = 0;
-    while it < opts.max_iter && norm(&r) > target {
-        a.mul_vec(&p, &mut ap);
+    while it < limit && dot(r, r).sqrt() > target {
+        mul(&p, &mut ap);
         let pap = dot(&p, &ap);
         if pap <= 0.0 {
             break; // not positive definite along p, or converged to round-off
         }
         let alpha = rz / pap;
-        for i in 0..n {
+        for &i in active {
             x[i] += alpha * p[i];
             r[i] -= alpha * ap[i];
         }
-        for i in 0..n {
-            z[i] = r[i] * inv_d[i];
-        }
-        let rz_new = dot(&r, &z);
+        m(r, &mut z);
+        let rz_new = dot(r, &z);
         let beta = rz_new / rz;
         rz = rz_new;
-        for i in 0..n {
+        for &i in active {
             p[i] = z[i] + beta * p[i];
         }
         it += 1;
     }
-    // Report the true residual, not the recurrence.
+    it
+}
+
+/// Solves `A x = b` for symmetric positive definite `A` by preconditioned conjugate gradients,
+/// starting from the given `x`. The preconditioner is Jacobi (zero diagonal entries
+/// preconditioned by 1). From [`AMG_MIN_ROWS`] coupled rows, a solve not converged after
+/// [`JACOBI_FIRST`] iterations restarts from its current iterate preconditioned by one V-cycle
+/// of smoothed-aggregation multigrid ([`amg::Amg`]).
+///
+/// A row with no nonzero entry off its diagonal is its own equation: it is solved directly,
+/// and the iteration runs over the other rows only (spec 5.1). On a surface whose dry cells
+/// conduct nothing, most rows are such.
+pub fn pcg(a: &SymmetricCsr, b: &[f64], x: &mut [f64], opts: CgOptions) -> CgStats {
+    let n = a.dim();
+    assert!(b.len() == n && x.len() == n, "dimension mismatch");
+    let diag = a.diagonal();
+    let inv_d: Vec<f64> = diag
+        .iter()
+        .map(|&d| if d > 0.0 { 1.0 / d } else { 1.0 })
+        .collect();
+    let active: Vec<usize> = (0..n)
+        .filter(|&i| a.row(i).any(|(j, v)| j != i && v != 0.0))
+        .collect();
+    let target = opts.rtol * norm(b) + opts.atol;
+    // Isolated rows: x_i = b_i / a_ii, exactly as one preconditioned step gives it.
+    let mut is_active = vec![false; n];
+    for &i in &active {
+        is_active[i] = true;
+    }
+    for i in (0..n).filter(|&i| !is_active[i]) {
+        if diag[i] != 0.0 {
+            x[i] = b[i] / diag[i];
+        }
+    }
+    let mul_active = |v: &[f64], out: &mut [f64]| {
+        for &i in &active {
+            let mut s = 0.0;
+            for (j, aij) in a.row(i) {
+                s += aij * v[j];
+            }
+            out[i] = s;
+        }
+    };
+    let dot_active = |u: &[f64], v: &[f64]| active.iter().map(|&i| u[i] * v[i]).sum::<f64>();
+    let mut r = vec![0.0; n];
+    mul_active(x, &mut r);
+    for &i in &active {
+        r[i] = b[i] - r[i];
+    }
+    // Jacobi first; a solve still unconverged after JACOBI_FIRST iterations on a large system
+    // restarts from where it stands with the multigrid preconditioner (spec 5.1).
+    let jacobi = |r: &[f64], z: &mut [f64]| {
+        for &i in &active {
+            z[i] = r[i] * inv_d[i];
+        }
+    };
+    let large = active.len() >= AMG_MIN_ROWS;
+    let first = if large {
+        JACOBI_FIRST.min(opts.max_iter)
+    } else {
+        opts.max_iter
+    };
+    let mut it = cg_phase(
+        &active,
+        &mul_active,
+        &dot_active,
+        jacobi,
+        x,
+        &mut r,
+        target,
+        first,
+    );
+    let m = (large && it < opts.max_iter && dot_active(&r, &r).sqrt() > target)
+        .then(|| amg::Amg::new(a, &active));
+    if let Some(None) = m {
+        // Semidefinite: no multigrid; Jacobi goes on to the limit.
+        it += cg_phase(
+            &active,
+            &mul_active,
+            &dot_active,
+            jacobi,
+            x,
+            &mut r,
+            target,
+            opts.max_iter - it,
+        );
+    }
+    if let Some(Some(m)) = m {
+        let (mut rk, mut zk) = (vec![0.0; active.len()], vec![0.0; active.len()]);
+        let multigrid = |r: &[f64], z: &mut [f64]| {
+            for (k, &i) in active.iter().enumerate() {
+                rk[k] = r[i];
+            }
+            m.apply(&rk, &mut zk);
+            for (k, &i) in active.iter().enumerate() {
+                z[i] = zk[k];
+            }
+        };
+        it += cg_phase(
+            &active,
+            &mul_active,
+            &dot_active,
+            multigrid,
+            x,
+            &mut r,
+            target,
+            opts.max_iter - it,
+        );
+    }
+    // Report the true residual over every row, not the recurrence.
     a.mul_vec(x, &mut r);
     let residual = b
         .iter()

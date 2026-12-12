@@ -1416,6 +1416,9 @@ pub struct StepReport {
 
 /// Solver work, summed over water-level solves: a deterministic measure of a step's cost,
 /// free of the timing noise of a shared machine (`inundate bench`, `scripts/fastloop`).
+///
+/// Every solve after a step's first has one cause, counted below, so `solves` is the steps
+/// plus the five `*_resolves` counts.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SolverWork {
     /// Water-level solves (nested Newton calls).
@@ -1426,6 +1429,22 @@ pub struct SolverWork {
     pub linear_solves: usize,
     /// Conjugate-gradient iterations.
     pub cg_iterations: usize,
+    /// Of the linear solves, those of the plain-Newton phase (spec 5.2.1, step 2a).
+    pub plain_linear_solves: usize,
+    /// Of the conjugate-gradient iterations, those of the plain-Newton phase.
+    pub plain_cg_iterations: usize,
+    /// Linear solves whose conjugate gradient stopped short of its tolerance.
+    pub unconverged_linear_solves: usize,
+    /// Solves of a pressure pass after the first (spec 4.2), each the first of its pass.
+    pub pressure_resolves: usize,
+    /// Solves after one-way links reversed and were closed (spec 6.1).
+    pub reversal_resolves: usize,
+    /// Solves after outlets or exchanges changed regime (spec 6.1, 7).
+    pub regime_resolves: usize,
+    /// Pass-B solves of free structures (spec 6.1).
+    pub pass_b_resolves: usize,
+    /// Solves after culverts entered or left inlet control (spec 6.1).
+    pub culvert_resolves: usize,
 }
 
 impl SolverWork {
@@ -1435,6 +1454,9 @@ impl SolverWork {
         self.outer += s.outer;
         self.linear_solves += s.linear_solves;
         self.cg_iterations += s.cg_iterations;
+        self.plain_linear_solves += s.plain_linear_solves;
+        self.plain_cg_iterations += s.plain_cg_iterations;
+        self.unconverged_linear_solves += s.unconverged_linear_solves;
     }
 
     /// Adds another total.
@@ -1443,6 +1465,42 @@ impl SolverWork {
         self.outer += w.outer;
         self.linear_solves += w.linear_solves;
         self.cg_iterations += w.cg_iterations;
+        self.plain_linear_solves += w.plain_linear_solves;
+        self.plain_cg_iterations += w.plain_cg_iterations;
+        self.unconverged_linear_solves += w.unconverged_linear_solves;
+        self.pressure_resolves += w.pressure_resolves;
+        self.reversal_resolves += w.reversal_resolves;
+        self.regime_resolves += w.regime_resolves;
+        self.pass_b_resolves += w.pass_b_resolves;
+        self.culvert_resolves += w.culvert_resolves;
+    }
+
+    /// Solves after a step's first, of all causes.
+    #[must_use]
+    pub fn resolves(&self) -> usize {
+        self.pressure_resolves
+            + self.reversal_resolves
+            + self.regime_resolves
+            + self.pass_b_resolves
+            + self.culvert_resolves
+    }
+
+    /// The breakdown of the counts, as `inundate` prints it after its work line: the
+    /// plain-Newton share, the linear solves that stopped short, and the re-solves by cause.
+    #[must_use]
+    pub fn breakdown(&self) -> String {
+        format!(
+            "plain Newton {} linear solves, {} cg iterations; {} unconverged linear solves; \
+re-solves {} pressure, {} reversal, {} regime, {} pass B, {} culvert",
+            self.plain_linear_solves,
+            self.plain_cg_iterations,
+            self.unconverged_linear_solves,
+            self.pressure_resolves,
+            self.reversal_resolves,
+            self.regime_resolves,
+            self.pass_b_resolves,
+            self.culvert_resolves
+        )
     }
 }
 
@@ -1556,6 +1614,7 @@ pub fn step(
         *state = next;
         let mut work = rep.work;
         work.add_work(&r.work);
+        work.pressure_resolves += 1;
         rep = StepReport {
             work,
             pressure_resolves: rep.pressure_resolves + 1,
@@ -2536,6 +2595,7 @@ fn solve_links(
             }
             closings += 1;
             resolves += 1;
+            work.reversal_resolves += 1;
             continue;
         }
 
@@ -2656,6 +2716,7 @@ fn solve_links(
         }
         if !switched.is_empty() {
             resolves += 1;
+            work.regime_resolves += 1;
             transfers = None;
             continue;
         }
@@ -2705,6 +2766,7 @@ fn solve_links(
                 }
             }
             transfers = Some(t);
+            work.pass_b_resolves += 1;
             continue;
         }
         for &(j, _, q) in transfers.iter().flatten() {
@@ -2748,6 +2810,7 @@ fn solve_links(
         }
         if culverts_moved {
             resolves += 1;
+            work.culvert_resolves += 1;
             transfers = None;
             continue;
         }

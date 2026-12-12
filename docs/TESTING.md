@@ -19,6 +19,8 @@ Start from where the time goes, not from a guess.
 
 - `valgrind --tool=callgrind` on a short `inundate bench` span gives the share of each function.
 - `inundate bench` prints the solver's work for the span: water-level solves, outer Newton iterations, linear solves and conjugate-gradient iterations. These counts are exact and repeatable.
+- A second line, `work by cause`, splits that work. It gives the linear solves and conjugate-gradient iterations of the plain-Newton phase (spec 5.2.1, step 2a; the rest are the nested iteration's), the linear solves that stopped short of their tolerance, and the re-solves of each step by cause: pressure passes (spec 4.2), one-way reversals, regime changes of outlets and exchanges, pass B of free structures (spec 6.1) and culvert inlet control. Every solve after a step's first has exactly one of these causes, so solves = steps + re-solves; the tests check this.
+- `inundate couple` prints the same two lines for a coupled 1D–2D run. `inundate couple model.json --save-at T --save-state F` stops at the first output time at or after `T` and saves the state there. `inundate couple model.json --state F (--for S | --steps N) [--final-state G]` resumes from it and prints the wall time: a flood window of a large coupled model in minutes instead of a run from the start. A resumed run takes the same steps, bit for bit, as one that did not stop (test `a_run_resumed_from_a_saved_state_takes_the_same_steps`), so `--final-state` files from two builds can be compared with `scripts/fastloop/compare_state.py`.
 
 Write the hypothesis down, for example "each solve restarts the outer iteration from the bed, so outer iterations per solve are 6.6 mid-storm". Then the loop can confirm or refute it.
 

@@ -220,7 +220,14 @@ The user sets the maximum step. For an EPA SWMM `.inp` model it is also capped a
 `T` plus the diagonal `V'` terms is symmetric positive definite. There are two solvers:
 
 - **Small systems** (most 1D networks): sparse direct Cholesky. Planned with `faer`; pure Rust and deterministic.
-- **Large systems** (2D, and coupled 1D–2D): preconditioned conjugate gradients with aggregation algebraic multigrid (Notay-type).
+- **Large systems** (2D, and coupled 1D–2D): preconditioned conjugate gradients with aggregation algebraic multigrid.
+  - **Rows that are their own equation.** A volume with no conducting link (a dry cell, an isolated node) has a row with nothing off its diagonal. It is solved directly, and the iteration runs over the other rows only. This changes no result: on the first 2400 s of Exton_2D the results file is byte-identical.
+  - **Preconditioner.** Below 1,000 coupled rows it is Jacobi. From there it is one V-cycle of smoothed-aggregation multigrid (Vaněk, Mandel and Brezina 1996), built afresh for each linear solve:
+    - Aggregates are greedy, taken in row order: a row whose neighbours are all free becomes a root and takes them; a leftover row joins the neighbouring aggregate it is most strongly connected to. Every nonzero off-diagonal entry counts as a connection, since these matrices are M-matrices (a Laplacian plus a non-negative diagonal).
+    - Prolongation is the piecewise-constant one smoothed by one damped Jacobi step, with `ω = 4/(3ρ)`, where `ρ` is the Gershgorin bound on `ρ(D⁻¹A)`.
+    - Coarse matrices are Galerkin, `PᵀAP`, down to at most 100 unknowns, which are factored by dense Cholesky.
+    - Smoothing is one forward Gauss–Seidel sweep before the coarse correction and one backward sweep after it, so the preconditioner is symmetric positive definite, as conjugate gradients requires.
+    - **Why smoothed aggregation.** On a coupled system captured from Exton_2D (2,077 coupled rows, CG relative tolerance 1e-10), Jacobi took 93 iterations. Plain (unsmoothed) aggregation with Gauss–Seidel took 25, and smoothed aggregation 15. The Notay-type alternative (Napov and Notay 2011), plain pairwise aggregation made robust by a K-cycle, needs flexible CG; it remains an option if setup cost dominates.
   - CPU first.
   - A GPU backend after the CPU path is verified. The aim is to share this layer with Bill Katzenmeyer's Rust/CUDA solver work if it becomes open source.
   - Lessons from that work apply directly. Two examples: a race in a GPU coarse-grid factorization, and the dry-cell behaviour of polynomial smoothers. Both become tests.
@@ -688,6 +695,8 @@ The owner delegated these decisions. The recommended option was adopted in each 
 
 All DOIs were checked against Crossref on 2026-12-09, and de Almeida and Bates (2013) on 2026-12-11.
 
+- Napov, A., and Notay, Y. (2011). Algebraic analysis of aggregation-based multigrid. *Numer. Linear Algebra Appl.* 18, 539–564. doi:10.1002/nla.741
+- Vaněk, P., Mandel, J., and Brezina, M. (1996). Algebraic multigrid by smoothed aggregation for second and fourth order elliptic problems. *Computing* 56, 179–196. doi:10.1007/BF02238511
 - de Almeida, G. A. M., and Bates, P. (2013). Applicability of the local inertial approximation of the shallow water equations to flood modeling. *Water Resour. Res.* 49, 4833–4844. doi:10.1002/wrcr.20366
 - Bates, P. D., Horritt, M. S., and Fewtrell, T. J. (2010). A simple inertial formulation of the shallow water equations for efficient two-dimensional flood inundation modelling. *J. Hydrol.* 387, 33–45. doi:10.1016/j.jhydrol.2010.03.027
 - Brugnano, L., and Casulli, V. (2008). Iterative solution of piecewise linear systems. *SIAM J. Sci. Comput.* 30, 463–472. doi:10.1137/070681867

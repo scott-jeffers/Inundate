@@ -345,6 +345,160 @@ pub struct Weir {
     /// Whether the weir surcharges: above its crown it becomes an equivalent orifice;
     /// otherwise its head is capped at its height.
     pub surcharge: bool,
+    /// An EPA SWMM roadway weir (spec 6.1): `Q = C L h^{3/2}` with no crown, end sections or
+    /// Villemonte factor; `c1` and `length` as for a transverse weir.
+    pub roadway: Option<Roadway>,
+}
+
+/// How a roadway weir's discharge coefficient is found (EPA SWMM 5.2.4 `roadway.c`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Roadway {
+    /// The weir's own `c1`, whatever the heads (no road width or surface given).
+    Fixed,
+    /// FHWA HDS-5's coefficient `C_r` of the head and road width, times its submergence
+    /// factor `k_t` of the ratio of the downstream to the upstream head over the road.
+    Hds5 {
+        /// Road width in the direction of flow, m.
+        width: f64,
+        /// A gravel surface (otherwise paved).
+        gravel: bool,
+    },
+}
+
+/// Metres per foot: HDS-5's roadway tables are in feet.
+const ROAD_FT: f64 = 0.3048;
+
+/// `C_r` for `h/W ≤ 0.15`, against the head in ft, and for `h/W > 0.15`, against `h/W`, then
+/// `k_t` against the submergence ratio (EPA SWMM 5.2.4 `roadway.c`, from FHWA/RD-86/108,
+/// Figure 10); paved then gravel. Each is linear between points and held beyond its ends.
+const CR_LOW: [&[(f64, f64)]; 2] = [
+    &[(0.0, 2.85), (0.2, 2.95), (0.7, 3.03), (4.0, 3.05)],
+    &[
+        (0.0, 2.5),
+        (0.5, 2.7),
+        (1.0, 2.8),
+        (1.5, 2.9),
+        (2.0, 2.98),
+        (2.5, 3.02),
+        (3.0, 3.03),
+        (4.0, 3.05),
+    ],
+];
+const CR_HIGH: [&[(f64, f64)]; 2] = [&[(0.15, 3.05), (0.25, 3.10)], &[(0.15, 2.95), (0.30, 3.10)]];
+const KT: [&[(f64, f64)]; 2] = [
+    &[
+        (0.8, 1.0),
+        (0.85, 0.98),
+        (0.90, 0.92),
+        (0.93, 0.85),
+        (0.95, 0.80),
+        (0.97, 0.70),
+        (0.98, 0.60),
+        (0.99, 0.50),
+        (1.00, 0.40),
+    ],
+    &[
+        (0.75, 1.00),
+        (0.80, 0.985),
+        (0.83, 0.97),
+        (0.86, 0.93),
+        (0.89, 0.90),
+        (0.90, 0.87),
+        (0.92, 0.80),
+        (0.94, 0.70),
+        (0.96, 0.60),
+        (0.98, 0.50),
+        (0.99, 0.40),
+        (1.00, 0.24),
+    ],
+];
+
+/// The ratio `h/W` over which Inundate blends EPA SWMM's two `C_r` tables, from 0.15:
+/// EPA SWMM switches at 0.15 with a jump (on gravel a fall, 3.05 to 2.95).
+const ROAD_BLEND: f64 = 0.0075;
+
+/// `y(x)` and its slope on a table held beyond its ends (EPA SWMM `roadway.c`, `getY`).
+fn held(t: &[(f64, f64)], x: f64) -> (f64, f64) {
+    let (first, last) = (t[0], t[t.len() - 1]);
+    if x <= first.0 {
+        return (first.1, 0.0);
+    }
+    if x >= last.0 {
+        return (last.1, 0.0);
+    }
+    let k = t.partition_point(|&(a, _)| a < x).max(1);
+    let ((x0, y0), (x1, y1)) = (t[k - 1], t[k]);
+    let s = (y1 - y0) / (x1 - x0);
+    (y0 + s * (x - x0), s)
+}
+
+impl Roadway {
+    /// `C_r` and its slope against the head `h` ft, for road width `w` ft.
+    fn cr(gravel: bool, h: f64, w: f64) -> (f64, f64) {
+        let i = usize::from(gravel);
+        let low = |h: f64| held(CR_LOW[i], h);
+        let high = |h: f64| {
+            let (c, s) = held(CR_HIGH[i], h / w);
+            (c, s / w)
+        };
+        let r = h / w;
+        if r <= 0.15 {
+            low(h)
+        } else if r >= 0.15 + ROAD_BLEND {
+            high(h)
+        } else {
+            // Linear in h between the low table at h/W = 0.15 and the high one at the end of
+            // the blend.
+            let (h0, h1) = (0.15 * w, (0.15 + ROAD_BLEND) * w);
+            let (c0, c1) = (low(h0).0, high(h1).0);
+            let s = (c1 - c0) / (h1 - h0);
+            (c0 + s * (h - h0), s)
+        }
+    }
+}
+
+impl Weir {
+    /// A roadway weir's law without the regularization near equal levels (EPA SWMM 5.2.4
+    /// `roadway.c`, `roadway_getInflow`): `Q = C L u^{3/2}`, `u` the head over the road, with
+    /// `C = C_r(u) k_t(w/u)` in feet for an HDS-5 coefficient, and `(Q, ∂Q/∂up, ∂Q/∂down)`.
+    fn road(&self, road: Roadway, up: f64, down: f64) -> (f64, f64, f64) {
+        let u = up - self.crest;
+        if u <= 0.0 {
+            return (0.0, 0.0, 0.0);
+        }
+        match road {
+            Roadway::Fixed => {
+                let q = self.c1 * self.length * u.powf(1.5);
+                (q, 1.5 * q / u, 0.0)
+            }
+            Roadway::Hds5 { width, gravel } => {
+                let (h, w, t) = (u / ROAD_FT, width / ROAD_FT, (down - self.crest) / ROAD_FT);
+                let l = self.length / ROAD_FT;
+                let (cr, dcr) = Self::road_cr(gravel, h, w);
+                let (kt, dkt) = if t > 0.0 {
+                    held(KT[usize::from(gravel)], t / h)
+                } else {
+                    (1.0, 0.0)
+                };
+                let f = l * h.powf(1.5);
+                let q = cr * kt * f;
+                // In ft and cfs; ∂/∂h and ∂/∂t, with r = t/h.
+                let dq_dh =
+                    l * h.sqrt() * (1.5 * cr * kt + h * dcr * kt) - cr * dkt * f * t / (h * h);
+                let dq_dt = cr * dkt * f / h;
+                let ft3 = ROAD_FT * ROAD_FT * ROAD_FT;
+                (ft3 * q, ft3 / ROAD_FT * dq_dh, ft3 / ROAD_FT * dq_dt)
+            }
+        }
+    }
+
+    fn road_cr(gravel: bool, h: f64, w: f64) -> (f64, f64) {
+        if w > 0.0 {
+            Roadway::cr(gravel, h, w)
+        } else {
+            (0.0, 0.0)
+        }
+    }
 }
 
 impl Weir {
@@ -388,6 +542,9 @@ impl Weir {
 
     /// The law without the regularization near equal levels: `(Q, ∂Q/∂up, ∂Q/∂down)`.
     fn raw(&self, up: f64, down: f64, forward: bool) -> (f64, f64, f64) {
+        if let Some(road) = self.roadway {
+            return self.road(road, up, down);
+        }
         let u = up - self.crest;
         if u <= 0.0 {
             return (0.0, 0.0, 0.0);

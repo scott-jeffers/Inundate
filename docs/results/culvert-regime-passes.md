@@ -31,6 +31,6 @@ The step sizes, pressure passes (1,383) and regime re-solves (268) are unchanged
 - The quick gate passes 13/13, with every result file byte-identical to the base branch's.
 - `culverts.inp` and `roadways.inp` give identical report files (roadways: 2 fewer solves).
 
-**Test.** `culverts_leave_inlet_control_once_in_a_step` builds a culvert that runs full at both ends under inlet control and not under its momentum equation. A surcharging pipe downstream gives the steps pressure passes. Every step takes at most 3 culvert re-solves; before this change, steps took 6 to 12.
+**Test.** `culverts_leave_inlet_control_once_in_a_step` (since replaced by `full_culverts_stay_under_inlet_control_in_a_step`, `docs/results/culvert-full-exit.md`) built a culvert that runs full at both ends under inlet control and not under its momentum equation. A surcharging pipe downstream gave the steps pressure passes. Every step took at most 3 culvert re-solves; before this change, steps took 6 to 12.
 
 **Still open.** A culvert that ends a step under inlet control should start the next one there (spec 6.1). The code tests this from the stored flow, but after pass B the flow is pass A's rating while the level is pass B's. So about 25 Exton culverts a step start on their momentum equation, at 0.9992 to 0.99999999 of the rating, and switch back in the first round. On this model that costs no extra round, because the two culverts above force that round anyway. A fix would store the regime in the state, which changes the snapshot format, so it is left for a separate change.

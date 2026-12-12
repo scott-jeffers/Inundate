@@ -2816,9 +2816,10 @@ fn solve_links(
         // Culvert inlet control (spec 6.1), once the step's water has arrived: a culvert's
         // flow is the lesser of its momentum equation's and its inlet's rating. Under its
         // momentum equation, a flow above the rating at the new inlet level switches it to
-        // inlet control, always, so no step ends above the rating; under inlet control, a
-        // momentum flow below the rating, or both ends full, switches it back, at most once in
-        // a step. A step therefore solves again at most three times for a culvert.
+        // inlet control unless both ends are full (EPA SWMM's `isFull`); under inlet control, a
+        // momentum flow below the rating switches it back, at most once in a step. Full ends
+        // block entry, not exit. A step therefore solves again at most three times for a
+        // culvert.
         let mut culverts_moved = false;
         for j in 0..nc {
             if closed[j] {
@@ -2839,7 +2840,7 @@ fn solve_links(
                     };
                     let (from, to) = ends[j];
                     let q_mom = g_mom[j] - th_mom[j] * dt * c_mom[j] * (lev(to) - lev(from));
-                    (!culvert_left[j] && (full || q_mom < q_new[j])).then_some(Regime::Tangent)
+                    (!culvert_left[j] && q_mom < q_new[j]).then_some(Regime::Tangent)
                 }
                 _ => None,
             };

@@ -1706,13 +1706,14 @@ fn roadway_weir_follows_epa_swmm_and_is_monotone() {
     }
 }
 
-/// Spec 6.1: a culvert leaves inlet control at most once in a step, over all of the step's
-/// pressure passes, so it adds at most three re-solves to a step (enter, leave, enter). The
-/// culvert here runs full at both ends under inlet control but not under its momentum equation,
-/// so it would leave and re-enter in every pass; a surcharging pipe downstream makes the steps
-/// take pressure passes. Before the regime carried from pass to pass, steps took 6 to 12.
+/// Spec 6.1: being full at both ends keeps a culvert from entering inlet control, but does not
+/// force it out. The culvert here runs full at both ends under inlet control and not under its
+/// momentum equation; a surcharging pipe downstream makes the steps take pressure passes. It
+/// enters inlet control at most once in a step and never leaves it in the step. When full at
+/// both ends forced it out, it left and re-entered in every pass: 3 re-solves a pass, and 6
+/// to 12 a step before the regime carried from pass to pass, and 3 a step after.
 #[test]
-fn culverts_leave_inlet_control_once_in_a_step() {
+fn full_culverts_stay_under_inlet_control_in_a_step() {
     use inundate_hydraulics::culvert::InletControl;
     for (area, inflow) in [(1.0, 2.0), (5.0, 0.5), (20.0, 0.5)] {
         let section = Section::circular(0.5);
@@ -1755,20 +1756,22 @@ fn culverts_leave_inlet_control_once_in_a_step() {
             face_area: Vec::new(),
             conduit_area: Vec::new(),
         };
-        let (mut flips_with_passes, opts) = (0, StepOptions::default());
+        let (mut entered, mut with_passes, opts) = (0, 0, StepOptions::default());
         for k in 0..40 {
             let dt = 5.0_f64.min(stable_dt(&net, &s, &opts, 0.9));
             let r = step(&net, &mut s, &[0.5, inflow], dt, &opts).expect("steps");
             assert!(
-                r.work.culvert_resolves <= 3,
+                r.work.culvert_resolves <= 1,
                 "area {area}, step {k}: {:?}",
                 r.work
             );
-            if r.work.culvert_resolves == 3 && r.work.pressure_resolves > 0 {
-                flips_with_passes += 1;
-            }
+            entered += r.work.culvert_resolves;
+            with_passes += usize::from(r.work.pressure_resolves > 0);
         }
-        // The case arises: steps whose culvert flips and that take pressure passes.
-        assert!(flips_with_passes > 5, "area {area}: {flips_with_passes}");
+        // The case arises: the culvert enters inlet control, in steps with pressure passes.
+        assert!(
+            entered > 5 && with_passes > 5,
+            "area {area}: {entered}, {with_passes}"
+        );
     }
 }

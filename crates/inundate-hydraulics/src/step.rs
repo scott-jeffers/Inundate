@@ -51,6 +51,9 @@ pub struct Conduit {
     /// Closed by a control rule (EPA SWMM's conduit `STATUS = CLOSED`, spec 6.2): it carries
     /// no flow, but still holds water.
     pub closed: bool,
+    /// A culvert's inlet control (spec 6.1): its flow from `from` cannot exceed the rating
+    /// of its inlet depth `η_from − z_from`.
+    pub inlet_control: Option<crate::culvert::InletControl>,
 }
 
 /// Head below which an outlet's rating `c h^b` is replaced by the line through zero and
@@ -1649,9 +1652,12 @@ fn step_once(
             big_g[j] =
                 (q - adv - g * dt * (1.0 - theta) * area_p / k.length * (eta_t - eta_f)) / denom;
         }
-        if let (Some(rule), true) = (opts.normal_flow_limit, swmm_subcritical) {
+        if let (Some(rule), true, None) =
+            (opts.normal_flow_limit, swmm_subcritical, &k.inlet_control)
+        {
             // EPA SWMM 5's normal flow limit (spec 8), decided at time n against the dynamic
-            // flow at time-n levels; never at a critical end, as in EPA SWMM.
+            // flow at time-n levels; never at a critical end, and never on a culvert, whose
+            // inlet control takes its place, as in EPA SWMM (`dwflow.c`).
             let q_dyn = big_g[j] - theta * dt * c[j] * (eta_t - eta_f);
             if let Some((q_n, dq_n)) = swmm5::normal_flow_limit(k, rule, q_dyn, h_from, h_to, g) {
                 th[j] = 1.0;
@@ -1985,12 +1991,39 @@ fn solve_links(
         }) => Some((*u, *inlet, curve.as_slice(), *setting)),
         _ => None,
     };
+    // A culvert conduit from a volume, with its inlet invert and inlet-control rating
+    // (spec 6.1). Under inlet control it is solved as a depth pump is.
+    let culvert = |j: usize| {
+        let k = net.conduits.get(j)?;
+        match (k.from, k.inlet_control.as_ref()) {
+            (End::Volume(u), Some(ic)) if !k.closed => Some((u, k.z_from, ic)),
+            _ => None,
+        }
+    };
     let hinges: Vec<Option<VolumeFn>> = (0..nl)
         .map(|j| {
+            if let Some((_, inlet, ic)) = culvert(j) {
+                return Some(VolumeFn::Hinges(ic.hinges(inlet, dt)));
+            }
             let (_, inlet, curve, setting) = depth_pump(j)?;
             (setting > 0.0).then(|| VolumeFn::Hinges(depth_pump_hinges(curve, inlet, dt * setting)))
         })
         .collect();
+    // Whether a culvert stands full at both ends at these levels: EPA SWMM then applies no
+    // inlet control (`dwflow.c`, `isFull`).
+    let full_both = |j: usize, eta: &[f64]| {
+        let k = &net.conduits[j];
+        let lev = |e: End| match e {
+            End::Volume(i) => eta[i],
+            End::Head(h) => h,
+        };
+        let d = k.section.depth();
+        lev(k.from) - k.z_from >= d && lev(k.to) - k.z_to >= d
+    };
+    // Culverts that left inlet control in this step: each may leave it once (spec 6.1).
+    let mut culvert_left = vec![false; nc];
+    // The momentum coefficients as the step built them, for the culverts' regime test.
+    let (g_mom, c_mom, th_mom) = (big_g, c, th);
     // Whether link j moves water between two volumes as a transfer in pass B, and from which
     // end: free structures and depth pumps between volumes.
     let transfer_from_up = |r: Regime, j: usize| match r {
@@ -2002,6 +2035,17 @@ fn solve_links(
         .map(|j| {
             if depth_pump(j).is_some() {
                 return Regime::Exact;
+            }
+            // A culvert starts the step under inlet control if it ended the last step there:
+            // its flow is then its inlet's rating at the time-n level.
+            if let Some((u, inlet, ic)) = culvert(j) {
+                let q = state.q[j];
+                let on_rating = q > 0.0 && q >= (1.0 - 1e-9) * ic.rate(state.eta[u] - inlet).0;
+                return if on_rating && c[j] > 0.0 && !full_both(j, &state.eta) {
+                    Regime::Exact
+                } else {
+                    Regime::Tangent
+                };
             }
             law(j)
                 .and_then(|st| {
@@ -2240,10 +2284,13 @@ fn solve_links(
 
         for (j, h) in hinges.iter().enumerate() {
             let Some(h) = h else { continue };
-            // Pass B moves a pump's water between volumes as a transfer; to a fixed head it
-            // stays an outflow solved in every pass.
+            if !matches!(regime[j], Regime::Exact) {
+                continue; // a culvert under its momentum equation
+            }
+            // Pass B moves a pump's or culvert's water between volumes as a transfer; to a
+            // fixed head it stays an outflow solved in every pass.
             if transfers.is_none() || vol_ends(j).is_none() {
-                let (u, ..) = depth_pump(j).expect("depth pump");
+                let u = culvert(j).map_or_else(|| depth_pump(j).expect("depth pump").0, |c| c.0);
                 extra[u].push(h.clone());
             }
         }
@@ -2301,6 +2348,9 @@ fn solve_links(
                 && setting > 0.0
             {
                 q_new[j] = setting * depth_pump_rate(curve, eta[u] - inlet);
+            }
+            if let (Some((u, inlet, ic)), Regime::Exact) = (culvert(j), regime[j]) {
+                q_new[j] = ic.rate(eta[u] - inlet).0;
             }
             let moved = dt * (th[j] * q_new[j] + (1.0 - th[j]) * q_old[j]);
             let entered = match (from, to) {
@@ -2499,6 +2549,47 @@ fn solve_links(
         }
         for &(j, _, q) in transfers.iter().flatten() {
             q_new[j] = q;
+        }
+        // Culvert inlet control (spec 6.1), once the step's water has arrived: a culvert's
+        // flow is the lesser of its momentum equation's and its inlet's rating. Under its
+        // momentum equation, a flow above the rating at the new inlet level switches it to
+        // inlet control, always, so no step ends above the rating; under inlet control, a
+        // momentum flow below the rating, or both ends full, switches it back, at most once in
+        // a step. A step therefore solves again at most three times for a culvert.
+        let mut culverts_moved = false;
+        for j in 0..nc {
+            if closed[j] {
+                continue;
+            }
+            let Some((u, inlet, ic)) = culvert(j) else {
+                continue;
+            };
+            let rated = ic.rate(eta[u] - inlet).0;
+            let full = full_both(j, &eta);
+            let next = match regime[j] {
+                Regime::Tangent => (c_mom[j] > 0.0 && !full && q_new[j] > 0.0 && q_new[j] > rated)
+                    .then_some(Regime::Exact),
+                Regime::Exact => {
+                    let lev = |e: End| match e {
+                        End::Volume(i) => eta[i],
+                        End::Head(h) => h,
+                    };
+                    let (from, to) = ends[j];
+                    let q_mom = g_mom[j] - th_mom[j] * dt * c_mom[j] * (lev(to) - lev(from));
+                    (!culvert_left[j] && (full || q_mom < q_new[j])).then_some(Regime::Tangent)
+                }
+                _ => None,
+            };
+            if let Some(r) = next {
+                culvert_left[j] |= matches!(r, Regime::Tangent);
+                regime[j] = r;
+                culverts_moved = true;
+            }
+        }
+        if culverts_moved {
+            resolves += 1;
+            transfers = None;
+            continue;
         }
         return Ok(Solved {
             eta,

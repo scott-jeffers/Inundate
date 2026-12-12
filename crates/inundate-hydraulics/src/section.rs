@@ -110,7 +110,14 @@ pub fn critical_depth(section: &Section, q: f64, g: f64) -> f64 {
 /// (plus rounding), by Brent's method: inverse quadratic interpolation or the secant where they
 /// step well inside the bracket, bisection otherwise, so it never takes more steps than about
 /// the square of bisection's count and usually far fewer.
-fn brent_root(f: impl Fn(f64) -> f64, a: f64, b: f64, fa: f64, fb: f64, tol: f64) -> f64 {
+pub(crate) fn brent_root(
+    f: impl Fn(f64) -> f64,
+    a: f64,
+    b: f64,
+    fa: f64,
+    fb: f64,
+    tol: f64,
+) -> f64 {
     let (mut a, mut b, mut fa, mut fb) = (a, b, fa, fb);
     let (mut c, mut fc) = (a, fa);
     let mut d = b - a;

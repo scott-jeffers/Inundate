@@ -277,6 +277,7 @@ pub fn parse_inp(text: &str, max_segment: Option<f64>) -> Result<InpModel, Model
                 "PUMPS",
                 "CONTROLS",
                 "XSECTIONS",
+                "TRANSECTS",
                 "INFLOWS",
                 "TIMESERIES",
             ]
@@ -489,6 +490,7 @@ depths that control rules read"
         });
     }
     let curves = read_curves(&rows("CURVES", 2)?).map_err(parse)?;
+    let transects = read_transects(&rows("TRANSECTS", 1)?, len).map_err(parse)?;
     let mut storages = Vec::new();
     for r in rows("STORAGE", 6)? {
         storages.push(read_storage(&r, &curves, len, &mut notes)?);
@@ -506,7 +508,16 @@ depths that control rules read"
     let mut xsec_shape: HashMap<String, String> = HashMap::new();
     for r in rows("XSECTIONS", 6)? {
         let shape = r[1].to_ascii_uppercase();
-        if matches!(shape.as_str(), "IRREGULAR" | "STREET" | "FORCE_MAIN") {
+        if shape == "IRREGULAR" {
+            // EPA SWMM (link.c, link_readXsectParams): the transect's name in the first field.
+            let t = transects
+                .get(&r[2])
+                .ok_or_else(|| bad(format!("link {}: unknown transect {}", r[0], r[2])))?;
+            xsec.insert(r[0].clone(), Section::Shaped(t.clone()));
+            xsec_shape.insert(r[0].clone(), shape);
+            continue;
+        }
+        if matches!(shape.as_str(), "STREET" | "FORCE_MAIN") {
             return Err(bad(format!(
                 "link {}: shape {shape} is not supported yet",
                 r[0]
@@ -669,7 +680,13 @@ depths that control rules read"
             to: r[2].clone(),
             length: num(&r, 3, "conduit length")? * len,
             d: section.depth(),
-            n: num(&r, 4, "conduit roughness")?,
+            // An IRREGULAR conduit takes its transect's channel n, as in EPA SWMM (link.c,
+            // conduit_validate), times the square root of the meander factor.
+            n: match &section {
+                Section::Shaped(sh) => sh.roughness(),
+                _ => None,
+            }
+            .map_or_else(|| num(&r, 4, "conduit roughness"), Ok)?,
             in_offset: offset(5, &r[1])?,
             out_offset: offset(6, &r[2])?,
             section: Some(section),
@@ -1407,6 +1424,107 @@ conduits in the file, {} segments; --max-segment none keeps one link per conduit
 
 /// Curves by name: type and `(x, y)` points.
 type Curves = HashMap<String, (String, Vec<(f64, f64)>)>;
+
+/// The `[TRANSECTS]` section (EPA SWMM 5.2.4 `transect.c`, `transect_readParams`), in the
+/// HEC-2 layout: `NC nLeft nRight nChannel` sets the Manning's n (a zero keeps the value
+/// before it, and an overbank n of zero takes the channel's); `X1 name nSta xLeftBank
+/// xRightBank 0 0 meander xFactor yFactor` starts a transect, whose station distances and
+/// banks are multiplied by `xFactor` (0 means 1) and whose elevations are offset by `yFactor`;
+/// `GR elevation station …` adds stations. Lengths are in the file's unit `len` (m).
+fn read_transects(rows: &[Vec<String>], len: f64) -> Result<HashMap<String, Shape>, String> {
+    struct Open {
+        name: String,
+        n: (f64, f64, f64),
+        banks: (f64, f64),
+        meander: f64,
+        xf: f64,
+        yf: f64,
+        pts: Vec<(f64, f64)>,
+    }
+    let num = |v: &str| -> Result<f64, String> {
+        v.parse::<f64>()
+            .map_err(|e| format!("[TRANSECTS] {v}: {e}"))
+    };
+    let close = |o: Open, out: &mut HashMap<String, Shape>| -> Result<(), String> {
+        let shape = Shape::transect(&o.pts, o.n.0, o.n.1, o.n.2, o.banks, o.meander)
+            .map_err(|e| format!("transect {}: {e}", o.name))?;
+        if out.insert(o.name.clone(), shape).is_some() {
+            return Err(format!("transect {} is defined twice", o.name));
+        }
+        Ok(())
+    };
+    let mut out = HashMap::new();
+    let (mut nl, mut nr, mut nc) = (0.0, 0.0, 0.0);
+    let mut open: Option<Open> = None;
+    for r in rows {
+        match r[0].to_ascii_uppercase().as_str() {
+            "NC" => {
+                if r.len() < 4 {
+                    return Err(format!(
+                        "[TRANSECTS] NC needs three values: {}",
+                        r.join(" ")
+                    ));
+                }
+                if let Some(o) = open.take() {
+                    close(o, &mut out)?;
+                }
+                let (a, b, c) = (num(&r[1])?, num(&r[2])?, num(&r[3])?);
+                if a < 0.0 || b < 0.0 || c < 0.0 {
+                    return Err(format!("[TRANSECTS] negative Manning's n: {}", r.join(" ")));
+                }
+                // transect.c, setManning: a zero keeps the value before it.
+                if a > 0.0 {
+                    nl = a;
+                }
+                if b > 0.0 {
+                    nr = b;
+                }
+                if c > 0.0 {
+                    nc = c;
+                }
+            }
+            "X1" => {
+                if r.len() < 10 {
+                    return Err(format!("[TRANSECTS] X1 needs nine values: {}", r.join(" ")));
+                }
+                if let Some(o) = open.take() {
+                    close(o, &mut out)?;
+                }
+                let v: Vec<f64> = r[2..10].iter().map(|t| num(t)).collect::<Result<_, _>>()?;
+                let xf = if v[6] == 0.0 { 1.0 } else { v[6] };
+                open = Some(Open {
+                    name: r[1].clone(),
+                    n: (nl, nr, nc),
+                    banks: (v[1] * xf * len, v[2] * xf * len),
+                    meander: v[5],
+                    xf,
+                    yf: v[7],
+                    pts: Vec::new(),
+                });
+            }
+            "GR" => {
+                let Some(o) = open.as_mut() else {
+                    return Err("[TRANSECTS] GR line before any X1 line".into());
+                };
+                if r.len() % 2 == 0 {
+                    return Err(format!(
+                        "[TRANSECTS] GR needs elevation-station pairs: {}",
+                        r.join(" ")
+                    ));
+                }
+                for pair in r[1..].chunks(2) {
+                    let (z, x) = (num(&pair[0])?, num(&pair[1])?);
+                    o.pts.push((x * o.xf * len, (z + o.yf) * len));
+                }
+            }
+            k => return Err(format!("[TRANSECTS] unknown keyword {k}")),
+        }
+    }
+    if let Some(o) = open.take() {
+        close(o, &mut out)?;
+    }
+    Ok(out)
+}
 
 /// The `[CURVES]` section: each curve's type and `(x, y)` points (EPA SWMM 5.2.4 `table.c`,
 /// `table_readCurve` and `table_validate`). A curve's first line names its type; every line
@@ -2734,6 +2852,47 @@ J1 0 0
                 matches!(parse_inp(&text, None), Err(ModelError::Unsupported(_))),
                 "{to} should be refused"
             );
+        }
+    }
+    /// `[TRANSECTS]` as EPA SWMM reads it: a zero n keeps the value before it, an overbank n of
+    /// zero takes the channel's, station distances and banks scale by `xFactor`, elevations
+    /// shift by `yFactor`, and the file's feet become metres. Malformed lines are refused.
+    #[test]
+    fn transects_are_read_as_epa_swmm_reads_them() {
+        let rows = |t: &str| -> Vec<Vec<String>> {
+            t.lines()
+                .map(|l| l.split_whitespace().map(String::from).collect())
+                .collect()
+        };
+        let t = read_transects(
+            &rows(
+                "NC 0.05 0 0.03\n\
+                 X1 A 4 0 10 0 0 0 2 1\n\
+                 GR 2 0 0 0 0 5 2 5\n\
+                 NC 0 0.07 0\n\
+                 X1 B 3 0 10 0 0 0 0 0\n\
+                 GR 2 0 0 5 2 10",
+            ),
+            FT,
+        )
+        .expect("reads");
+        // A: a 10 ft wide, 2 ft deep rectangle (stations doubled), the channel n everywhere
+        // between its banks (0 to 20 ft after scaling).
+        let a = &t["A"];
+        assert!((a.depth() - 2.0 * FT).abs() < 1e-12);
+        assert!((a.area(1.0 * FT) - 10.0 * FT * FT).abs() < 1e-12);
+        assert!((a.roughness().expect("n") - 0.03).abs() < 1e-15);
+        // B keeps A's left n and channel n, and takes 0.07 on the right.
+        let b = &t["B"];
+        assert!((b.roughness().expect("n") - 0.03).abs() < 1e-15);
+        for bad in [
+            "GR 1 0 0 5",
+            "X1 A 4 0 10 0 0 0 0 0 0\nGR 1 0 0",
+            "NC 0 0 0.03\nX1 A 2 10 0 0 0 0 0 0 0\nGR 1 0 0 5 1 10",
+            "NC 0 0 0.03\nX1 A 2 0 10 0 0 0 0 0 0\nGR 1 5 0 0 1 10",
+            "XX 1",
+        ] {
+            assert!(read_transects(&rows(bad), FT).is_err(), "{bad}");
         }
     }
 }

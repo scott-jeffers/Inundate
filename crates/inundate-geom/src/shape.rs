@@ -63,6 +63,8 @@ pub enum ShapeKind {
     Arch,
     /// `CUSTOM`: a closed shape whose width is a polyline in depth, from a `SHAPE` curve.
     Custom,
+    /// `IRREGULAR`: an open natural channel from a `[TRANSECTS]` station-elevation profile.
+    Irregular,
 }
 
 /// How a tabulated shape's area and hydraulic radius are read from EPA SWMM's tables.
@@ -103,6 +105,8 @@ pub struct Shape {
     aux: f64,
     /// `Custom` only: the width polyline (see [`CustomCurve`]).
     curve: Option<Arc<CustomCurve>>,
+    /// `Irregular` only: the transect (see [`TransectCurve`]).
+    transect: Option<Arc<TransectCurve>>,
 }
 
 /// A `CUSTOM` shape's width polyline in metres, as pieces between its distinct depths
@@ -154,6 +158,107 @@ impl CustomCurve {
     }
 }
 
+/// An `IRREGULAR` section's transect (design spec 3.3): stations `x` and their depths `z`
+/// above the lowest point, in metres, with vertical walls added at both ends up to the
+/// highest point, as EPA SWMM 5.2.4 does (`transect.c`, `transect_validate`). Slice `k` runs
+/// from station `k` to station `k + 1`; its Manning's n is `n[k]`.
+///
+/// Area, top width and wetted perimeter are exact for the polyline at any depth. Conveyance is
+/// the sum over subsections, each `(1/n) A (A/P)^(2/3)`: a subsection is a run of wet slices
+/// that ends at a station at or above the water, or at a bank station where n changes. The
+/// section's hydraulic radius is the one that gives that conveyance with the channel's n,
+/// `R = (K n / A)^(3/2)`, as in EPA SWMM, which tabulates it at 51 depths instead.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TransectCurve {
+    x: Vec<f64>,
+    z: Vec<f64>,
+    n: Vec<f64>,
+    /// Whether a subsection ends at station `k` (a bank where n changes).
+    bank: Vec<bool>,
+    /// The channel's n (times the square root of the meander factor).
+    n_channel: f64,
+    /// The distinct station depths, from 0 to full.
+    knots: Vec<f64>,
+}
+
+impl TransectCurve {
+    /// Slice `k`'s low and high depth.
+    fn lo_hi(&self, k: usize) -> (f64, f64) {
+        let (a, b) = (self.z[k], self.z[k + 1]);
+        (a.min(b), a.max(b))
+    }
+
+    /// Slice `k`'s wetted width, area and wetted length at depth `h` (EPA SWMM's
+    /// `getSliceGeom`): a slice is wet once the water is above its low end.
+    fn slice(&self, k: usize, h: f64) -> (f64, f64, f64) {
+        let (lo, hi) = self.lo_hi(k);
+        if h <= lo {
+            return (0.0, 0.0, 0.0);
+        }
+        let width = (self.x[k + 1] - self.x[k]).abs();
+        let len = width.hypot(hi - lo);
+        if h >= hi {
+            (width, width * ((h - hi) + (h - lo)) / 2.0, len)
+        } else {
+            let r = (h - lo) / (hi - lo);
+            (width * r, width * (hi - lo) / 2.0 * r * r, len * r)
+        }
+    }
+
+    fn area(&self, h: f64) -> f64 {
+        (0..self.n.len()).map(|k| self.slice(k, h).1).sum()
+    }
+
+    /// The top width on piece `j` (between knots `j` and `j + 1`) at `h`: a slice whose high
+    /// end is at or below the piece is full width, one whose low end is at or above it dry,
+    /// and any other spans the piece and is wet in proportion.
+    fn width_on(&self, j: usize, h: f64) -> f64 {
+        let (k0, k1) = (self.knots[j], self.knots[j + 1]);
+        (0..self.n.len())
+            .map(|k| {
+                let (lo, hi) = self.lo_hi(k);
+                let width = (self.x[k + 1] - self.x[k]).abs();
+                if hi <= k0 {
+                    width
+                } else if lo >= k1 {
+                    0.0
+                } else {
+                    width * (h - lo) / (hi - lo)
+                }
+            })
+            .sum()
+    }
+
+    fn piece(&self, h: f64) -> usize {
+        self.knots
+            .partition_point(|&v| v <= h)
+            .saturating_sub(1)
+            .min(self.knots.len() - 2)
+    }
+
+    /// Conveyance `K = Σ (1/n) A (A/P)^(2/3)` over the subsections at depth `h`.
+    fn conveyance(&self, h: f64) -> f64 {
+        let (mut k_sum, mut a, mut p) = (0.0, 0.0, 0.0);
+        let slices = self.n.len();
+        for k in 0..slices {
+            let (_, ak, pk) = self.slice(k, h);
+            a += ak;
+            p += pk;
+            // The run ends where its right station is at or above the water, at a bank, or
+            // at the last slice.
+            let ends = self.z[k + 1] >= h || self.bank[k + 1] || k + 1 == slices;
+            if ends {
+                if a > 0.0 && p > 0.0 {
+                    k_sum += a * (a / p).powf(2.0 / 3.0) / self.n[k];
+                }
+                a = 0.0;
+                p = 0.0;
+            }
+        }
+        k_sum
+    }
+}
+
 /// Positive and finite.
 fn pos(v: f64) -> bool {
     v.is_finite() && v > 0.0
@@ -182,7 +287,10 @@ impl Shape {
     /// Inundate section is).
     #[must_use]
     pub fn is_open(&self) -> bool {
-        matches!(self.kind, ShapeKind::Parabolic | ShapeKind::Power)
+        matches!(
+            self.kind,
+            ShapeKind::Parabolic | ShapeKind::Power | ShapeKind::Irregular
+        )
     }
 
     /// `RECT_TRIANGULAR`: full `height`, `width`, and the bottom triangle's height.
@@ -204,6 +312,7 @@ impl Shape {
             y_bot: tri,
             aux: s,
             curve: None,
+            transect: None,
         })
     }
 
@@ -231,6 +340,7 @@ impl Shape {
             y_bot,
             aux: r,
             curve: None,
+            transect: None,
         })
     }
 
@@ -258,6 +368,7 @@ impl Shape {
             y_bot,
             aux: r,
             curve: None,
+            transect: None,
         })
     }
 
@@ -281,6 +392,7 @@ impl Shape {
             y_bot: fill,
             aux: d,
             curve: None,
+            transect: None,
         })
     }
 
@@ -303,6 +415,7 @@ impl Shape {
             y_bot: 0.0,
             aux: c,
             curve: None,
+            transect: None,
         })
     }
 
@@ -326,6 +439,7 @@ impl Shape {
             y_bot: 0.0,
             aux: m,
             curve: None,
+            transect: None,
         })
     }
 
@@ -515,7 +629,138 @@ impl Shape {
                 area,
                 perim,
             })),
+            transect: None,
         })
+    }
+
+    /// `IRREGULAR`: an open channel on a transect (design spec 3.3). `stations` are
+    /// `(station, elevation)` in metres, left to right, already scaled and offset as the
+    /// transect's X1 line asks; `n_left`, `n_right` and `n_channel` are its Manning's n (an
+    /// overbank n of zero takes the channel's), `banks` the stations where the left overbank
+    /// ends and the right one begins, and `meander` the main channel's length over the flood
+    /// plain's (EPA SWMM's `Lfactor`; 0 means 1). As in EPA SWMM (`transect.c`, `link.c`), the
+    /// channel's n is multiplied by `√meander`; use [`Shape::roughness`] as the conduit's n.
+    /// Unlike EPA SWMM, a bank between two stations becomes a station (on the polyline), so
+    /// the overbank n changes exactly there.
+    ///
+    /// # Errors
+    ///
+    /// If fewer than two stations are given, a value is not finite, stations decrease, an n is
+    /// negative or the channel's is not positive, the left bank is right of the right bank, or
+    /// the transect has no depth.
+    pub fn transect(
+        stations: &[(f64, f64)],
+        n_left: f64,
+        n_right: f64,
+        n_channel: f64,
+        banks: (f64, f64),
+        meander: f64,
+    ) -> Result<Self, String> {
+        if stations.len() < 2 {
+            return Err("a transect needs at least two stations".into());
+        }
+        if stations
+            .iter()
+            .any(|&(x, z)| !(x.is_finite() && z.is_finite()))
+        {
+            return Err("transect stations must be finite".into());
+        }
+        if stations.windows(2).any(|w| w[1].0 < w[0].0) {
+            return Err("transect stations must not decrease".into());
+        }
+        if !pos(n_channel) || !(n_left >= 0.0 && n_right >= 0.0) || !meander.is_finite() {
+            return Err("a transect needs a positive channel n and overbank n ≥ 0".into());
+        }
+        let (xl, xr) = banks;
+        if !(xl.is_finite() && xr.is_finite()) || xl > xr {
+            return Err("a transect's left bank must not be right of its right bank".into());
+        }
+        let meander = if meander > 0.0 { meander } else { 1.0 };
+        let n_ch = n_channel * meander.sqrt();
+        let n_l = if n_left > 0.0 { n_left } else { n_channel };
+        let n_r = if n_right > 0.0 { n_right } else { n_channel };
+        let zmin = stations.iter().fold(f64::INFINITY, |m, s| m.min(s.1));
+        let zmax = stations.iter().fold(f64::NEG_INFINITY, |m, s| m.max(s.1));
+        if zmax <= zmin {
+            return Err("a transect needs some depth".into());
+        }
+        // Stations with the banks inserted where they fall between two, on the polyline.
+        let mut pts: Vec<(f64, f64)> = Vec::with_capacity(stations.len() + 4);
+        for (i, &(x, z)) in stations.iter().enumerate() {
+            if i > 0 {
+                let (x0, z0) = stations[i - 1];
+                for b in [xl, xr] {
+                    if x0 < b && b < x {
+                        pts.push((b, z0 + (z - z0) * (b - x0) / (x - x0)));
+                    }
+                }
+            }
+            pts.push((x, z));
+        }
+        pts.dedup_by(|b, a| b.0 == a.0 && b.1 == a.1);
+        // Vertical walls up to the highest point at both ends (transect_validate).
+        let mut x = vec![pts[0].0];
+        let mut z = vec![zmax - zmin];
+        for &(px, pz) in &pts {
+            x.push(px);
+            z.push(pz - zmin);
+        }
+        x.push(pts[pts.len() - 1].0);
+        z.push(zmax - zmin);
+        let slices = x.len() - 1;
+        let n: Vec<f64> = (0..slices)
+            .map(|k| {
+                let mid = 0.5 * (x[k] + x[k + 1]);
+                if mid < xl {
+                    n_l
+                } else if mid > xr {
+                    n_r
+                } else {
+                    n_ch
+                }
+            })
+            .collect();
+        let bank: Vec<bool> = (0..=slices)
+            .map(|k| k > 0 && k < slices && n[k - 1] != n[k])
+            .collect();
+        let mut knots: Vec<f64> = z.clone();
+        knots.sort_by(f64::total_cmp);
+        knots.dedup();
+        let tc = TransectCurve {
+            x,
+            z,
+            n,
+            bank,
+            n_channel: n_ch,
+            knots,
+        };
+        let y_full = zmax - zmin;
+        let a_full = tc.area(y_full);
+        if !pos(a_full) {
+            return Err("a transect has no area".into());
+        }
+        let w = (0..tc.n.len())
+            .map(|k| (tc.x[k + 1] - tc.x[k]).abs())
+            .sum::<f64>();
+        let r_full = (tc.conveyance(y_full) * n_ch / a_full).powf(1.5);
+        Ok(Self {
+            kind: ShapeKind::Irregular,
+            y_full,
+            w,
+            a_full,
+            r_full,
+            y_bot: 0.0,
+            aux: 0.0,
+            curve: None,
+            transect: Some(Arc::new(tc)),
+        })
+    }
+
+    /// The Manning's n a conduit of this shape uses: an `IRREGULAR` section's channel n times
+    /// the square root of its meander factor; `None` for other shapes, whose conduit gives it.
+    #[must_use]
+    pub fn roughness(&self) -> Option<f64> {
+        self.transect.as_ref().map(|t| t.n_channel)
     }
 
     fn table_shape(kind: ShapeKind, y_full: f64, w: f64, a_full: f64, r_full: f64) -> Self {
@@ -528,6 +773,7 @@ impl Shape {
             y_bot: 0.0,
             aux: 0.0,
             curve: None,
+            transect: None,
         }
     }
 
@@ -596,6 +842,10 @@ impl Shape {
                 let c = self.curve.as_ref().expect("custom curve");
                 return c.knots.clone();
             }
+            None if self.kind == ShapeKind::Irregular => {
+                let t = self.transect.as_ref().expect("transect");
+                return t.knots.clone();
+            }
             None => match self.kind {
                 ShapeKind::RectTriangular | ShapeKind::RectRound => k.push(self.y_bot),
                 ShapeKind::ModBasket => k.push(yf - self.y_bot),
@@ -652,6 +902,7 @@ impl Shape {
             ShapeKind::Parabolic => 4.0 / 3.0 * x * h * h.sqrt(),
             ShapeKind::Power => self.a_full * (h / yf).powf(x + 1.0),
             ShapeKind::Custom => self.curve.as_ref().expect("custom curve").area_perim(h).0,
+            ShapeKind::Irregular => self.transect.as_ref().expect("transect").area(h),
             _ => unreachable!("tabulated shapes handled above"),
         }
     }
@@ -684,6 +935,9 @@ impl Shape {
     fn piece_of(&self, h: f64) -> usize {
         if let Some(c) = &self.curve {
             return c.piece(h);
+        }
+        if let Some(t) = &self.transect {
+            return t.piece(h);
         }
         let yf = self.y_full;
         match self.table() {
@@ -771,6 +1025,7 @@ impl Shape {
                 ShapeKind::Parabolic => 2.0 * x * h.max(0.0).sqrt(),
                 ShapeKind::Power => w * (h.max(0.0) / yf).powf(x),
                 ShapeKind::Custom => self.curve.as_ref().expect("custom curve").width_on(k, h),
+                ShapeKind::Irregular => self.transect.as_ref().expect("transect").width_on(k, h),
                 _ => unreachable!("tabulated shapes handled above"),
             },
         }
@@ -846,6 +1101,18 @@ impl Shape {
             ShapeKind::Custom => {
                 let c = self.curve.as_ref().expect("custom curve");
                 c.area_perim(h).1 + if full { c.w_hi[c.w_hi.len() - 1] } else { 0.0 }
+            }
+            // The perimeter that gives the transect's conveyance with the channel's n:
+            // A / R with R = (K n / A)^(3/2) (see [`TransectCurve`]).
+            ShapeKind::Irregular => {
+                let t = self.transect.as_ref().expect("transect");
+                let a = t.area(h);
+                let k = t.conveyance(h);
+                if k > 0.0 {
+                    a / (k * t.n_channel / a).powf(1.5)
+                } else {
+                    0.0
+                }
             }
             _ => unreachable!("tabulated shapes handled above"),
         }
@@ -1279,5 +1546,124 @@ mod tests {
             assert!(Shape::custom(1.0, &bad).is_err(), "{bad:?}");
         }
         assert!(Shape::custom(0.0, &[(0.0, 1.0)]).is_err());
+    }
+    /// A transect with one n is its polyline: a trapezoid transect (2 m bottom, 1:1 sides,
+    /// 2 m deep) has the trapezoid's area, width, perimeter and hydraulic radius at every
+    /// depth, and a meander factor scales only the conduit's n.
+    #[test]
+    fn transect_with_one_n_is_its_polyline() {
+        let pts = [(0.0, 12.0), (2.0, 10.0), (4.0, 10.0), (6.0, 12.0)];
+        let s = Shape::transect(&pts, 0.0, 0.0, 0.03, (0.0, 6.0), 1.44).expect("valid");
+        assert!(s.is_open());
+        assert!((s.roughness().expect("n") - 0.03 * 1.2).abs() < 1e-15);
+        assert!((s.depth() - 2.0).abs() < 1e-15);
+        for h in [0.0, 0.1, 0.7, 1.0, 1.5, 1.999] {
+            let (a, w, p) = (h * (2.0 + h), 2.0 + 2.0 * h, 2.0 + 2.0 * h * 2_f64.sqrt());
+            assert!((s.area(h) - a).abs() < 1e-12, "area at {h}");
+            assert!((s.width(h) - w).abs() < 1e-12, "width at {h}");
+            if h > 0.0 {
+                assert!((s.perimeter(h) - p).abs() < 1e-12, "perimeter at {h}");
+                assert!((s.hydraulic_radius(h) - a / p).abs() < 1e-12, "R at {h}");
+            }
+        }
+        // The volume function: L A, with slope L W.
+        let v = s.volume_fn(10.0, 5.0);
+        for h in [0.3, 1.2] {
+            assert!((v.volume(10.0 + h) - 5.0 * s.area(h)).abs() < 1e-12);
+            assert!((v.slope(10.0 + h) - 5.0 * s.width(h)).abs() < 1e-12);
+        }
+    }
+
+    /// Composite conveyance: a 4 m channel 1 m deep (n 0.03) between 10 m flood plains
+    /// (n 0.06 left, 0.08 right). Above the banks, `K` is the sum of the three subsections'
+    /// `(1/n) A R^(2/3)`, with the channel's perimeter ending at the bank stations; below
+    /// them, the channel alone.
+    #[test]
+    fn transect_conveyance_sums_its_subsections() {
+        let pts = [
+            (0.0, 2.0),
+            (0.0, 1.0),
+            (10.0, 1.0),
+            (10.0, 0.0),
+            (14.0, 0.0),
+            (14.0, 1.0),
+            (24.0, 1.0),
+            (24.0, 2.0),
+        ];
+        let s = Shape::transect(&pts, 0.06, 0.08, 0.03, (10.0, 14.0), 0.0).expect("valid");
+        let n = 0.03;
+        let k_of = |a: f64, p: f64, n: f64| a * (a / p).powf(2.0 / 3.0) / n;
+        // Below the banks: a 4 m rectangle.
+        let h = 0.6;
+        let (a, p) = (4.0 * h, 4.0 + 2.0 * h);
+        let r = s.hydraulic_radius(h);
+        assert!((s.area(h) - a).abs() < 1e-12);
+        assert!((a * r.powf(2.0 / 3.0) / n - k_of(a, p, n)).abs() < 1e-9 * k_of(a, p, n));
+        // Above them: left plain, channel, right plain.
+        let h = 1.5;
+        let d = h - 1.0;
+        let k = k_of(10.0 * d, 10.0 + d, 0.06)
+            + k_of(4.0 * h, 4.0 + 2.0, n)
+            + k_of(10.0 * d, 10.0 + d, 0.08);
+        let a = 4.0 * h + 20.0 * d;
+        assert!((s.area(h) - a).abs() < 1e-12);
+        assert!((s.width(h) - 24.0).abs() < 1e-12);
+        let r = s.hydraulic_radius(h);
+        assert!((a * r.powf(2.0 / 3.0) / n - k).abs() < 1e-9 * k, "K");
+        // The flood plains' ledges are knots, and the width jumps there.
+        assert!((s.width(1.0 - 1e-9) - 4.0).abs() < 1e-12);
+        assert!((s.width(1.0) - 24.0).abs() < 1e-12);
+    }
+
+    /// A dry station splits the flow: two 2 m channels, each 1 m deep, either side of a hump
+    /// 0.5 m high, flowing as two subsections until the hump is covered; and a bank between
+    /// two stations becomes a station.
+    #[test]
+    fn transect_splits_at_dry_stations_and_banks() {
+        let pts = [
+            (0.0, 1.0),
+            (0.0, 0.0),
+            (2.0, 0.0),
+            (2.0, 0.5),
+            (2.0, 0.0),
+            (4.0, 0.0),
+            (4.0, 1.0),
+        ];
+        let s = Shape::transect(&pts, 0.0, 0.0, 0.02, (0.0, 4.0), 0.0).expect("valid");
+        let k_of = |a: f64, p: f64| a * (a / p).powf(2.0 / 3.0) / 0.02;
+        let h = 0.3;
+        let one = k_of(2.0 * h, 2.0 + 2.0 * h);
+        let r = s.hydraulic_radius(h);
+        let k = s.area(h) * r.powf(2.0 / 3.0) / 0.02;
+        assert!((k - 2.0 * one).abs() < 1e-9 * one, "two channels");
+        // Above the hump, one section whose perimeter includes both faces of the hump.
+        let h = 0.8;
+        let r = s.hydraulic_radius(h);
+        let k = s.area(h) * r.powf(2.0 / 3.0) / 0.02;
+        let whole = k_of(4.0 * h, 4.0 + 2.0 * h + 1.0);
+        assert!((k - whole).abs() < 1e-9 * whole, "one channel");
+        // A sloping bed with banks at 1 m and 3 m, between its stations: the overbanks take
+        // their own n from the bank on, as if the banks were stations.
+        let v = [(0.0, 1.0), (2.0, 0.0), (4.0, 1.0)];
+        let a = Shape::transect(&v, 0.05, 0.05, 0.02, (1.0, 3.0), 0.0).expect("valid");
+        let b = Shape::transect(
+            &[(0.0, 1.0), (1.0, 0.5), (2.0, 0.0), (3.0, 0.5), (4.0, 1.0)],
+            0.05,
+            0.05,
+            0.02,
+            (1.0, 3.0),
+            0.0,
+        )
+        .expect("valid");
+        for h in [0.3, 0.7, 0.95] {
+            assert!((a.area(h) - b.area(h)).abs() < 1e-12);
+            assert!((a.hydraulic_radius(h) - b.hydraulic_radius(h)).abs() < 1e-12);
+        }
+        assert!(
+            a.hydraulic_radius(0.7)
+                != Shape::transect(&v, 0.0, 0.0, 0.02, (1.0, 3.0), 0.0)
+                    .expect("valid")
+                    .hydraulic_radius(0.7)
+        );
     }
 }

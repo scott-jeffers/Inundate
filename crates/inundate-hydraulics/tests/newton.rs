@@ -420,3 +420,77 @@ fn plain_newton_phase_agrees_with_the_nested_iteration() {
         "plain phase saved work in only {fewer} of {cases} near starts"
     );
 }
+
+/// Isolated volumes, with and without dry faces (w = 0) to the network, leave the connected
+/// volumes' levels and the iteration's work exactly as they are without them: the iteration
+/// spans the connected volumes only, in their order.
+#[test]
+fn isolated_volumes_leave_the_connected_solution_bit_for_bit() {
+    let mut rng = Rng::new(88);
+    let kinds: [fn(&mut Rng) -> VolumeFn; 3] = [manhole, pipe, cell];
+    for case in 0..100 {
+        let n = 2 + rng.index(30);
+        let (v, e) = network(&mut rng, n, &kinds);
+        let truth: Vec<f64> = v
+            .iter()
+            .map(|f| f.bottom() + rng.range(0.01, 3.0))
+            .collect();
+        let b = rhs_for(&v, &e, &truth);
+        let start: Vec<f64> = v.iter().map(|f| f.bottom() + rng.range(0.0, 2.0)).collect();
+        let mut alone = start.clone();
+        let stats = solve(&v, &e, &[], &b, &mut alone, &NewtonOptions::default())
+            .unwrap_or_else(|err| panic!("case {case}: {err}"));
+
+        // Interleave isolated cells: each network volume k moves to position at[k].
+        let extra = 1 + rng.index(3 * n);
+        let mut at: Vec<usize> = Vec::with_capacity(n);
+        let (mut vv, mut bb, mut ss) = (Vec::new(), Vec::new(), Vec::new());
+        let mut left = extra;
+        for k in 0..n {
+            while left > 0 && rng.index(2) == 0 {
+                let c = cell(&mut rng);
+                ss.push(c.bottom() + rng.range(-0.5, 1.0));
+                bb.push(if rng.index(2) == 0 {
+                    0.0
+                } else {
+                    rng.range(0.0, 5.0)
+                });
+                vv.push(c);
+                left -= 1;
+            }
+            at.push(vv.len());
+            vv.push(v[k].clone());
+            bb.push(b[k]);
+            ss.push(start[k]);
+        }
+        let mut ee: Vec<Edge> = e
+            .iter()
+            .map(|x| Edge {
+                a: at[x.a],
+                b: at[x.b],
+                w: x.w,
+            })
+            .collect();
+        // Dry faces from isolated cells to the network.
+        for i in (0..vv.len()).filter(|i| !at.contains(i)) {
+            if rng.index(2) == 0 {
+                ee.push(Edge {
+                    a: i,
+                    b: at[rng.index(n)],
+                    w: 0.0,
+                });
+            }
+        }
+        let mut eta = ss;
+        let with = solve(&vv, &ee, &[], &bb, &mut eta, &NewtonOptions::default())
+            .unwrap_or_else(|err| panic!("case {case}: {err}"));
+        assert_eq!(with, stats, "case {case}");
+        for k in 0..n {
+            assert_eq!(
+                eta[at[k]].to_bits(),
+                alone[k].to_bits(),
+                "case {case}, volume {k}"
+            );
+        }
+    }
+}

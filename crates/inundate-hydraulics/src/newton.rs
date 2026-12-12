@@ -243,6 +243,56 @@ pub fn solve<V: std::borrow::Borrow<VolumeFn>>(
         .map(|i| volumes[i].borrow().bottom())
         .fold(f64::INFINITY, f64::min);
     let datum = if datum.is_finite() { datum } else { 0.0 };
+
+    // The iteration, with its final test, runs over the connected volumes only (spec 5.2.1,
+    // step 4); an isolated volume is held to its scalar solve above. On a mostly dry surface
+    // the connected volumes are a small part of the system, and every vector, matrix and
+    // loop of the iteration would otherwise span it all. They keep their order, so every sum
+    // is taken in the same order and the levels are those of the iteration over the whole
+    // system, bit for bit: there an isolated volume's level only made the round trip
+    // through the datum, which is kept here.
+    let m = connected.iter().filter(|&&c| c).count();
+    if m > 0 && m < n {
+        let index: Vec<usize> = (0..n).filter(|&i| connected[i]).collect();
+        let mut local = vec![usize::MAX; n];
+        for (k, &i) in index.iter().enumerate() {
+            local[i] = k;
+        }
+        let sub_volumes: Vec<&VolumeFn> = index.iter().map(|&i| volumes[i].borrow()).collect();
+        // Edges and anchors with w = 0 add nothing to the matrix, the flux or its magnitude.
+        let sub_edges: Vec<Edge> = edges
+            .iter()
+            .filter(|e| e.w > 0.0)
+            .map(|e| Edge {
+                a: local[e.a],
+                b: local[e.b],
+                w: e.w,
+            })
+            .collect();
+        let sub_anchors: Vec<(usize, f64, f64)> = anchors
+            .iter()
+            .filter(|a| a.1 > 0.0)
+            .map(|&(i, w, head)| (local[i], w, head))
+            .collect();
+        let sub_b: Vec<f64> = index.iter().map(|&i| b[i]).collect();
+        let mut sub_eta: Vec<f64> = index.iter().map(|&i| eta[i]).collect();
+        let result = solve(
+            &sub_volumes,
+            &sub_edges,
+            &sub_anchors,
+            &sub_b,
+            &mut sub_eta,
+            opts,
+        );
+        for (i, e) in eta.iter_mut().enumerate() {
+            *e = if connected[i] {
+                sub_eta[local[i]]
+            } else {
+                (*e - datum) + datum
+            };
+        }
+        return result;
+    }
     for x in eta.iter_mut() {
         *x -= datum;
     }

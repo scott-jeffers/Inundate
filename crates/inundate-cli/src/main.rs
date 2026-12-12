@@ -39,6 +39,7 @@
 
 #![forbid(unsafe_code)]
 
+use inundate_hydraulics::newton::NewtonOptions;
 use inundate_hydraulics::step::{ConduitAdvection, FaceAdvection, Momentum, StepOptions};
 use inundate_io::coupled::{parse_coupling_in, simulate_coupled_span};
 use inundate_io::inp::{InpModel, Span, parse_inp, simulate_inp, simulate_inp_span};
@@ -72,6 +73,8 @@ struct Args {
     end_area: bool,
     wave_courant: Option<f64>,
     theta: f64,
+    /// Threads for the water-level solve's independent groups (spec 5.3).
+    threads: usize,
     max_segment: Option<f64>,
     out: Option<String>,
     bottoms: Option<String>,
@@ -107,6 +110,7 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
         end_area: false,
         wave_courant: None,
         theta: 1.0,
+        threads: 1,
         max_segment: Some(DEFAULT_MAX_SEGMENT_M),
         out: None,
         bottoms: None,
@@ -134,6 +138,16 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
             "--wave-courant" => a.wave_courant = Some(num(it.next(), "--wave-courant")?),
             "--swmm5" => a.swmm5 = true,
             "--theta" => a.theta = num(it.next(), "--theta")?,
+            "--threads" => {
+                let v = num(it.next(), "--threads")?;
+                if !(v >= 1.0 && v.fract() == 0.0 && v <= 1024.0) {
+                    return Err("--threads needs a whole number from 1 to 1024".into());
+                }
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                {
+                    a.threads = v as usize;
+                }
+            }
             "--max-segment" => {
                 let v = it.next();
                 a.max_segment = if v.as_deref() == Some("none") {
@@ -191,6 +205,10 @@ fn options(a: &Args) -> StepOptions {
         conduit_damping: a.partial_damping,
         wave_courant: a.wave_courant,
         theta: a.theta,
+        newton: NewtonOptions {
+            threads: a.threads,
+            ..NewtonOptions::default()
+        },
         ..StepOptions::default()
     }
 }
@@ -300,6 +318,7 @@ fn run_inp(a: &Args) -> Result<(), String> {
         im.options.momentum = Momentum::LocalInertial;
     }
     im.options.theta = a.theta;
+    im.options.newton.threads = a.threads;
     im.options.conduit_advection = conduit_advection(a);
     // A `.inp` model's ROUTING_STEP caps the step, as in EPA SWMM, unless the run asks to go
     // beyond it; then `--dt-max` and the Courant limit alone set it (spec 4.4).

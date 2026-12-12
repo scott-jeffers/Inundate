@@ -24,6 +24,13 @@ pub struct Edge {
     pub w: f64,
 }
 
+/// One group's levels and the result of its solve.
+type GroupResult = (Vec<f64>, Result<NewtonStats, SolveError>);
+
+/// Connected volumes below which a solve's groups are not shared among threads: thread
+/// start-up would cost more than the work.
+pub const PARALLEL_MIN_ROWS: usize = 256;
+
 /// Limits and tolerances for [`solve`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct NewtonOptions {
@@ -50,6 +57,9 @@ pub struct NewtonOptions {
     /// (spec 5.2.1, step 2a). The nested iteration takes over, from the starting levels, as soon
     /// as the largest residual ratio fails to fall. `0` turns the plain phase off.
     pub plain_newton_steps: usize,
+    /// Threads over which the independent groups of a solve are shared (spec 5.3). The levels
+    /// do not depend on it: each group is solved alone, and the groups are merged in order.
+    pub threads: usize,
 }
 
 impl Default for NewtonOptions {
@@ -69,6 +79,7 @@ impl Default for NewtonOptions {
             },
             warm_start: true,
             plain_newton_steps: PLAIN_NEWTON_STEPS,
+            threads: 1,
         }
     }
 }
@@ -244,54 +255,141 @@ pub fn solve<V: std::borrow::Borrow<VolumeFn>>(
         .fold(f64::INFINITY, f64::min);
     let datum = if datum.is_finite() { datum } else { 0.0 };
 
-    // The iteration, with its final test, runs over the connected volumes only (spec 5.2.1,
-    // step 4); an isolated volume is held to its scalar solve above. On a mostly dry surface
-    // the connected volumes are a small part of the system, and every vector, matrix and
-    // loop of the iteration would otherwise span it all. They keep their order, so every sum
-    // is taken in the same order and the levels are those of the iteration over the whole
-    // system, bit for bit: there an isolated volume's level only made the round trip
-    // through the datum, which is kept here.
+    // The iteration, with its final test, runs over each group of connected volumes on its
+    // own (spec 5.2.1, step 4); an isolated volume is held to its scalar solve above. On a
+    // mostly dry surface the connected volumes are a small part of the system, in many
+    // separate groups, and each group's iteration stops when that group has converged. The
+    // groups may be shared among threads; each is solved alone and the results are merged in
+    // group order, so the levels do not depend on the number of threads (spec 5.3).
     let m = connected.iter().filter(|&&c| c).count();
-    if m > 0 && m < n {
-        let index: Vec<usize> = (0..n).filter(|&i| connected[i]).collect();
-        let mut local = vec![usize::MAX; n];
-        for (k, &i) in index.iter().enumerate() {
-            local[i] = k;
+    // Groups of volumes joined by conducting links, numbered by their first volume. The
+    // system is block diagonal over them, so each is solved on its own, to its own test
+    // (spec 5.2.1, step 4).
+    let comp_of = components(n, edges);
+    let mut label = vec![usize::MAX; n];
+    let mut members: Vec<Vec<usize>> = Vec::new();
+    for i in (0..n).filter(|&i| connected[i]) {
+        let r = comp_of[i];
+        if label[r] == usize::MAX {
+            label[r] = members.len();
+            members.push(Vec::new());
         }
-        let sub_volumes: Vec<&VolumeFn> = index.iter().map(|&i| volumes[i].borrow()).collect();
-        // Edges and anchors with w = 0 add nothing to the matrix, the flux or its magnitude.
-        let sub_edges: Vec<Edge> = edges
-            .iter()
-            .filter(|e| e.w > 0.0)
-            .map(|e| Edge {
+        members[label[r]].push(i);
+    }
+    if m > 0 && (m < n || members.len() > 1) {
+        let mut local = vec![usize::MAX; n];
+        for set in &members {
+            for (k, &i) in set.iter().enumerate() {
+                local[i] = k;
+            }
+        }
+        let mut sub_edges: Vec<Vec<Edge>> = vec![Vec::new(); members.len()];
+        for e in edges.iter().filter(|e| e.w > 0.0) {
+            sub_edges[label[comp_of[e.a]]].push(Edge {
                 a: local[e.a],
                 b: local[e.b],
                 w: e.w,
-            })
-            .collect();
-        let sub_anchors: Vec<(usize, f64, f64)> = anchors
-            .iter()
-            .filter(|a| a.1 > 0.0)
-            .map(|&(i, w, head)| (local[i], w, head))
-            .collect();
-        let sub_b: Vec<f64> = index.iter().map(|&i| b[i]).collect();
-        let mut sub_eta: Vec<f64> = index.iter().map(|&i| eta[i]).collect();
-        let result = solve(
-            &sub_volumes,
-            &sub_edges,
-            &sub_anchors,
-            &sub_b,
-            &mut sub_eta,
-            opts,
-        );
-        for (i, e) in eta.iter_mut().enumerate() {
-            *e = if connected[i] {
-                sub_eta[local[i]]
-            } else {
-                (*e - datum) + datum
-            };
+            });
         }
-        return result;
+        let mut sub_anchors: Vec<Vec<(usize, f64, f64)>> = vec![Vec::new(); members.len()];
+        for &(i, w, head) in anchors.iter().filter(|a| a.1 > 0.0) {
+            sub_anchors[label[comp_of[i]]].push((local[i], w, head));
+        }
+        // Each group alone: its levels and its result.
+        let group_volumes: Vec<Vec<&VolumeFn>> = members
+            .iter()
+            .map(|set| set.iter().map(|&i| volumes[i].borrow()).collect())
+            .collect();
+        let solve_group = |c: usize| {
+            let set = &members[c];
+            let sub_volumes = &group_volumes[c];
+            let sub_b: Vec<f64> = set.iter().map(|&i| b[i]).collect();
+            let mut sub_eta: Vec<f64> = set.iter().map(|&i| eta[i]).collect();
+            let r = solve(
+                sub_volumes,
+                &sub_edges[c],
+                &sub_anchors[c],
+                &sub_b,
+                &mut sub_eta,
+                opts,
+            );
+            (sub_eta, r)
+        };
+        let ng = members.len();
+        let threads = opts.threads.clamp(1, ng);
+        let mut results: Vec<Option<GroupResult>> = (0..ng).map(|_| None).collect();
+        if threads == 1 || m < PARALLEL_MIN_ROWS {
+            for (c, slot) in results.iter_mut().enumerate() {
+                *slot = Some(solve_group(c));
+            }
+        } else {
+            // Largest groups first, each to the least-loaded thread: a fixed assignment.
+            let mut order: Vec<usize> = (0..ng).collect();
+            order.sort_by_key(|&c| std::cmp::Reverse(members[c].len()));
+            let mut load = vec![0usize; threads];
+            let mut share: Vec<Vec<usize>> = vec![Vec::new(); threads];
+            for c in order {
+                let t = (0..threads).min_by_key(|&t| load[t]).expect("threads");
+                load[t] += members[c].len();
+                share[t].push(c);
+            }
+            let done: Vec<Vec<(usize, GroupResult)>> = std::thread::scope(|s| {
+                let handles: Vec<_> = share
+                    .iter()
+                    .map(|cs| {
+                        let solve_group = &solve_group;
+                        s.spawn(move || cs.iter().map(|&c| (c, solve_group(c))).collect())
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().expect("a solver thread panicked"))
+                    .collect()
+            });
+            for (c, r) in done.into_iter().flatten() {
+                results[c] = Some(r);
+            }
+        }
+        // Merged in group order, whatever the threads.
+        let mut total: Option<NewtonStats> = None;
+        let mut failed = false;
+        for (c, slot) in results.into_iter().enumerate() {
+            let (sub_eta, r) = slot.expect("every group solved");
+            for (k, &i) in members[c].iter().enumerate() {
+                eta[i] = sub_eta[k];
+            }
+            let st = match r {
+                Ok(st) => st,
+                Err(SolveError::NotConverged(st)) => {
+                    failed = true;
+                    st
+                }
+                Err(e) => return Err(e),
+            };
+            total = Some(match total {
+                None => st,
+                Some(t) => NewtonStats {
+                    outer: t.outer + st.outer,
+                    inner: t.inner + st.inner,
+                    max_residual: t.max_residual.max(st.max_residual),
+                    max_residual_ratio: t.max_residual_ratio.max(st.max_residual_ratio),
+                    outer_monotone: t.outer_monotone && st.outer_monotone,
+                    inner_monotone: t.inner_monotone && st.inner_monotone,
+                    linear_solves: t.linear_solves + st.linear_solves,
+                    cg_iterations: t.cg_iterations + st.cg_iterations,
+                    plain_linear_solves: t.plain_linear_solves + st.plain_linear_solves,
+                    plain_cg_iterations: t.plain_cg_iterations + st.plain_cg_iterations,
+                    unconverged_linear_solves: t.unconverged_linear_solves
+                        + st.unconverged_linear_solves,
+                },
+            });
+        }
+        let total = total.expect("at least one component");
+        return if failed {
+            Err(SolveError::NotConverged(total))
+        } else {
+            Ok(total)
+        };
     }
     for x in eta.iter_mut() {
         *x -= datum;

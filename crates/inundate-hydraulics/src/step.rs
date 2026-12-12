@@ -1542,6 +1542,16 @@ struct TimeN {
     node_flux: Option<Vec<Option<NodeFlux>>>,
 }
 
+/// What a step's pressure passes hand on to the next (spec 6.1): each culvert's regime at the
+/// end of the pass, and whether it has left inlet control in the step. Empty before the first.
+#[derive(Debug, Clone, Default)]
+struct CulvertPasses {
+    /// Under inlet control at the end of the last pass, per conduit.
+    inlet_control: Vec<bool>,
+    /// Left inlet control in an earlier pass of the step, per conduit.
+    left: Vec<bool>,
+}
+
 /// A node's upwinded momentum flux `F = Σ Q_k |u_k|` over the conduits that feed it, and the
 /// flow that leaves it through conduits and structures. Each draining conduit takes the share
 /// of `F` that its flow is of that outflow; each feeder passes its own `Q u` (spec 4.3).
@@ -1580,13 +1590,27 @@ pub fn step(
             None,
             None,
             &mut TimeN::default(),
+            &mut CulvertPasses::default(),
         )
         .map(|(r, _)| r);
     }
     let start = state.clone();
     // What every pass computes from the time-n state alone, computed in the first.
     let mut time_n = TimeN::default();
-    let (mut rep, mut used) = step_once(net, state, sources, dt, opts, None, None, &mut time_n)?;
+    // Culvert regimes carry from pass to pass: a culvert leaves inlet control at most once in
+    // a step, not once in each pass (spec 6.1).
+    let mut culverts = CulvertPasses::default();
+    let (mut rep, mut used) = step_once(
+        net,
+        state,
+        sources,
+        dt,
+        opts,
+        None,
+        None,
+        &mut time_n,
+        &mut culverts,
+    )?;
     for _ in 0..MAX_PRESSURE_RESOLVES {
         let theta = opts.theta;
         let levels: Vec<f64> = state
@@ -1610,6 +1634,7 @@ pub fn step(
             Some(&levels),
             Some(&state.eta),
             &mut time_n,
+            &mut culverts,
         )?;
         *state = next;
         let mut work = rep.work;
@@ -1658,6 +1683,7 @@ fn step_once(
     pressure_levels: Option<&[f64]>,
     guess: Option<&[f64]>,
     time_n: &mut TimeN,
+    culverts: &mut CulvertPasses,
 ) -> Result<(StepReport, Vec<Option<f64>>), SolveError> {
     let nv = net.volumes.len();
     let nc = net.conduits.len();
@@ -2105,6 +2131,7 @@ fn step_once(
         &c,
         &q_old,
         guess,
+        culverts,
     )?;
     let v_new: f64 = (0..nv).map(|i| net.volumes[i].volume(sol.eta[i])).sum();
     let mass_error = v_new - v_old - dt * sources.iter().sum::<f64>() - sol.boundary_inflow;
@@ -2163,6 +2190,7 @@ fn solve_links(
     c: &[f64],
     q_old: &[f64],
     guess: Option<&[f64]>,
+    culverts: &mut CulvertPasses,
 ) -> Result<Solved, SolveError> {
     // One-way links (outlets and pumps, spec 6.1) whose new flow comes out negative are closed
     // and the step is solved again. Structures between two volumes whose regime changes within
@@ -2236,8 +2264,13 @@ fn solve_links(
         let d = k.section.depth();
         lev(k.from) - k.z_from >= d && lev(k.to) - k.z_to >= d
     };
-    // Culverts that left inlet control in this step: each may leave it once (spec 6.1).
-    let mut culvert_left = vec![false; nc];
+    // Culverts that left inlet control in this step, in this pass or an earlier one: each may
+    // leave it once (spec 6.1).
+    let mut culvert_left = if culverts.left.len() == nc {
+        culverts.left.clone()
+    } else {
+        vec![false; nc]
+    };
     // The momentum coefficients as the step built them, for the culverts' regime test.
     let (g_mom, c_mom, th_mom) = (big_g, c, th);
     // Whether link j moves water between two volumes as a transfer in pass B, and from which
@@ -2255,6 +2288,14 @@ fn solve_links(
             // A culvert starts the step under inlet control if it ended the last step there:
             // its flow is then its inlet's rating at the time-n level.
             if let Some((u, inlet, ic)) = culvert(j) {
+                // A later pass of the step starts it where the last pass ended it.
+                if let Some(&inlet_control) = culverts.inlet_control.get(j) {
+                    return if inlet_control && c[j] > 0.0 {
+                        Regime::Exact
+                    } else {
+                        Regime::Tangent
+                    };
+                }
                 let q = state.q[j];
                 let on_rating = q > 0.0 && q >= (1.0 - 1e-9) * ic.rate(state.eta[u] - inlet).0;
                 return if on_rating && c[j] > 0.0 && !full_both(j, &state.eta) {
@@ -2814,6 +2855,10 @@ fn solve_links(
             transfers = None;
             continue;
         }
+        culverts.inlet_control = (0..nc)
+            .map(|j| culvert(j).is_some() && matches!(regime[j], Regime::Exact))
+            .collect();
+        culverts.left = culvert_left;
         return Ok(Solved {
             eta,
             q: q_new,

@@ -336,6 +336,12 @@ fn run_inp(a: &Args) -> Result<(), String> {
 inflow {:.6} m³, outflow (outfalls and flooding) {:.6} m³",
         im.duration_s, sum.steps, sum.courant_limited, sum.mass_error, sum.inflow, sum.outflow
     );
+    let w = sum.work;
+    eprintln!(
+        "inundate work: {} solves, {} outer, {} linear solves, {} cg iterations",
+        w.solves, w.outer, w.linear_solves, w.cg_iterations
+    );
+    eprintln!("inundate work by cause: {}", w.breakdown());
     match &a.out {
         Some(p) => std::fs::write(p, csv).map_err(|e| format!("{p}: {e}"))?,
         None => print!("{csv}"),

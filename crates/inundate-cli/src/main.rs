@@ -32,7 +32,7 @@
 #![forbid(unsafe_code)]
 
 use inundate_hydraulics::step::{ConduitAdvection, FaceAdvection, Momentum, StepOptions};
-use inundate_io::coupled::{parse_coupling, simulate_coupled};
+use inundate_io::coupled::{parse_coupling_in, simulate_coupled};
 use inundate_io::inp::{InpModel, Span, parse_inp, simulate_inp, simulate_inp_span};
 use inundate_io::{
     DEFAULT_MAX_SEGMENT_M, parse_network_with, read_state, results_csv, simulate, write_state,
@@ -183,7 +183,10 @@ fn options(a: &Args) -> StepOptions {
 
 fn couple(a: &Args) -> Result<(), String> {
     let text = std::fs::read_to_string(&a.network).map_err(|e| format!("{}: {e}", a.network))?;
-    let mut cm = parse_coupling(&text).map_err(|e| e.to_string())?;
+    let base = std::path::Path::new(&a.network)
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let mut cm = parse_coupling_in(&text, base).map_err(|e| e.to_string())?;
     if a.duration.is_some() {
         return Err("couple takes its duration from the file".into());
     }

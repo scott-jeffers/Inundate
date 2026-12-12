@@ -179,9 +179,62 @@ pub struct TransectCurve {
     n_channel: f64,
     /// The distinct station depths, from 0 to full.
     knots: Vec<f64>,
+    /// Per knot `j`: the area at the knot, and the top width and its rate of change with depth
+    /// on the piece above it. The top width is linear on each piece, so the area is the exact
+    /// quadratic `A_j + W_j d + s_j d² / 2`, `d` the depth above the knot.
+    tables: Vec<(f64, f64, f64)>,
 }
 
 impl TransectCurve {
+    /// Fills [`TransectCurve::tables`] from the slices: the area at each knot by summing them
+    /// (`slice`), and each piece's width at its low knot and its slope (`width_on`).
+    fn tabulate(&mut self) {
+        let slices = self.n.len();
+        self.tables = (0..self.knots.len())
+            .map(|j| {
+                let k0 = self.knots[j];
+                let area: f64 = (0..slices).map(|k| self.slice(k, k0).1).sum();
+                if j + 1 == self.knots.len() {
+                    return (area, 0.0, 0.0);
+                }
+                let k1 = self.knots[j + 1];
+                let (mut width, mut slope) = (0.0, 0.0);
+                for k in 0..slices {
+                    let (lo, hi) = self.lo_hi(k);
+                    let w = (self.x[k + 1] - self.x[k]).abs();
+                    if hi <= k0 {
+                        width += w;
+                    } else if lo < k1 {
+                        width += w * (k0 - lo) / (hi - lo);
+                        slope += w / (hi - lo);
+                    }
+                }
+                (area, width, slope)
+            })
+            .collect();
+    }
+
+    /// `∫ A dh` from `lo` to `hi`, `0 ≤ lo ≤ hi ≤ full`, exactly, piece by piece: on piece `j`
+    /// the area is `A_j + W_j t + s_j t² / 2`, `t` the depth above knot `j`.
+    fn area_integral(&self, lo: f64, hi: f64) -> f64 {
+        let mut total = 0.0;
+        let mut j = self.piece(lo);
+        loop {
+            let k0 = self.knots[j];
+            let top = self.knots.get(j + 1).copied().unwrap_or(f64::INFINITY);
+            let (ta, tb) = (lo.max(k0) - k0, hi.min(top) - k0);
+            if tb > ta {
+                let (a, w, sl) = self.tables[j];
+                let dt = tb - ta;
+                total += dt * (a + 0.5 * w * (ta + tb) + sl / 6.0 * (ta * ta + ta * tb + tb * tb));
+            }
+            if hi <= top || j + 2 >= self.knots.len() {
+                break;
+            }
+            j += 1;
+        }
+        total
+    }
     /// Slice `k`'s low and high depth.
     fn lo_hi(&self, k: usize) -> (f64, f64) {
         let (a, b) = (self.z[k], self.z[k + 1]);
@@ -205,28 +258,23 @@ impl TransectCurve {
         }
     }
 
+    /// Area at `h` in `[0, full]`: exact for the polyline, from [`TransectCurve::tables`].
     fn area(&self, h: f64) -> f64 {
-        (0..self.n.len()).map(|k| self.slice(k, h).1).sum()
+        if h <= 0.0 {
+            return 0.0;
+        }
+        let j = self.piece(h);
+        let (a, w, sl) = self.tables[j];
+        let d = h - self.knots[j];
+        a + d * (w + 0.5 * sl * d)
     }
 
     /// The top width on piece `j` (between knots `j` and `j + 1`) at `h`: a slice whose high
     /// end is at or below the piece is full width, one whose low end is at or above it dry,
     /// and any other spans the piece and is wet in proportion.
     fn width_on(&self, j: usize, h: f64) -> f64 {
-        let (k0, k1) = (self.knots[j], self.knots[j + 1]);
-        (0..self.n.len())
-            .map(|k| {
-                let (lo, hi) = self.lo_hi(k);
-                let width = (self.x[k + 1] - self.x[k]).abs();
-                if hi <= k0 {
-                    width
-                } else if lo >= k1 {
-                    0.0
-                } else {
-                    width * (h - lo) / (hi - lo)
-                }
-            })
-            .sum()
+        let (_, w, sl) = self.tables[j];
+        w + sl * (h - self.knots[j])
     }
 
     fn piece(&self, h: f64) -> usize {
@@ -726,14 +774,16 @@ impl Shape {
         let mut knots: Vec<f64> = z.clone();
         knots.sort_by(f64::total_cmp);
         knots.dedup();
-        let tc = TransectCurve {
+        let mut tc = TransectCurve {
             x,
             z,
             n,
             bank,
             n_channel: n_ch,
             knots,
+            tables: Vec::new(),
         };
+        tc.tabulate();
         let y_full = zmax - zmin;
         let a_full = tc.area(y_full);
         if !pos(a_full) {
@@ -857,6 +907,21 @@ impl Shape {
         k.retain(|&h| (0.0..=yf).contains(&h));
         k.dedup_by(|b, a| *b <= *a);
         k
+    }
+
+    /// `∫ A dh` from `lo` to `hi` (`0 ≤ lo ≤ hi`), the full area above full depth, in closed
+    /// form where the shape has one: an `IRREGULAR` transect, whose area is piecewise
+    /// quadratic in depth. `None` for other shapes.
+    #[must_use]
+    pub fn area_integral(&self, lo: f64, hi: f64) -> Option<f64> {
+        let t = self.transect.as_ref()?;
+        let yf = self.y_full;
+        let below = if lo < yf {
+            t.area_integral(lo, hi.min(yf))
+        } else {
+            0.0
+        };
+        Some(below + self.a_full * (hi - lo.max(yf)).max(0.0))
     }
 
     /// Flow area at depth `h`, m², clamped to `[0, full]`.
@@ -1547,6 +1612,70 @@ mod tests {
         }
         assert!(Shape::custom(0.0, &[(0.0, 1.0)]).is_err());
     }
+    /// A transect's tabulated area, top width and area integral (spec 3.3, 4.2) agree with
+    /// the slice-by-slice polyline at every depth, on random transects: area and width to
+    /// round-off, the integral to the adaptive quadrature's tolerance.
+    #[test]
+    fn transect_tables_match_its_slices() {
+        let mut rng = inundate_testkit::Rng::new(91);
+        for case in 0..200 {
+            let m = 3 + rng.index(12);
+            let mut x = 0.0;
+            let pts: Vec<(f64, f64)> = (0..m)
+                .map(|_| {
+                    x += rng.range(0.0, 5.0);
+                    (x, rng.range(0.0, 4.0))
+                })
+                .collect();
+            let Ok(s) = Shape::transect(&pts, 0.05, 0.05, 0.03, (0.0, x), 0.0) else {
+                continue;
+            };
+            let t = s.transect.as_ref().expect("transect");
+            let slices = |h: f64| -> (f64, f64) {
+                (0..t.n.len()).fold((0.0, 0.0), |(a, w), k| {
+                    let (wk, ak, _) = t.slice(k, h);
+                    (a + ak, w + wk)
+                })
+            };
+            let full = s.depth();
+            for i in 0..=40 {
+                let h = full * f64::from(i) / 40.0 * 0.999_999;
+                let (a, w) = slices(h);
+                let scale = s.full_area().max(1.0);
+                assert!(
+                    (t.area(h) - a).abs() < 1e-12 * scale,
+                    "case {case}: area at {h}"
+                );
+                if h > 0.0 {
+                    assert!(
+                        (s.width(h) - w).abs() < 1e-10 * (1.0 + w),
+                        "case {case}: width at {h}: {} vs {w}",
+                        s.width(h)
+                    );
+                }
+                for j in 0..=8 {
+                    let lo = h * f64::from(j) / 8.0;
+                    let hi = h + 0.3 * full;
+                    let exact = s.area_integral(lo, hi).expect("transect");
+                    // Gauss–Legendre between the knots, as `Section::mean_area` did before.
+                    let mut edges = vec![lo];
+                    edges.extend(s.knots().into_iter().filter(|&k| k > lo && k < hi));
+                    edges.push(hi);
+                    let quad: f64 = edges
+                        .windows(2)
+                        .map(|e| {
+                            crate::adaptive_gauss8(&|y| s.area(y), e[0], e[1], 1e-14 * scale, 40)
+                        })
+                        .sum();
+                    assert!(
+                        (exact - quad).abs() < 1e-9 * scale * (hi - lo + 1e-3),
+                        "case {case}: integral {lo}..{hi}: {exact} vs {quad}"
+                    );
+                }
+            }
+        }
+    }
+
     /// A transect with one n is its polyline: a trapezoid transect (2 m bottom, 1:1 sides,
     /// 2 m deep) has the trapezoid's area, width, perimeter and hydraulic radius at every
     /// depth, and a meander factor scales only the conduit's n.

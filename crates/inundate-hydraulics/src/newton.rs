@@ -356,6 +356,10 @@ pub fn solve<V: std::borrow::Borrow<VolumeFn>>(
         plain_cg_iterations: 0,
         unconverged_linear_solves: 0,
     };
+    // Each linear solve's matrix is T plus a diagonal: one copy of T, its diagonal reset in
+    // place for each solve.
+    let diag_pos = t.diagonal_positions();
+    let mut m = t.clone();
     let mut f = vec![0.0; n];
     let mut mag = vec![0.0; n];
     let mut r = vec![0.0; n];
@@ -418,7 +422,7 @@ pub fn solve<V: std::borrow::Borrow<VolumeFn>>(
                     }
                 })
                 .collect();
-            let m = t.with_added_diagonal(&d);
+            m.set_diagonal(&t, &diag_pos, &d);
             let rhs: Vec<f64> = r.iter().map(|v| -v).collect();
             let mut delta = vec![0.0; n];
             let cg = pcg(&m, &rhs, &mut delta, opts.cg);
@@ -520,7 +524,7 @@ pub fn solve<V: std::borrow::Borrow<VolumeFn>>(
                     }
                 })
                 .collect();
-            let m = t.with_added_diagonal(&d);
+            m.set_diagonal(&t, &diag_pos, &d);
             let rhs: Vec<f64> = r.iter().map(|v| -v).collect();
             let mut delta = vec![0.0; n];
             let cg = pcg(&m, &rhs, &mut delta, opts.cg);

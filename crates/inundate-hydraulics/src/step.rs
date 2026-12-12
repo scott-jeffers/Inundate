@@ -1550,6 +1550,10 @@ struct CulvertPasses {
     inlet_control: Vec<bool>,
     /// Left inlet control in an earlier pass of the step, per conduit.
     left: Vec<bool>,
+    /// Per link, a culvert's or depth pump's outflow over the step as hinges in its inlet's
+    /// level (`None` for other links): they depend only on the step, so the first pass builds
+    /// them and later passes reuse them.
+    hinges: Option<Vec<Option<VolumeFn>>>,
 }
 
 /// A node's upwinded momentum flux `F = Σ Q_k |u_k|` over the conduits that feed it, and the
@@ -2244,15 +2248,18 @@ fn solve_links(
             _ => None,
         }
     };
-    let hinges: Vec<Option<VolumeFn>> = (0..nl)
-        .map(|j| {
-            if let Some((_, inlet, ic)) = culvert(j) {
-                return Some(VolumeFn::Hinges(ic.hinges(inlet, dt)));
-            }
-            let (_, inlet, curve, setting) = depth_pump(j)?;
-            (setting > 0.0).then(|| VolumeFn::Hinges(depth_pump_hinges(curve, inlet, dt * setting)))
-        })
-        .collect();
+    let hinges: &[Option<VolumeFn>] = culverts.hinges.get_or_insert_with(|| {
+        (0..nl)
+            .map(|j| {
+                if let Some((_, inlet, ic)) = culvert(j) {
+                    return Some(VolumeFn::Hinges(ic.hinges(inlet, dt)));
+                }
+                let (_, inlet, curve, setting) = depth_pump(j)?;
+                (setting > 0.0)
+                    .then(|| VolumeFn::Hinges(depth_pump_hinges(curve, inlet, dt * setting)))
+            })
+            .collect()
+    });
     // Whether a culvert stands full at both ends at these levels: EPA SWMM then applies no
     // inlet control (`dwflow.c`, `isFull`).
     let full_both = |j: usize, eta: &[f64]| {

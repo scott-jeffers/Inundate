@@ -233,6 +233,40 @@ impl SymmetricCsr {
         out
     }
 
+    /// The position of each row's diagonal entry in the stored values, for
+    /// [`SymmetricCsr::set_diagonal`].
+    ///
+    /// # Panics
+    ///
+    /// If a row has no stored diagonal.
+    #[must_use]
+    pub fn diagonal_positions(&self) -> Vec<usize> {
+        (0..self.n)
+            .map(|i| {
+                (self.row_ptr[i]..self.row_ptr[i + 1])
+                    .find(|&k| self.col[k] == i)
+                    .unwrap_or_else(|| panic!("row {i} has no stored diagonal"))
+            })
+            .collect()
+    }
+
+    /// Sets the diagonal to `base`'s plus `d`, in place: the matrix
+    /// `base.with_added_diagonal(d)` makes, bit for bit, for a matrix with `base`'s sparsity
+    /// (a clone of it), without allocating. `pos` is from [`SymmetricCsr::diagonal_positions`].
+    ///
+    /// # Panics
+    ///
+    /// If the sizes disagree.
+    pub fn set_diagonal(&mut self, base: &Self, pos: &[usize], d: &[f64]) {
+        assert!(
+            d.len() == self.n && pos.len() == self.n && base.val.len() == self.val.len(),
+            "dimension mismatch"
+        );
+        for (&k, &di) in pos.iter().zip(d) {
+            self.val[k] = base.val[k] + di;
+        }
+    }
+
     /// A dense copy, for tests and small problems.
     #[must_use]
     pub fn to_dense(&self) -> Vec<Vec<f64>> {

@@ -3,9 +3,9 @@
 //! ```text
 //! inundate run <network.json | model.inp> [--duration S] [--dt-max S] [--courant C]
 //!                             [--local-inertial] [--damped-advection] [--end-area-advection] [--partial-damping]
-//!                             [--wave-courant C] [--theta T] [--max-segment M|none] [--swmm5] [--beyond-routing-step] [--out results.csv]
+//!                             [--wave-courant C] [--theta T] [--threads N] [--max-segment M|none] [--swmm5] [--beyond-routing-step] [--out results.csv]
 //! inundate couple <coupling.json> [--dt-max S] [--courant C] [--local-inertial]
-//!                             [--damped-advection] [--end-area-advection] [--wave-courant C] [--theta T] [--out results.csv]
+//!                             [--damped-advection] [--end-area-advection] [--wave-courant C] [--theta T] [--threads N] [--out results.csv]
 //! inundate couple <coupling.json> --save-at T --save-state snapshot.txt [options]
 //! inundate couple <coupling.json> --state snapshot.txt [--for S | --steps N] [--final-state final.txt] [--out results.csv] [options]
 //! inundate run <model.inp> --save-at T --save-state snapshot.txt [options]
@@ -49,8 +49,8 @@ use inundate_io::{
 use std::process::ExitCode;
 
 const USAGE: &str = "usage: inundate run <network.json | model.inp> [--duration S] \
-[--dt-max S] [--courant C] [--local-inertial] [--damped-advection] [--end-area-advection] [--partial-damping] [--wave-courant C] [--theta T] [--max-segment M|none] [--swmm5] [--beyond-routing-step] [--out results.csv]\n       inundate couple <coupling.json> \
-[--dt-max S] [--courant C] [--local-inertial] [--damped-advection] [--end-area-advection] [--wave-courant C] [--theta T] [--out results.csv]\n       inundate couple <coupling.json> --save-at T --save-state snapshot.txt [options]\n       inundate couple <coupling.json> --state snapshot.txt [--for S | --steps N] [--final-state final.txt] [--out results.csv] [options]\n       inundate run <model.inp> --save-at T --save-state snapshot.txt [options]\n       inundate bench <model.inp> --state snapshot.txt (--steps N | --for S) [--out final-state.txt] [--bottoms bottoms.txt] [options]";
+[--dt-max S] [--courant C] [--local-inertial] [--damped-advection] [--end-area-advection] [--partial-damping] [--wave-courant C] [--theta T] [--threads N] [--max-segment M|none] [--swmm5] [--beyond-routing-step] [--out results.csv]\n       inundate couple <coupling.json> \
+[--dt-max S] [--courant C] [--local-inertial] [--damped-advection] [--end-area-advection] [--wave-courant C] [--theta T] [--threads N] [--out results.csv]\n       inundate couple <coupling.json> --save-at T --save-state snapshot.txt [options]\n       inundate couple <coupling.json> --state snapshot.txt [--for S | --steps N] [--final-state final.txt] [--out results.csv] [options]\n       inundate run <model.inp> --save-at T --save-state snapshot.txt [options]\n       inundate bench <model.inp> --state snapshot.txt (--steps N | --for S) [--out final-state.txt] [--bottoms bottoms.txt] [options]";
 
 struct Args {
     coupled: bool,

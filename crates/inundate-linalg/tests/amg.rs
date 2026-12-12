@@ -164,3 +164,20 @@ fn semidefinite_systems_fall_back_to_jacobi() {
     );
     assert!(s.converged, "{s:?}");
 }
+
+/// Setting the diagonal in place gives the matrix `with_added_diagonal` makes, bit for bit,
+/// however often it is reset.
+#[test]
+fn diagonal_set_in_place_matches_a_fresh_copy() {
+    let t = surface(30, 20, 7);
+    let n = t.dim();
+    let pos = t.diagonal_positions();
+    let mut m = t.clone();
+    for round in 0..3_u32 {
+        let d: Vec<f64> = (0..n)
+            .map(|i| f64::from(round) * 0.37 + (i as f64).sin().abs())
+            .collect();
+        m.set_diagonal(&t, &pos, &d);
+        assert_eq!(m, t.with_added_diagonal(&d), "round {round}");
+    }
+}

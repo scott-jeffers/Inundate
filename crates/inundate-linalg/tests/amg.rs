@@ -181,3 +181,26 @@ fn diagonal_set_in_place_matches_a_fresh_copy() {
         assert_eq!(m, t.with_added_diagonal(&d), "round {round}");
     }
 }
+
+/// The one-pass diagonal and coupled rows that `pcg` uses agree with `diagonal` and with a
+/// row-by-row scan, on a surface with dry rows, one of them joined to its neighbour by a
+/// stored zero (a dry face), which leaves both uncoupled.
+#[test]
+fn diagonal_and_coupled_rows_match_a_row_scan() {
+    let wet = surface(12, 9, 0);
+    let n = wet.dim() + 3;
+    let mut e: Vec<(usize, usize, f64)> = (0..n).map(|i| (i, i, 1.5)).collect();
+    for i in 0..wet.dim() {
+        e.extend(wet.row(i).filter(|&(j, _)| j >= i).map(|(j, v)| (i, j, v)));
+    }
+    e.push((n - 2, n - 1, 0.0));
+    let a = SymmetricCsr::from_entries(n, &e);
+    assert!(a.row(n - 1).any(|(j, _)| j == n - 2), "the zero is stored");
+    let (d, coupled) = a.diagonal_and_coupled_rows();
+    assert_eq!(d, a.diagonal());
+    let scan: Vec<usize> = (0..n)
+        .filter(|&i| a.row(i).any(|(j, v)| j != i && v != 0.0))
+        .collect();
+    assert_eq!(coupled, scan);
+    assert!(!coupled.contains(&(n - 1)) && !coupled.contains(&(n - 3)));
+}

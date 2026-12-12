@@ -258,7 +258,7 @@ impl StorageVolume {
         let k = self.knots.partition_point(|&x| x <= d).saturating_sub(1);
         let (v0, big_p, big_q, p, q, a0, rising) = self.at[k];
         let dd = d - self.knots[k];
-        let (v, a) = (self.curve.volume(d), self.curve.area(d));
+        let (v, a) = (self.curve_volume(d), self.curve.area(d));
         if rising {
             (
                 big_p + (p - a0) * dd + v - v0,
@@ -276,8 +276,25 @@ impl StorageVolume {
         }
     }
 
+    /// [`AreaCurve::volume`] at depth `d`, bit for bit. A table's volume at each knot is
+    /// already in `at`, summed piece by piece in the order `AreaCurve::volume` sums them, so
+    /// only the piece holding `d` is added here: constant work, where the curve's own sum
+    /// walks (and allocates) every knot below `d`.
+    fn curve_volume(&self, d: f64) -> f64 {
+        if d <= 0.0 || !matches!(self.curve, AreaCurve::Table(_)) {
+            return self.curve.volume(d);
+        }
+        let k = self.knots.partition_point(|&x| x <= d).saturating_sub(1);
+        if k == 0 {
+            // Below the first knot above zero the sum starts from nothing, as the curve's own.
+            return self.curve.volume(d);
+        }
+        let a = self.knots[k];
+        self.at[k].0 + 0.5 * (self.curve.area(a) + self.curve.area(d)) * (d - a)
+    }
+
     pub(crate) fn volume(&self, eta: f64) -> f64 {
-        self.curve.volume(eta - self.invert)
+        self.curve_volume(eta - self.invert)
     }
 
     pub(crate) fn p(&self, eta: f64) -> f64 {
@@ -315,6 +332,31 @@ impl StorageVolume {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A storage volume's level-to-volume, taken from its knot table, is the curve's own
+    /// volume bit for bit: at, between, below and above the knots.
+    #[test]
+    fn storage_volume_from_its_knots_matches_the_curve() {
+        let curve = AreaCurve::Table(vec![
+            (0.0, 3.0),
+            (0.4, 7.5),
+            (1.1, 7.5),
+            (1.7, 2.0),
+            (2.6, 41.0),
+            (4.0, 39.0),
+        ]);
+        let s = StorageVolume::new(101.3, curve.clone(), 4.0);
+        let mut depths = vec![-1.0, 0.0, 1e-12, 0.4, 1.1, 1.7, 2.6, 4.0, 9.5];
+        depths.extend((0..=600).map(|k| f64::from(k) * 0.01));
+        for d in depths {
+            let eta = 101.3 + d;
+            assert_eq!(
+                s.volume(eta).to_bits(),
+                curve.volume(eta - 101.3).to_bits(),
+                "depth {d}"
+            );
+        }
+    }
 
     #[test]
     fn table_area_and_volume_follow_epa_swmm() {

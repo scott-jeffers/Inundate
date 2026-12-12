@@ -11,6 +11,7 @@
 #![forbid(unsafe_code)]
 
 use std::f64::consts::PI;
+use std::sync::Arc;
 
 mod shape;
 mod storage;
@@ -223,13 +224,16 @@ impl Prismatic {
 /// Subgrid terrain: a set of pixels with bed levels `z_k` and plan areas `a_k`.
 ///
 /// `V(η) = Σ a_k · max(0, η − z_k)`, convex and piecewise linear (spec Section 3.2).
+///
+/// Its tables are shared, not copied, when it is cloned: the solver adds outflow terms to a
+/// cell's volume by cloning it into a [`VolumeFn::Sum`] on every solve.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Pixels {
-    z: Vec<f64>,
+    z: Arc<[f64]>,
     /// `cum_a[k] = a_0 + … + a_{k−1}` over pixels sorted by level.
-    cum_a: Vec<f64>,
+    cum_a: Arc<[f64]>,
     /// `cum_az[k] = a_0 z_0 + … + a_{k−1} z_{k−1}`.
-    cum_az: Vec<f64>,
+    cum_az: Arc<[f64]>,
 }
 
 impl Pixels {
@@ -262,8 +266,8 @@ impl Pixels {
         }
         Self {
             z: p.into_iter().map(|(z, _)| z).collect(),
-            cum_a,
-            cum_az,
+            cum_a: cum_a.into(),
+            cum_az: cum_az.into(),
         }
     }
 
@@ -299,16 +303,17 @@ impl Pixels {
 /// convex split (spec 5.2.1) puts the rising hinges in `P` and the falling ones in `Q`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Hinges {
-    z: Vec<f64>,
-    s: Vec<f64>,
+    // Shared on clone, as for [`Pixels`].
+    z: Arc<[f64]>,
+    s: Arc<[f64]>,
     /// `v[k] = V(z_k)`.
-    v: Vec<f64>,
+    v: Arc<[f64]>,
     /// Cumulative sums over the hinges at or below a level, as for [`Pixels`]: the rising
     /// hinges' `a` and `a z`, then the falling hinges' `|a|` and `|a| z`.
-    cum_p: Vec<f64>,
-    cum_pz: Vec<f64>,
-    cum_q: Vec<f64>,
-    cum_qz: Vec<f64>,
+    cum_p: Arc<[f64]>,
+    cum_pz: Arc<[f64]>,
+    cum_q: Arc<[f64]>,
+    cum_qz: Arc<[f64]>,
 }
 
 impl Hinges {
@@ -328,8 +333,15 @@ impl Hinges {
             );
         }
         let n = segments.len();
-        let (mut z, mut s, mut v) = (Vec::with_capacity(n), Vec::with_capacity(n), vec![0.0]);
-        let mut cum = [vec![0.0], vec![0.0], vec![0.0], vec![0.0]];
+        let (mut z, mut s) = (Vec::with_capacity(n), Vec::with_capacity(n));
+        // Sized once: each starts from zero and gains one value per segment.
+        let start = || {
+            let mut c = Vec::with_capacity(n + 1);
+            c.push(0.0);
+            c
+        };
+        let mut v = start();
+        let mut cum = [start(), start(), start(), start()];
         let mut prev = 0.0;
         for (k, &(zk, sk)) in segments.iter().enumerate() {
             if k > 0 {
@@ -354,13 +366,13 @@ impl Hinges {
         }
         let [cum_p, cum_pz, cum_q, cum_qz] = cum;
         Self {
-            z,
-            s,
-            v,
-            cum_p,
-            cum_pz,
-            cum_q,
-            cum_qz,
+            z: z.into(),
+            s: s.into(),
+            v: v.into(),
+            cum_p: cum_p.into(),
+            cum_pz: cum_pz.into(),
+            cum_q: cum_q.into(),
+            cum_qz: cum_qz.into(),
         }
     }
 

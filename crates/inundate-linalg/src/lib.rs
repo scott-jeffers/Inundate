@@ -212,6 +212,28 @@ impl SymmetricCsr {
         d
     }
 
+    /// The diagonal, as [`SymmetricCsr::diagonal`] gives it, and the rows with a nonzero
+    /// entry off the diagonal, in increasing order: both from one pass over the entries.
+    #[must_use]
+    pub fn diagonal_and_coupled_rows(&self) -> (Vec<f64>, Vec<usize>) {
+        let mut d = vec![0.0; self.n];
+        let mut coupled = Vec::new();
+        for i in 0..self.n {
+            let mut off = false;
+            for k in self.row_ptr[i]..self.row_ptr[i + 1] {
+                if self.col[k] == i {
+                    d[i] += self.val[k];
+                } else if self.val[k] != 0.0 {
+                    off = true;
+                }
+            }
+            if off {
+                coupled.push(i);
+            }
+        }
+        (d, coupled)
+    }
+
     /// The entries of row `i` as `(column, value)` pairs.
     pub fn row(&self, i: usize) -> impl Iterator<Item = (usize, f64)> + '_ {
         (self.row_ptr[i]..self.row_ptr[i + 1]).map(move |k| (self.col[k], self.val[k]))
@@ -370,13 +392,10 @@ fn cg_phase(
 pub fn pcg(a: &SymmetricCsr, b: &[f64], x: &mut [f64], opts: CgOptions) -> CgStats {
     let n = a.dim();
     assert!(b.len() == n && x.len() == n, "dimension mismatch");
-    let diag = a.diagonal();
+    let (diag, active) = a.diagonal_and_coupled_rows();
     let inv_d: Vec<f64> = diag
         .iter()
         .map(|&d| if d > 0.0 { 1.0 / d } else { 1.0 })
-        .collect();
-    let active: Vec<usize> = (0..n)
-        .filter(|&i| a.row(i).any(|(j, v)| j != i && v != 0.0))
         .collect();
     let target = opts.rtol * norm(b) + opts.atol;
     // Isolated rows: x_i = b_i / a_ii, exactly as one preconditioned step gives it.

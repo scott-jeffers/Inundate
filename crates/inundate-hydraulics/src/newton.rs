@@ -261,10 +261,13 @@ pub fn solve<V: std::borrow::Borrow<VolumeFn>>(
 
     // (T y)_i from level differences, and the size of its terms for the tolerance: the flux
     // magnitudes plus w (|y_a| + |y_b|), which bounds the rounding from representing levels.
+    // Only edges that conduct: a dry face (w = 0) adds a zero flux and a zero magnitude, and
+    // on a mostly dry surface such faces are most of the list.
+    let live: Vec<&Edge> = edges.iter().filter(|e| e.w > 0.0).collect();
     let flux = |x: &[f64], f: &mut [f64], mag: &mut [f64]| {
         f.fill(0.0);
         mag.fill(0.0);
-        for e in edges {
+        for e in &live {
             let v = e.w * (x[e.a] - x[e.b]);
             f[e.a] += v;
             f[e.b] -= v;

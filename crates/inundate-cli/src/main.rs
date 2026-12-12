@@ -3,9 +3,9 @@
 //! ```text
 //! inundate run <network.json | model.inp> [--duration S] [--dt-max S] [--courant C]
 //!                             [--local-inertial] [--damped-advection] [--end-area-advection] [--partial-damping]
-//!                             [--wave-courant C] [--theta T] [--max-segment M|none] [--swmm5] [--beyond-routing-step] [--out results.csv]
+//!                             [--wave-courant C] [--theta T] [--threads N] [--max-segment M|none] [--swmm5] [--beyond-routing-step] [--out results.csv]
 //! inundate couple <coupling.json> [--dt-max S] [--courant C] [--local-inertial]
-//!                             [--damped-advection] [--end-area-advection] [--wave-courant C] [--theta T] [--out results.csv]
+//!                             [--damped-advection] [--end-area-advection] [--wave-courant C] [--theta T] [--threads N] [--out results.csv]
 //! inundate couple <coupling.json> --save-at T --save-state snapshot.txt [options]
 //! inundate couple <coupling.json> --state snapshot.txt [--for S | --steps N] [--final-state final.txt] [--out results.csv] [options]
 //! inundate run <model.inp> --save-at T --save-state snapshot.txt [options]
@@ -39,6 +39,7 @@
 
 #![forbid(unsafe_code)]
 
+use inundate_hydraulics::newton::NewtonOptions;
 use inundate_hydraulics::step::{ConduitAdvection, FaceAdvection, Momentum, StepOptions};
 use inundate_io::coupled::{parse_coupling_in, simulate_coupled_span};
 use inundate_io::inp::{InpModel, Span, parse_inp, simulate_inp, simulate_inp_span};
@@ -48,8 +49,8 @@ use inundate_io::{
 use std::process::ExitCode;
 
 const USAGE: &str = "usage: inundate run <network.json | model.inp> [--duration S] \
-[--dt-max S] [--courant C] [--local-inertial] [--damped-advection] [--end-area-advection] [--partial-damping] [--wave-courant C] [--theta T] [--max-segment M|none] [--swmm5] [--beyond-routing-step] [--out results.csv]\n       inundate couple <coupling.json> \
-[--dt-max S] [--courant C] [--local-inertial] [--damped-advection] [--end-area-advection] [--wave-courant C] [--theta T] [--out results.csv]\n       inundate couple <coupling.json> --save-at T --save-state snapshot.txt [options]\n       inundate couple <coupling.json> --state snapshot.txt [--for S | --steps N] [--final-state final.txt] [--out results.csv] [options]\n       inundate run <model.inp> --save-at T --save-state snapshot.txt [options]\n       inundate bench <model.inp> --state snapshot.txt (--steps N | --for S) [--out final-state.txt] [--bottoms bottoms.txt] [options]";
+[--dt-max S] [--courant C] [--local-inertial] [--damped-advection] [--end-area-advection] [--partial-damping] [--wave-courant C] [--theta T] [--threads N] [--max-segment M|none] [--swmm5] [--beyond-routing-step] [--out results.csv]\n       inundate couple <coupling.json> \
+[--dt-max S] [--courant C] [--local-inertial] [--damped-advection] [--end-area-advection] [--wave-courant C] [--theta T] [--threads N] [--out results.csv]\n       inundate couple <coupling.json> --save-at T --save-state snapshot.txt [options]\n       inundate couple <coupling.json> --state snapshot.txt [--for S | --steps N] [--final-state final.txt] [--out results.csv] [options]\n       inundate run <model.inp> --save-at T --save-state snapshot.txt [options]\n       inundate bench <model.inp> --state snapshot.txt (--steps N | --for S) [--out final-state.txt] [--bottoms bottoms.txt] [options]";
 
 struct Args {
     coupled: bool,
@@ -72,6 +73,9 @@ struct Args {
     end_area: bool,
     wave_courant: Option<f64>,
     theta: f64,
+    /// Threads for the water-level solve's independent groups (spec 5.3): by default the
+    /// machine's cores. The levels are the same for any number.
+    threads: usize,
     max_segment: Option<f64>,
     out: Option<String>,
     bottoms: Option<String>,
@@ -107,6 +111,7 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
         end_area: false,
         wave_courant: None,
         theta: 1.0,
+        threads: std::thread::available_parallelism().map_or(1, std::num::NonZero::get),
         max_segment: Some(DEFAULT_MAX_SEGMENT_M),
         out: None,
         bottoms: None,
@@ -134,6 +139,16 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
             "--wave-courant" => a.wave_courant = Some(num(it.next(), "--wave-courant")?),
             "--swmm5" => a.swmm5 = true,
             "--theta" => a.theta = num(it.next(), "--theta")?,
+            "--threads" => {
+                let v = num(it.next(), "--threads")?;
+                if !(v >= 1.0 && v.fract() == 0.0 && v <= 1024.0) {
+                    return Err("--threads needs a whole number from 1 to 1024".into());
+                }
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                {
+                    a.threads = v as usize;
+                }
+            }
             "--max-segment" => {
                 let v = it.next();
                 a.max_segment = if v.as_deref() == Some("none") {
@@ -191,6 +206,10 @@ fn options(a: &Args) -> StepOptions {
         conduit_damping: a.partial_damping,
         wave_courant: a.wave_courant,
         theta: a.theta,
+        newton: NewtonOptions {
+            threads: a.threads,
+            ..NewtonOptions::default()
+        },
         ..StepOptions::default()
     }
 }
@@ -300,6 +319,7 @@ fn run_inp(a: &Args) -> Result<(), String> {
         im.options.momentum = Momentum::LocalInertial;
     }
     im.options.theta = a.theta;
+    im.options.newton.threads = a.threads;
     im.options.conduit_advection = conduit_advection(a);
     // A `.inp` model's ROUTING_STEP caps the step, as in EPA SWMM, unless the run asks to go
     // beyond it; then `--dt-max` and the Courant limit alone set it (spec 4.4).

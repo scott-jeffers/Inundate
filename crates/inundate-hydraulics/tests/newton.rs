@@ -494,3 +494,61 @@ fn isolated_volumes_leave_the_connected_solution_bit_for_bit() {
         }
     }
 }
+
+/// Several separate networks in one system: each group is solved alone, so its levels are
+/// those it has when solved by itself, bit for bit, and they do not depend on the number of
+/// threads the groups are shared among (spec 5.2.1 step 4, spec 5.3).
+#[test]
+fn separate_groups_solve_alone_whatever_the_threads() {
+    let mut rng = Rng::new(89);
+    let kinds: [fn(&mut Rng) -> VolumeFn; 3] = [manhole, pipe, cell];
+    for case in 0..6 {
+        let (mut vv, mut ee, mut bb, mut ss) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let mut alone = Vec::new();
+        for _ in 0..8 {
+            let n = 20 + rng.index(60);
+            let (v, e) = network(&mut rng, n, &kinds);
+            let truth: Vec<f64> = v
+                .iter()
+                .map(|f| f.bottom() + rng.range(0.01, 3.0))
+                .collect();
+            let b = rhs_for(&v, &e, &truth);
+            let start: Vec<f64> = v.iter().map(|f| f.bottom() + rng.range(0.0, 2.0)).collect();
+            let mut eta = start.clone();
+            solve(&v, &e, &[], &b, &mut eta, &NewtonOptions::default())
+                .unwrap_or_else(|err| panic!("case {case}: {err}"));
+            let off = vv.len();
+            ee.extend(e.iter().map(|x| Edge {
+                a: x.a + off,
+                b: x.b + off,
+                w: x.w,
+            }));
+            vv.extend(v);
+            bb.extend(b);
+            ss.extend(start);
+            alone.extend(eta);
+        }
+        assert!(vv.len() >= inundate_hydraulics::newton::PARALLEL_MIN_ROWS);
+        let mut first: Option<(Vec<f64>, _)> = None;
+        for threads in [1, 2, 3, 4, 7] {
+            let opts = NewtonOptions {
+                threads,
+                ..NewtonOptions::default()
+            };
+            let mut eta = ss.clone();
+            let stats = solve(&vv, &ee, &[], &bb, &mut eta, &opts)
+                .unwrap_or_else(|err| panic!("case {case}, {threads} threads: {err}"));
+            for (k, (x, y)) in eta.iter().zip(&alone).enumerate() {
+                assert_eq!(
+                    x.to_bits(),
+                    y.to_bits(),
+                    "case {case}, {threads} threads, volume {k}"
+                );
+            }
+            match &first {
+                None => first = Some((eta, stats)),
+                Some((_, s)) => assert_eq!(&stats, s, "case {case}, {threads} threads"),
+            }
+        }
+    }
+}

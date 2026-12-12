@@ -73,7 +73,8 @@ struct Args {
     end_area: bool,
     wave_courant: Option<f64>,
     theta: f64,
-    /// Threads for the water-level solve's independent groups (spec 5.3).
+    /// Threads for the water-level solve's independent groups (spec 5.3): by default the
+    /// machine's cores. The levels are the same for any number.
     threads: usize,
     max_segment: Option<f64>,
     out: Option<String>,
@@ -110,7 +111,7 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
         end_area: false,
         wave_courant: None,
         theta: 1.0,
-        threads: 1,
+        threads: std::thread::available_parallelism().map_or(1, std::num::NonZero::get),
         max_segment: Some(DEFAULT_MAX_SEGMENT_M),
         out: None,
         bottoms: None,

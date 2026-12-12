@@ -4,7 +4,7 @@ Spec 5.2.1, step 4. The water-level system is block diagonal over the groups of 
 
 Until now one Newton iteration ran over all the groups together, so every group iterated until the slowest had passed its test. Now `newton::solve` solves each group alone, to the same per-volume test, and merges the levels back in group order.
 
-The groups can be shared among threads (`--threads N`; the default is 1). Sharing starts at 256 connected volumes, below which starting threads would cost more than the work. The groups go largest first, each to the least-loaded thread, which is a fixed assignment. The result does not depend on which thread solved which group, so the levels are the same bit for bit at any thread count.
+The groups can be shared among threads (`--threads N`; the command line's default is the machine's cores, and the library's `NewtonOptions::threads` default is 1). Sharing starts at 256 connected volumes, below which starting threads would cost more than the work. The groups go largest first, each to the least-loaded thread, which is a fixed assignment. The result does not depend on which thread solved which group, so the levels are the same bit for bit at any thread count.
 
 ## Results
 

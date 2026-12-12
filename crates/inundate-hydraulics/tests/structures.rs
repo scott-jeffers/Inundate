@@ -5,7 +5,7 @@
 use inundate_geom::{Prismatic, Section, VolumeFn};
 use inundate_hydraulics::step::{
     Conduit, End, Network, Rating, RatingCurve, SolverWork, State, StepOptions, Structure,
-    StructureKind, Weir, step,
+    StructureKind, Weir, stable_dt, step,
 };
 use inundate_testkit::Rng;
 
@@ -1703,5 +1703,72 @@ fn roadway_weir_follows_epa_swmm_and_is_monotone() {
             (q(&w, up + d, down) - q0).abs() < d * slope_bound,
             "continuous at {up} {down}: {w:?}"
         );
+    }
+}
+
+/// Spec 6.1: a culvert leaves inlet control at most once in a step, over all of the step's
+/// pressure passes, so it adds at most three re-solves to a step (enter, leave, enter). The
+/// culvert here runs full at both ends under inlet control but not under its momentum equation,
+/// so it would leave and re-enter in every pass; a surcharging pipe downstream makes the steps
+/// take pressure passes. Before the regime carried from pass to pass, steps took 6 to 12.
+#[test]
+fn culverts_leave_inlet_control_once_in_a_step() {
+    use inundate_hydraulics::culvert::InletControl;
+    for (area, inflow) in [(1.0, 2.0), (5.0, 0.5), (20.0, 0.5)] {
+        let section = Section::circular(0.5);
+        let culvert = Conduit {
+            from: End::Volume(0),
+            to: End::Volume(1),
+            inlet_control: InletControl::new(1, &section, 0.1).expect("rises"),
+            section,
+            length: 10.0,
+            n: 0.013,
+            z_from: 0.0,
+            z_to: -1.0,
+            flap_gate: false,
+            closed: false,
+        };
+        let pipe = Conduit {
+            from: End::Volume(1),
+            to: End::Head(-3.0),
+            inlet_control: None,
+            section: Section::circular(1.0),
+            length: 50.0,
+            n: 0.013,
+            z_from: -1.0,
+            z_to: -3.0,
+            flap_gate: false,
+            closed: false,
+        };
+        let net = Network {
+            volumes: vec![
+                VolumeFn::Prismatic(Prismatic::new(0.0, area)),
+                VolumeFn::Prismatic(Prismatic::new(-1.0, 30.0)),
+            ],
+            conduits: vec![culvert, pipe],
+            structures: Vec::new(),
+            faces: Vec::new(),
+        };
+        let mut s = State {
+            eta: vec![0.45, -0.45],
+            q: vec![0.0, 0.0],
+            face_area: Vec::new(),
+            conduit_area: Vec::new(),
+        };
+        let (mut flips_with_passes, opts) = (0, StepOptions::default());
+        for k in 0..40 {
+            let dt = 5.0_f64.min(stable_dt(&net, &s, &opts, 0.9));
+            let r = step(&net, &mut s, &[0.5, inflow], dt, &opts).expect("steps");
+            assert!(
+                r.work.culvert_resolves <= 3,
+                "area {area}, step {k}: {:?}",
+                r.work
+            );
+            if r.work.culvert_resolves == 3 && r.work.pressure_resolves > 0 {
+                flips_with_passes += 1;
+            }
+        }
+        // The case arises: steps whose culvert flips and that take pressure passes.
+        assert!(flips_with_passes > 5, "area {area}: {flips_with_passes}");
     }
 }

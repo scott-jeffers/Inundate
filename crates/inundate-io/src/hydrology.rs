@@ -11,6 +11,7 @@ use inundate_hydrology::infil::{Infil, Method};
 use inundate_hydrology::lid::{DrainTo, LidProc, LidType, LidUnit};
 use inundate_hydrology::mathexpr::Expr;
 use inundate_hydrology::rain::{RainFileGage, RainRecord, read_rain_file};
+use inundate_hydrology::snow::{self, Snowmelt, Snowpack};
 use inundate_hydrology::table::series_from_file;
 use inundate_hydrology::{Input, Outlet, RouteTo, Runoff, RunoffRecord, Subcatch, Units};
 use std::collections::HashMap;
@@ -63,6 +64,7 @@ pub(crate) struct Sections<'a> {
     pub aquifers: Rows,
     pub groundwater: Rows,
     pub gwf: Rows,
+    pub snowpacks: Rows,
     pub opt: &'a dyn Fn(&str) -> Option<String>,
     /// Reads a file named in the deck (relative to the deck's folder).
     pub read_file: &'a dyn Fn(&str) -> Result<String, String>,
@@ -276,6 +278,16 @@ pub(crate) fn run(
         .map(|(i, r)| (r[0].clone(), i))
         .collect();
 
+    // Snow pack parameter sets, indexed by first appearance.
+    let mut snow_ix: HashMap<String, usize> = HashMap::new();
+    let mut snowmelts: Vec<Snowmelt> = Vec::new();
+    for r in &s.snowpacks {
+        snow_ix.entry(r[0].clone()).or_insert_with(|| {
+            snowmelts.push(Snowmelt::new(&r[0]));
+            snowmelts.len() - 1
+        });
+    }
+
     // [SUBCATCHMENTS]: Name Gage Outlet Area %Imperv Width %Slope CurbLen [SnowPack].
     let mut subcatch = Vec::new();
     for r in &s.subcatchments {
@@ -285,12 +297,14 @@ pub(crate) fn run(
                 r.join(" ")
             ));
         }
-        if r.len() > 8 {
-            return Err(format!(
-                "subcatchment {}: snow packs are not read yet",
-                r[0]
-            ));
-        }
+        let pack = match r.get(8) {
+            Some(n) => Some(
+                *snow_ix
+                    .get(n)
+                    .ok_or_else(|| format!("subcatchment {} names unknown snow pack {n}", r[0]))?,
+            ),
+            None => None,
+        };
         let gage = *gage_ix
             .get(&r[1])
             .ok_or_else(|| format!("subcatchment {} names unknown rain gage {}", r[0], r[1]))?;
@@ -316,17 +330,50 @@ pub(crate) fn run(
                 .filter(|v| *v >= 0.0)
                 .ok_or_else(|| format!("subcatchment {}: field {}", r[0], r[3 + i]))?;
         }
-        subcatch.push(Subcatch::new(
-            &r[0],
-            Some(gage),
-            outlet,
-            x[0],
-            x[1],
-            x[2],
-            x[3],
-            &units,
-        ));
+        let mut sc = Subcatch::new(&r[0], Some(gage), outlet, x[0], x[1], x[2], x[3], &units);
+        sc.snowpack = pack.map(Snowpack::new);
+        subcatch.push(sc);
     }
+    // [SNOWPACKS] (snow_readMeltParams): Name Surface Cmin Cmax Tbase FWF SD0 FW0 SNN0/SD100,
+    // or Name REMOVAL Dplow Fout Fimp Fperv Fimelt Fsub [Subcatch].
+    for r in &s.snowpacks {
+        if r.len() < 8 {
+            return Err(format!("[SNOWPACKS] line needs 8 fields: {}", r.join(" ")));
+        }
+        let k = snow::WORDS
+            .iter()
+            .position(|w| kw(&r[1], w))
+            .ok_or_else(|| format!("snow pack {}: keyword {}", r[0], r[1]))?;
+        let n = if k == snow::REMOVAL { 6 } else { 7 };
+        if r.len() < n + 2 {
+            return Err(format!(
+                "[SNOWPACKS] line needs {} fields: {}",
+                n + 2,
+                r.join(" ")
+            ));
+        }
+        let mut x = [0.0; 7];
+        for i in 0..n {
+            x[i] =
+                get_double(&r[i + 2]).ok_or_else(|| format!("snow pack {}: {}", r[0], r[i + 2]))?;
+        }
+        let mut to = None;
+        if k == snow::REMOVAL && r.len() >= 9 {
+            to = Some(*sc_ix.get(&r[8]).ok_or_else(|| {
+                format!(
+                    "snow pack {} sends snow to unknown subcatchment {}",
+                    r[0], r[8]
+                )
+            })?);
+        }
+        snowmelts[snow_ix[&r[0]]].set_params(k, &mut x, to, &units);
+    }
+    let ignore_snowmelt = match (s.opt)("IGNORE_SNOWMELT") {
+        None => false,
+        Some(v) if kw(&v, "YES") => true,
+        Some(v) if kw(&v, "NO") => false,
+        Some(v) => return Err(format!("IGNORE_SNOWMELT {v}")),
+    };
     let find_sc = |name: &str| -> Result<usize, String> {
         sc_ix
             .get(name)
@@ -640,6 +687,8 @@ pub(crate) fn run(
         lid_procs,
         aquifers,
         ignore_groundwater,
+        snowmelts,
+        ignore_snowmelt,
     })?;
     let subcatch_ids = runoff
         .subcatchments()

@@ -1,7 +1,8 @@
 //! Hydrology for Inundate (design spec Section 8): EPA SWMM 5.2.4's rain gages, subcatchment
-//! runoff, infiltration, LID controls, climate and groundwater, ported from its public-domain
-//! source (`runoff.c`, `subcatch.c`, `gage.c`, `infil.c`, `lid.c`, `lidproc.c`, `odesolve.c`,
-//! `datetime.c`, `climate.c`, `table.c`, `rain.c`, `gwater.c`, `mathexpr.c`).
+//! runoff, infiltration, LID controls, climate, groundwater and snowmelt, ported from its
+//! public-domain source (`runoff.c`, `subcatch.c`, `gage.c`, `infil.c`, `lid.c`, `lidproc.c`,
+//! `odesolve.c`, `datetime.c`, `climate.c`, `table.c`, `rain.c`, `gwater.c`, `mathexpr.c`,
+//! `snow.c`).
 //!
 //! The port keeps EPA SWMM's internal units (feet, seconds, ft/s, cfs), its unit conversion
 //! factors, its calendar arithmetic and its order of operations, so that its arithmetic is
@@ -26,6 +27,7 @@ pub mod lid;
 pub mod mathexpr;
 mod odesolve;
 pub mod rain;
+pub mod snow;
 pub mod table;
 
 use climate::{Climate, ClimateInput};
@@ -34,6 +36,7 @@ use gage::{Gage, Series};
 use gwater::{Aquifer, Groundwater, GwTotals};
 use infil::{Factors, Infil};
 use lid::{Context, DrainTo, LidProc, LidUnit};
+use snow::{Snowmelt, Snowpack};
 
 /// EPA SWMM's unit system and its conversion factors (`swmm5.c`, `Ucf`, `Qcf`): EPA's own
 /// rounded values, so that conversions are EPA's.
@@ -165,6 +168,12 @@ pub struct Subcatch {
     pub nperv_pattern: Option<[f64; 12]>,
     /// Groundwater (`[GROUNDWATER]`).
     pub groundwater: Option<Groundwater>,
+    /// Snow pack (`[SUBCATCHMENTS]`'s snow pack field).
+    pub snowpack: Option<Snowpack>,
+    /// Snow depth over the subcatchment at the last two runoff times, ft.
+    pub old_snow_depth: f64,
+    #[allow(missing_docs)]
+    pub new_snow_depth: f64,
 }
 
 impl Subcatch {
@@ -208,6 +217,9 @@ impl Subcatch {
             dstore_pattern: None,
             nperv_pattern: None,
             groundwater: None,
+            snowpack: None,
+            old_snow_depth: 0.0,
+            new_snow_depth: 0.0,
         }
     }
 
@@ -318,14 +330,23 @@ pub struct Totals {
     pub final_storage: f64,
     /// Groundwater totals.
     pub gw: GwTotals,
+    pub init_snow: f64,
+    pub snow_removed: f64,
+    pub final_snow: f64,
 }
 
 impl Totals {
     /// EPA SWMM's runoff continuity error, percent (`massbal_getRunoffError`).
     #[must_use]
     pub fn error_pct(&self) -> f64 {
-        let i = self.rainfall + self.init_storage;
-        let o = self.evap + self.infil + self.runoff + self.drains + self.final_storage;
+        let i = self.rainfall + self.init_storage + self.init_snow;
+        let o = self.evap
+            + self.infil
+            + self.runoff
+            + self.drains
+            + self.snow_removed
+            + self.final_storage
+            + self.final_snow;
         if (i - o).abs() < 1.0 {
             1.0e-6
         } else if i > 0.0 {
@@ -367,6 +388,10 @@ pub struct Input {
     pub aquifers: Vec<Aquifer>,
     /// `IGNORE_GROUNDWATER`.
     pub ignore_groundwater: bool,
+    /// Snow pack parameter sets.
+    pub snowmelts: Vec<Snowmelt>,
+    /// `IGNORE_SNOWMELT`.
+    pub ignore_snowmelt: bool,
 }
 
 /// Per-step volumes of one subcatchment (`subcatch.c`'s shared `V*` variables), ft³.
@@ -409,6 +434,8 @@ pub struct SubcatchResult {
     /// The water table elevation and moisture after the runoff step that starts at the report
     /// time, when one ends there (as `losses_next`).
     pub gw_next: (f32, f32),
+    /// Snow depth, in or mm.
+    pub snow_depth: f32,
 }
 
 /// The runoff model (`runoff.c`) and its state.
@@ -425,6 +452,9 @@ pub struct Runoff {
     is_raining: bool,
     has_runoff: bool,
     has_wet_lids: bool,
+    has_snow: bool,
+    /// `Snow.removed`, ft³.
+    snow_removed: f64,
     climate: Climate,
     /// `InfilFactor` and `Evap.recoveryFactor` as last set.
     factors: Factors,
@@ -529,6 +559,9 @@ impl Runoff {
         if input.aquifers.is_empty() {
             input.ignore_groundwater = true;
         }
+        if input.snowmelts.is_empty() {
+            input.ignore_snowmelt = true;
+        }
         for a in &input.aquifers {
             a.validate()?;
         }
@@ -584,6 +617,9 @@ impl Runoff {
                 wet_step = input.gages[j].interval;
             }
         }
+        for m in &input.snowmelts {
+            m.validate()?;
+        }
         let dry_step = input.dry_step.max(wet_step);
         #[allow(clippy::cast_possible_truncation)]
         let total_duration = ((input.end - input.start) * datetime::SECS_PER_DAY).floor() * 1000.0;
@@ -598,6 +634,8 @@ impl Runoff {
             is_raining: false,
             has_runoff: false,
             has_wet_lids: false,
+            has_snow: false,
+            snow_removed: 0.0,
             climate,
             factors: Factors::default(),
             gw_shared: gwater::Shared::default(),
@@ -674,6 +712,8 @@ impl Runoff {
             sc.runon = 0.0;
             sc.evap_loss = 0.0;
             sc.infil_loss = 0.0;
+            sc.old_snow_depth = 0.0;
+            sc.new_snow_depth = 0.0;
             if let Some(i) = &mut sc.infil {
                 i.init();
             }
@@ -688,9 +728,13 @@ impl Runoff {
             if let Some(gw) = &mut sc.groundwater {
                 gw.init(&self.input.aquifers[gw.aquifer], fp);
             }
+            if let Some(p) = &mut sc.snowpack {
+                sc.new_snow_depth = p.init(&self.input.snowmelts[p.index], sc.frac_imperv);
+            }
         }
         self.totals.init_storage = self.input.subcatch.iter().map(Subcatch::storage).sum();
         self.totals.gw.init_storage = self.gw_storage();
+        self.totals.init_snow = self.snow_cover();
     }
 
     /// The subcatchments, with their current state.
@@ -723,7 +767,7 @@ impl Runoff {
                 max_step = ts;
             }
         }
-        let step = if self.is_raining || self.has_runoff || self.has_wet_lids {
+        let step = if self.is_raining || self.has_snow || self.has_runoff || self.has_wet_lids {
             self.wet_step
         } else {
             self.dry_step
@@ -738,8 +782,15 @@ impl Runoff {
     /// A time step that is not positive.
     pub fn execute(&mut self) -> Result<(), String> {
         let date = self.date_of(self.new_time);
-        self.climate
-            .set_state(date, self.input.start, self.input.end, &self.input.series)?;
+        let new_day =
+            self.climate
+                .set_state(date, self.input.start, self.input.end, &self.input.series)?;
+        if new_day {
+            let season = self.climate.season;
+            for m in &mut self.input.snowmelts {
+                m.set_melt_coeffs(season);
+            }
+        }
         if self.input.subcatch.is_empty() {
             self.old_time = self.new_time;
             #[allow(clippy::cast_precision_loss)]
@@ -777,6 +828,7 @@ impl Runoff {
         }
         for sc in &mut self.input.subcatch {
             sc.old_runoff = sc.new_runoff;
+            sc.old_snow_depth = sc.new_snow_depth;
             for a in &mut sc.sub_area {
                 a.inflow = 0.0;
             }
@@ -794,7 +846,11 @@ impl Runoff {
                 continue;
             }
             self.get_runon(j);
+            if !self.input.ignore_snowmelt {
+                self.plow_snow(j, runoff_step);
+            }
         }
+        self.has_snow = false;
         self.has_runoff = false;
         self.has_wet_lids = false;
         for j in 0..self.input.subcatch.len() {
@@ -803,6 +859,9 @@ impl Runoff {
             }
             if self.get_runoff(j, runoff_step)? > 0.0 {
                 self.has_runoff = true;
+            }
+            if self.input.subcatch[j].new_snow_depth > 0.0 {
+                self.has_snow = true;
             }
         }
         for sc in &mut self.input.subcatch {
@@ -912,6 +971,55 @@ impl Runoff {
         Ok(())
     }
 
+    /// Snow cover of all subcatchments, ft³ (`snow_getSnowCover`).
+    fn snow_cover(&self) -> f64 {
+        let mut v = 0.0;
+        for sc in &self.input.subcatch {
+            if let Some(p) = &sc.snowpack {
+                v += p.cover() * (sc.area - sc.lid_area);
+            }
+        }
+        v
+    }
+
+    /// `snow_plowSnow` for subcatchment `j`.
+    fn plow_snow(&mut self, j: usize, tstep: f64) {
+        let Some(p) = &self.input.subcatch[j].snowpack else {
+            return;
+        };
+        let k = p.index;
+        let to_perv = self.input.snowmelts[k]
+            .to_subcatch
+            .and_then(|t| self.input.subcatch[t].snowpack.as_ref())
+            .map_or(0.0, |q| q.f_area[snow::PERV]);
+        let (_, snowfall) = self.precip(j);
+        let m = &self.input.snowmelts[k];
+        let sc = &mut self.input.subcatch[j];
+        let area = sc.area - sc.lid_area;
+        let p = sc.snowpack.as_mut().expect("checked above");
+        let (removed, send) = snow::plow(p, m, area, snowfall, tstep, to_perv);
+        self.snow_removed += removed;
+        if let Some((t, d)) = send
+            && let Some(q) = &mut self.input.subcatch[t].snowpack
+        {
+            q.wsnow[snow::PERV] += d;
+        }
+    }
+
+    /// `gage_getPrecip` for subcatchment `j`'s gage: rainfall and snowfall, ft/s.
+    fn precip(&self, j: usize) -> (f64, f64) {
+        let u = self.input.units;
+        let Some(g) = self.input.subcatch[j].gage else {
+            return (0.0, 0.0);
+        };
+        let g = &self.input.gages[g];
+        if !self.input.ignore_snowmelt && self.climate.ta <= self.climate.input().snotmp {
+            (0.0, g.rainfall * g.snow_factor / u.rainfall())
+        } else {
+            (g.rainfall / u.rainfall(), 0.0)
+        }
+    }
+
     /// Groundwater storage of all subcatchments, ft³ (`massbal.c`).
     fn gw_storage(&self) -> f64 {
         let mut v = 0.0;
@@ -925,11 +1033,10 @@ impl Runoff {
 
     /// `subcatch_getRunoff`: returns the runoff generated, ft/s.
     fn get_runoff(&mut self, j: usize, tstep: f64) -> Result<f64, String> {
-        let u = self.input.units;
         let mut v = Vols::default();
-        let rainfall = self.input.subcatch[j]
-            .gage
-            .map_or(0.0, |g| self.input.gages[g].rainfall / u.rainfall());
+        let (rainfall, snowfall) = self.precip(j);
+        let weather = snow::Weather::of(&self.climate);
+        let ignore_snow = self.input.ignore_snowmelt;
         let evap = self.climate.evap_rate;
         let dry_only = self.climate.dry_only();
         // infil_setInfilFactor, with the month of the step's start (OldRunoffTime).
@@ -951,9 +1058,24 @@ impl Runoff {
         let non_lid = sc.area - sc.lid_area;
         let v_runon = sc.runon * tstep * non_lid;
         v.inflow = v_runon + sc.depth() * non_lid;
-        // getNetPrecip (no snow)
-        sc.rainfall = rainfall;
-        let net_precip = rainfall;
+        // getNetPrecip
+        sc.rainfall = rainfall + snowfall;
+        let mut net_precip = [rainfall + snowfall; 3];
+        if let Some(p) = &mut sc.snowpack
+            && !ignore_snow
+        {
+            let (net, depth) = snow::melt(
+                p,
+                &self.input.snowmelts[p.index],
+                &weather,
+                sc.frac_imperv,
+                rainfall,
+                snowfall,
+                tstep,
+            );
+            net_precip = net;
+            sc.new_snow_depth = depth;
+        }
         let evap_rate = if dry_only && sc.rainfall > 0.0 {
             0.0
         } else {
@@ -964,7 +1086,16 @@ impl Runoff {
             for i in 0..3 {
                 let area = non_lid * sc.sub_area[i].f_area;
                 let r = subarea_runoff(
-                    sc, i, area, net_precip, evap_rate, tstep, factors, month, max_infil, &mut v,
+                    sc,
+                    i,
+                    area,
+                    net_precip[i],
+                    evap_rate,
+                    tstep,
+                    factors,
+                    month,
+                    max_infil,
+                    &mut v,
                 );
                 sc.sub_area[i].runoff = r;
                 runoff += r * area;
@@ -1137,8 +1268,10 @@ impl Runoff {
             }
             None => (0.0, 0.0, 0.0),
         };
+        let snow = (f1 * sc.old_snow_depth + f * sc.new_snow_depth) * u.raindepth();
         #[allow(clippy::cast_possible_truncation)]
         SubcatchResult {
+            snow_depth: snow as f32,
             gw_flow: gw_flow as f32,
             gw_elev: gw_elev as f32,
             soil_moist: soil_moist as f32,
@@ -1253,6 +1386,8 @@ impl Runoff {
         }
         self.totals.final_storage = self.input.subcatch.iter().map(Subcatch::storage).sum();
         self.totals.gw.final_storage = self.gw_storage();
+        self.totals.final_snow = self.snow_cover();
+        self.totals.snow_removed = self.snow_removed;
         Ok(RunoffRecord {
             nodes: nodes.into_iter().zip(series).collect(),
             reports,

@@ -1,0 +1,138 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Inundate QA/QC</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 16 16%22%3E%3Ccircle cx=%228%22 cy=%228%22 r=%227%22 fill=%22%232370cd%22/%3E%3C/svg%3E">
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<link rel="stylesheet" href="/static/style.css">
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script src="https://cdn.plot.ly/plotly-2.35.2.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/proj4js/2.12.1/proj4.js"></script>
+</head>
+<body>
+<header>
+  <h1>Inundate QA/QC</h1>
+  <select id="model-select" title="Model"></select>
+  <span id="model-info" class="muted"></span>
+  <span class="grow"></span>
+  <input id="find" list="find-list" placeholder="Find node or link…" autocomplete="off">
+  <datalist id="find-list"></datalist>
+  <span id="ws" class="muted small"></span>
+</header>
+
+<main>
+  <aside id="side">
+    <section>
+      <h2>Model</h2>
+      <div class="row">
+        <input id="add-path" placeholder="Path to a .inp (or Inundate coupling .json) on this computer">
+        <button id="add-btn">Add</button>
+      </div>
+      <div class="row">
+        <label class="file">Upload .inp<input type="file" id="upload" accept=".inp"></label>
+        <button id="remove-model" class="ghost" title="Forget this model (its runs stay on disk)">Remove</button>
+      </div>
+      <div class="row">
+        <label for="epsg" class="small">Map CRS (EPSG)</label>
+        <input id="epsg" placeholder="e.g. 2272" size="7">
+        <button id="epsg-btn" class="ghost">Apply</button>
+      </div>
+      <div id="cpl-row" style="display:none">
+        <p class="small muted">Coupling file: where the surface frame sits on the map. Map x = x / (m per unit) + origin x. For a model from <code>scripts/openswmm2d.py</code>: 0.3048 and the lidar's south-west corner.</p>
+        <div class="row small">
+          <input id="org-x" placeholder="origin x" size="8"><input id="org-y" placeholder="origin y" size="8"><input id="mpu" placeholder="m per unit" size="6">
+          <button id="cpl-btn" class="ghost">Save</button>
+        </div>
+      </div>
+      <p class="small muted">With an EPSG code the network is drawn over OpenStreetMap; without one, in the model's own coordinates.</p>
+    </section>
+
+    <section>
+      <h2>Run</h2>
+      <div id="engine-boxes"></div>
+      <div class="row">
+        <input id="ind-args" placeholder="Extra Inundate flags, e.g. --max-segment none" title="Added to the plain Inundate run">
+      </div>
+      <div class="row"><button id="run-btn" class="primary">Run selected engines</button></div>
+      <div id="job" class="small"></div>
+    </section>
+
+    <section class="runs">
+      <h2>Runs <span class="small muted">A = reference, B = compared</span></h2>
+      <table id="runs-table">
+        <thead><tr><th title="Plot this run">Plot</th><th>Engine</th><th title="Reference">A</th><th title="Compared">B</th><th>Wall</th><th title="SWMM: flow routing continuity error. Inundate: summed |mass error| over inflow">Cont. %</th><th></th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </section>
+  </aside>
+
+  <section id="center">
+    <div id="map-wrap">
+      <div id="map"></div>
+      <div id="map-controls" class="panel">
+        <div class="row">
+          <span class="small">Show</span>
+          <div class="seg" id="show-seg">
+            <button data-v="A" class="on">A</button><button data-v="B">B</button><button data-v="diff">B − A</button>
+          </div>
+          <div class="seg" id="when-seg">
+            <button data-v="time" class="on">At time</button><button data-v="peak">Peak</button>
+          </div>
+        </div>
+        <div class="row">
+          <label class="small">Nodes <select id="node-var"></select></label>
+          <label class="small">Links <select id="link-var"></select></label>
+        </div>
+        <div class="row">
+          <label class="small">2D surface <select id="surf-field">
+            <option value="none">off</option><option value="depth" selected>Depth</option><option value="head">Water level</option><option value="speed">Speed</option>
+          </select></label>
+          <label class="small" title="Depths below this are not drawn">dry &lt; <input id="surf-dry" type="number" value="0.01" step="0.01" min="0" style="width:60px"> m</label>
+        </div>
+      </div>
+      <div id="legend" class="panel"></div>
+      <div id="time-bar" class="panel">
+        <button id="play" title="Play / pause">▶</button>
+        <input type="range" id="time" min="0" max="0" value="0">
+        <span id="time-label" class="mono"></span>
+      </div>
+    </div>
+
+    <div id="bottom">
+      <nav class="tabs">
+        <button data-tab="ts" class="on">Time series</button>
+        <button data-tab="profile">Profile</button>
+        <button data-tab="table">A vs B table</button>
+        <button data-tab="log">Run log</button>
+        <span class="grow"></span>
+        <span id="sel-label" class="small"></span>
+      </nav>
+      <div class="tab on" id="tab-ts"><div id="ts-plot" class="plot"></div></div>
+      <div class="tab" id="tab-profile">
+        <div class="row small">
+          From <input id="pf-from" list="node-list" size="12"> to <input id="pf-to" list="node-list" size="12">
+          <button id="pf-go">Draw</button>
+          <span class="muted">Tip: shift-click two nodes on the map.</span>
+          <span id="pf-info" class="muted"></span>
+          <datalist id="node-list"></datalist>
+        </div>
+        <div id="pf-plot" class="plot"></div>
+      </div>
+      <div class="tab" id="tab-table">
+        <div class="row small">
+          <div class="seg" id="tbl-kind"><button data-v="node" class="on">Nodes</button><button data-v="link">Links</button></div>
+          <input id="tbl-filter" placeholder="Filter ids" size="12">
+          <span id="tbl-summary" class="muted"></span>
+        </div>
+        <div class="table-wrap"><table id="cmp-table"><thead></thead><tbody></tbody></table></div>
+      </div>
+      <div class="tab" id="tab-log"><pre id="log"></pre></div>
+    </div>
+  </section>
+</main>
+<div id="toast"></div>
+<script src="/static/app.js"></script>
+</body>
+</html>

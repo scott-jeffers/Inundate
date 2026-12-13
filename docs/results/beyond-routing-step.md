@@ -111,3 +111,19 @@ The one sensor whose score depends on the step is G80F66Y on E3. Its peak error 
 ### Conclusion
 
 On three events, a 30 s cap gives the same accuracy as the 4 s routing step, against both the 1 s reference and the sensors, and saves 7 to 18 % of the wall time. Making it the default for `.inp` decks is a change to spec 4.4 and to EPA SWMM's meaning of `ROUTING_STEP`, so it is left to the owner. The larger open question is the oscillation at G80F66Y, which neither cap causes.
+
+## Made the default (13 Dec 2026)
+
+After the shallow-flow fixes (PRs 110 and 111, `drexel-empty-manholes.md`), lifting the cap became the default, with `--dt-max` at its default of 10 s. `--routing-step-cap` restores the cap, and `--swmm5` keeps it. Measured with main at PR 111:
+
+| Model | capped at `ROUTING_STEP` | 10 s maximum (new default) |
+|---|---|---|
+| Drexel (5 s routing step), wall | 4.67 s | 2.46 s (1.9×; both medians of 3 with the machine shared with Bellinge runs) |
+| Drexel, depth error against a 0.1 s run (p99 / max) | 0.0023 / 0.40 ft | 0.0055 / 0.56 ft |
+| Bellinge E3 (4 s), steps / linear solves | 31,367 / 3,695,726 | 23,658 / 3,097,441 (−25 % / −16 %) |
+| Bellinge E3, sensor means (NSE / RMSE / \|peak error\|) | 0.354 / 0.518 / 0.618 | 0.353 / 0.519 / 0.617 |
+| Bellinge E6 (4 s), steps / linear solves | 30,423 / 2,920,660 | 20,244 / 2,345,356 (−33 % / −20 %) |
+| Bellinge E6, sensor RMSE / \|peak error\| means | 0.592 / 0.900 | 0.592 / 0.900 |
+| Benchmark1D2D quick gate | 13/13 | 13/13, every metric identical |
+
+The largest sensor change is the pump well G80F13P's NSE (−0.220 → −0.235 on E3, −1.18 → −0.99 on E6): its pumps cycle out of phase between runs (above). Outflow changes by less than 0.01 %. On Drexel, the max error is at the storm peak (MH085, 42,900 s), where the 0.1 s reference has not converged either.

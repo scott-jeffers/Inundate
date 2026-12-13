@@ -432,6 +432,9 @@ pub enum Outside {
     Hold,
     /// Zero (EPA SWMM's external inflows: `table_tseriesLookup` with `extend` FALSE).
     Zero,
+    /// Not linear: each value held from its time to the next point's, and zero before the
+    /// first point and from the last on (EPA SWMM's RDII interface file).
+    Steps,
 }
 
 /// A conduit end this far above an outfall's invert or more is offset from it, m.
@@ -1132,6 +1135,38 @@ pub fn series_mean_within(pts: &[(f64, f64)], t0: f64, t1: f64) -> f64 {
     series_mean(pts, a, b) * (b - a) / (t1 - t0)
 }
 
+/// Mean over `[t0, t1]` of the step function `pts` ([`Outside::Steps`]), exactly. With
+/// `t1 ≤ t0`, the value at `t0`.
+#[must_use]
+pub fn steps_mean(pts: &[(f64, f64)], t0: f64, t1: f64) -> f64 {
+    // The step holding t: the last point at or before it, if any but the last.
+    let at = |t: f64| {
+        let k = pts.partition_point(|p| p.0 <= t);
+        if k == 0 || k == pts.len() {
+            0.0
+        } else {
+            pts[k - 1].1
+        }
+    };
+    if t1 <= t0 {
+        return at(t0);
+    }
+    let lo = pts.partition_point(|p| p.0 <= t0);
+    let hi = pts.partition_point(|p| p.0 < t1);
+    let cuts = std::iter::once(t0)
+        .chain(pts[lo..hi.max(lo)].iter().map(|p| p.0))
+        .chain(std::iter::once(t1));
+    let mut area = -0.0;
+    let mut prev: Option<f64> = None;
+    for c in cuts {
+        if let Some(a) = prev {
+            area += at(a) * (c - a);
+        }
+        prev = Some(c);
+    }
+    area / (t1 - t0)
+}
+
 impl Model {
     /// The initial state: each node at its invert plus its initial depth, no flow.
     #[must_use]
@@ -1214,6 +1249,7 @@ impl Model {
             s[*i] += match outside {
                 Outside::Hold => series_mean(pts, t0, t1),
                 Outside::Zero => series_mean_within(pts, t0, t1),
+                Outside::Steps => steps_mean(pts, t0, t1),
             };
         }
         s
@@ -1415,6 +1451,22 @@ pub fn read_state(text: &str) -> Result<(f64, State), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A step function's mean: each value over its step, zero outside.
+    #[test]
+    fn steps_mean_holds_each_value() {
+        let pts = [(10.0, 2.0), (20.0, 0.0), (30.0, 4.0), (40.0, 0.0)];
+        assert_eq!(steps_mean(&pts, 0.0, 10.0), 0.0);
+        assert_eq!(steps_mean(&pts, 10.0, 20.0), 2.0);
+        assert_eq!(steps_mean(&pts, 15.0, 35.0), (5.0 * 2.0 + 5.0 * 4.0) / 20.0);
+        assert_eq!(steps_mean(&pts, 40.0, 50.0), 0.0);
+        assert_eq!(steps_mean(&pts, 30.0, 30.0), 4.0);
+        assert_eq!(steps_mean(&pts, 45.0, 45.0), 0.0);
+        assert_eq!(
+            steps_mean(&pts, 5.0, 45.0),
+            (10.0 * 2.0 + 10.0 * 4.0) / 40.0
+        );
+    }
 
     /// `series_mean` by binary search gives, bit for bit, what the scan from the start gave,
     /// inside, at and beyond the breakpoints.

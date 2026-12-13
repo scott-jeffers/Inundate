@@ -2,7 +2,7 @@
 //! runoff, infiltration, LID controls, climate, groundwater and snowmelt, ported from its
 //! public-domain source (`runoff.c`, `subcatch.c`, `gage.c`, `infil.c`, `lid.c`, `lidproc.c`,
 //! `odesolve.c`, `datetime.c`, `climate.c`, `table.c`, `rain.c`, `gwater.c`, `mathexpr.c`,
-//! `snow.c`).
+//! `snow.c`, `rdii.c`).
 //!
 //! The port keeps EPA SWMM's internal units (feet, seconds, ft/s, cfs), its unit conversion
 //! factors, its calendar arithmetic and its order of operations, so that its arithmetic is
@@ -27,6 +27,7 @@ pub mod lid;
 pub mod mathexpr;
 mod odesolve;
 pub mod rain;
+pub mod rdii;
 pub mod snow;
 pub mod table;
 
@@ -36,6 +37,7 @@ use gage::{Gage, Series};
 use gwater::{Aquifer, Groundwater, GwTotals};
 use infil::{Factors, Infil};
 use lid::{Context, DrainTo, LidProc, LidUnit};
+use rdii::{RdiiInflow, RdiiRecord, UnitHyd};
 use snow::{Snowmelt, Snowpack};
 
 /// EPA SWMM's unit system and its conversion factors (`swmm5.c`, `Ucf`, `Qcf`): EPA's own
@@ -392,6 +394,12 @@ pub struct Input {
     pub snowmelts: Vec<Snowmelt>,
     /// `IGNORE_SNOWMELT`.
     pub ignore_snowmelt: bool,
+    /// Unit hydrograph groups (`[HYDROGRAPHS]`).
+    pub unit_hyds: Vec<UnitHyd>,
+    /// Nodes' RDII inflows (`[RDII]`).
+    pub rdii_inflows: Vec<RdiiInflow>,
+    /// `IGNORE_RDII`.
+    pub ignore_rdii: bool,
 }
 
 /// Per-step volumes of one subcatchment (`subcatch.c`'s shared `V*` variables), ft³.
@@ -462,6 +470,8 @@ pub struct Runoff {
     gw_shared: gwater::Shared,
     /// Volume totals so far.
     pub totals: Totals,
+    /// The RDII record, computed before the run as EPA SWMM does.
+    rdii: RdiiRecord,
 }
 
 /// A node's inflow from runoff at each runoff time: `(t, Q)` in s after the start and cfs,
@@ -479,6 +489,8 @@ pub struct RunoffRecord {
     pub steps: usize,
     /// Volume totals over the run, ft³.
     pub totals: Totals,
+    /// The RDII record.
+    pub rdii: RdiiRecord,
 }
 
 impl Runoff {
@@ -624,6 +636,28 @@ impl Runoff {
         #[allow(clippy::cast_possible_truncation)]
         let total_duration = ((input.end - input.start) * datetime::SECS_PER_DAY).floor() * 1000.0;
         let climate = Climate::new(input.climate.clone(), u.si, input.start.floor())?;
+        // rain_open: the RDII record, from the validated gages and wet step.
+        let mut rdii = RdiiRecord {
+            rain_factor: 1.0,
+            ..RdiiRecord::default()
+        };
+        if !input.ignore_rdii && !input.rdii_inflows.is_empty() {
+            rdii::validate(&input.unit_hyds)?;
+            if input.gages.is_empty() {
+                return Err("RDII needs a rain gage".into());
+            }
+            rdii = rdii::run(
+                &input.unit_hyds,
+                &input.rdii_inflows,
+                &input.gages,
+                &input.series,
+                &input.climate.adjust_rain,
+                &u,
+                input.start,
+                total_duration,
+                wet_step,
+            );
+        }
         let mut r = Self {
             input,
             old_time: 0.0,
@@ -640,6 +674,7 @@ impl Runoff {
             factors: Factors::default(),
             gw_shared: gwater::Shared::default(),
             totals: Totals::default(),
+            rdii,
         };
         r.init();
         Ok(r)
@@ -703,6 +738,8 @@ impl Runoff {
             let s = self.input.gages[j].series;
             let start = self.input.start;
             let series = &self.input.series[s];
+            // EPA SWMM's global rainfall factor, as the RDII record left it.
+            self.input.gages[j].rain_factor = self.rdii.rain_factor;
             self.input.gages[j].init(series, start);
         }
         for sc in &mut self.input.subcatch {
@@ -1393,6 +1430,7 @@ impl Runoff {
             reports,
             steps,
             totals: self.totals,
+            rdii: self.rdii,
         })
     }
 }

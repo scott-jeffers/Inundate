@@ -329,3 +329,66 @@ fn snowmelt_si_is_epa_swmm() {
 fn ignored_snowmelt_is_epa_swmm() {
     identical("snow_ignored");
 }
+
+/// Checks a deck's RDII record against EPA SWMM 5.2.4's lateral inflows at the start of its
+/// routing steps (`scripts/swmm_reference.py latflow`): EPA SWMM holds each saved set of RDII
+/// flows over one RDII step, from its time, and adds nothing else at these nodes.
+fn rdii_identical(name: &str) {
+    let dir = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/swmm"));
+    let deck = std::fs::read_to_string(dir.join(format!("{name}.inp"))).expect("deck");
+    let csv = std::fs::read_to_string(dir.join(format!("{name}.latflow.csv"))).expect("csv");
+    let im = parse_inp_in(&deck, None, Some(dir)).expect("parses");
+    let rep = im.runoff.expect("has hydrology");
+    let rd = &rep.record.rdii;
+    #[allow(clippy::cast_precision_loss)]
+    let step = rd.step as f64;
+    let qcf = rep.units.qcf;
+    let (mut n, mut wet) = (0, 0);
+    for l in csv.lines().skip(1) {
+        let f: Vec<&str> = l.split(',').collect();
+        let t: f64 = f[0].parse().expect("t");
+        let q: f64 = f[2].parse().expect("Q");
+        let c = rd
+            .nodes
+            .iter()
+            .position(|&k| rep.node_ids[k] == f[1])
+            .unwrap_or_else(|| panic!("{} has no RDII", f[1]));
+        // EPA SWMM's dates run 1 ms ahead of the elapsed time (getDateTime).
+        let tt = t + 0.001;
+        let ours = rd
+            .flows
+            .iter()
+            .find(|(tk, _)| *tk <= tt && tt < tk + step)
+            .map_or(0.0, |(_, v)| f64::from(v[c]) * qcf);
+        assert_eq!(ours, q, "RDII at {} at {t} s", f[1]);
+        n += 1;
+        if q > 0.0 {
+            wet += 1;
+        }
+    }
+    assert!(wet > n / 10, "{name}: only {wet} of {n} values have RDII");
+    eprintln!(
+        "RDII (acre-ft): rain {:.3} RDII {:.3}",
+        rd.rain_vol * 2.2956e-5,
+        rd.rdii_vol * 2.2956e-5
+    );
+}
+
+/// RDII: three unit hydrograph groups (all three unit hydrographs, monthly sets in the new and
+/// old line formats, initial abstraction with recovery), unit hydrographs shorter than the wet
+/// step, gages shared through a co-gage and the default first gage, a node named twice (the
+/// later line wins),
+/// RDII to an outfall, and monthly rainfall adjustments over a month's end, which EPA SWMM's
+/// runoff then starts from.
+#[test]
+fn rdii_is_epa_swmm() {
+    rdii_identical("rdii");
+    identical("rdii");
+}
+
+/// The RDII deck in SI units.
+#[test]
+fn rdii_si_is_epa_swmm() {
+    rdii_identical("rdii_si");
+    identical("rdii_si");
+}

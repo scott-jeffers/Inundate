@@ -2,10 +2,10 @@
 //!
 //! ```text
 //! inundate run <network.json | model.inp> [--duration S] [--dt-max S] [--courant C]
-//!                             [--local-inertial] [--damped-advection] [--end-area-advection] [--partial-damping] [--mean-areas] [--no-entrance]
+//!                             [--local-inertial] [--damped-advection] [--end-area-advection] [--partial-damping] [--mean-areas] [--entrance]
 //!                             [--wave-courant C] [--theta T] [--threads N] [--max-segment M|none] [--swmm5] [--beyond-routing-step] [--out results.csv]
 //! inundate couple <coupling.json> [--dt-max S] [--courant C] [--local-inertial]
-//!                             [--damped-advection] [--end-area-advection] [--mean-areas] [--no-entrance] [--wave-courant C] [--theta T] [--threads N] [--out results.csv]
+//!                             [--damped-advection] [--end-area-advection] [--mean-areas] [--entrance] [--wave-courant C] [--theta T] [--threads N] [--out results.csv]
 //! inundate couple <coupling.json> --save-at T --save-state snapshot.txt [options]
 //! inundate couple <coupling.json> --state snapshot.txt [--for S | --steps N] [--final-state final.txt] [--out results.csv] [options]
 //! inundate run <model.inp> --save-at T --save-state snapshot.txt [options]
@@ -33,9 +33,9 @@
 //! file's `NORMAL_FLOW_LIMITED` and `INERTIAL_DAMPING`. `--partial-damping` applies EPA SWMM's
 //! partial inertial damping to conduits in the core engine, for comparison (spec 4.3).
 //! `--mean-areas` takes every conduit's areas at the mean of its end depths, without the
-//! upstream weighting of supercritical flow, for comparison (spec 3.1). `--no-entrance` turns
-//! off the entrance energy, the velocity head that still water loses entering a conduit, for
-//! comparison (spec 3.1).
+//! upstream weighting of supercritical flow, for comparison (spec 3.1). `--entrance` turns on
+//! the entrance energy, the velocity head that still water loses entering a conduit (spec 3.1;
+//! off by default until it is implicit).
 //!
 //! `run` writes the final state of a `network.json`, or every report step of an EPA SWMM 5
 //! `.inp` file (in the file's units); `couple` writes every output interval of a coupled
@@ -53,8 +53,8 @@ use inundate_io::{
 use std::process::ExitCode;
 
 const USAGE: &str = "usage: inundate run <network.json | model.inp> [--duration S] \
-[--dt-max S] [--courant C] [--local-inertial] [--damped-advection] [--end-area-advection] [--partial-damping] [--mean-areas] [--no-entrance] [--wave-courant C] [--theta T] [--threads N] [--max-segment M|none] [--swmm5] [--beyond-routing-step] [--out results.csv]\n       inundate couple <coupling.json> \
-[--dt-max S] [--courant C] [--local-inertial] [--damped-advection] [--end-area-advection] [--mean-areas] [--no-entrance] [--wave-courant C] [--theta T] [--threads N] [--out results.csv]\n       inundate couple <coupling.json> --save-at T --save-state snapshot.txt [options]\n       inundate couple <coupling.json> --state snapshot.txt [--for S | --steps N] [--final-state final.txt] [--out results.csv] [options]\n       inundate run <model.inp> --save-at T --save-state snapshot.txt [options]\n       inundate bench <model.inp> --state snapshot.txt (--steps N | --for S) [--out final-state.txt] [--bottoms bottoms.txt] [options]";
+[--dt-max S] [--courant C] [--local-inertial] [--damped-advection] [--end-area-advection] [--partial-damping] [--mean-areas] [--entrance] [--wave-courant C] [--theta T] [--threads N] [--max-segment M|none] [--swmm5] [--beyond-routing-step] [--out results.csv]\n       inundate couple <coupling.json> \
+[--dt-max S] [--courant C] [--local-inertial] [--damped-advection] [--end-area-advection] [--mean-areas] [--entrance] [--wave-courant C] [--theta T] [--threads N] [--out results.csv]\n       inundate couple <coupling.json> --save-at T --save-state snapshot.txt [options]\n       inundate couple <coupling.json> --state snapshot.txt [--for S | --steps N] [--final-state final.txt] [--out results.csv] [options]\n       inundate run <model.inp> --save-at T --save-state snapshot.txt [options]\n       inundate bench <model.inp> --state snapshot.txt (--steps N | --for S) [--out final-state.txt] [--bottoms bottoms.txt] [options]";
 
 struct Args {
     coupled: bool,
@@ -74,7 +74,7 @@ struct Args {
     swmm5: bool,
     partial_damping: bool,
     mean_areas: bool,
-    no_entrance: bool,
+    entrance: bool,
     damped: bool,
     end_area: bool,
     wave_courant: Option<f64>,
@@ -114,7 +114,7 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
         swmm5: false,
         partial_damping: false,
         mean_areas: false,
-        no_entrance: false,
+        entrance: false,
         damped: false,
         end_area: false,
         wave_courant: None,
@@ -143,7 +143,7 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
             // EPA SWMM's partial inertial damping of conduit advection, for comparison (spec 4.3).
             "--partial-damping" => a.partial_damping = true,
             "--mean-areas" => a.mean_areas = true,
-            "--no-entrance" => a.no_entrance = true,
+            "--entrance" => a.entrance = true,
             // The default since spec 4.3 adopted it; still accepted.
             "--stelling-duinmeijer" => a.damped = false,
             "--wave-courant" => a.wave_courant = Some(num(it.next(), "--wave-courant")?),
@@ -215,7 +215,7 @@ fn options(a: &Args) -> StepOptions {
         conduit_advection: conduit_advection(a),
         conduit_damping: a.partial_damping,
         upwind_area: !a.mean_areas,
-        entrance_energy: !a.no_entrance,
+        entrance_energy: a.entrance,
         wave_courant: a.wave_courant,
         theta: a.theta,
         newton: NewtonOptions {
@@ -323,7 +323,7 @@ fn run_inp(a: &Args) -> Result<(), String> {
         }
         im.options.conduit_damping = a.partial_damping;
         im.options.upwind_area = !a.mean_areas;
-        im.options.entrance_energy = !a.no_entrance;
+        im.options.entrance_energy = a.entrance;
     }
     for n in &im.notes {
         eprintln!("inundate: note: {n}");

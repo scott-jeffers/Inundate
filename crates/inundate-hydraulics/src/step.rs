@@ -1189,8 +1189,10 @@ pub struct StepOptions {
     pub upwind_area: bool,
     /// Water accelerating into a conduit from a slower node loses its velocity head at the
     /// entrance (Bernoulli), and the entrance passes no more than critical flow for the node's
-    /// energy (spec 3.1, entrance energy). On by default with the full momentum equation and
-    /// upwinded conduit advection; off restores the node's level at the entrance, for comparison.
+    /// energy (spec 3.1, entrance energy). Applies with the full momentum equation and upwinded
+    /// conduit advection. Off by default: decided once per step from time-`n` levels, it costs
+    /// 1.4 to 1.7 times the wall time on real networks (`docs/results/entrance-energy.md`) until
+    /// it is made implicit.
     pub entrance_energy: bool,
     /// Least weight of the new flow in each structure's volume transfer over a step: 1/2 is
     /// trapezoidal (EPA SWMM averages old and new flows), 1 fully implicit. Each structure
@@ -1399,7 +1401,7 @@ impl Default for StepOptions {
             momentum: Momentum::Full,
             conduit_damping: false,
             upwind_area: true,
-            entrance_energy: true,
+            entrance_energy: false,
             conduit_advection: ConduitAdvection::Upwind,
             structure_theta: 0.5,
             g: STANDARD_GRAVITY,

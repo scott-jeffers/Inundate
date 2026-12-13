@@ -64,6 +64,14 @@ fn random_network(rng: &mut Rng, n: usize) -> Network {
     }
 }
 
+/// The engine with the entrance energy on (spec 3.1; off by default until it is implicit).
+fn entrance() -> StepOptions {
+    StepOptions {
+        entrance_energy: true,
+        ..StepOptions::default()
+    }
+}
+
 #[test]
 fn still_water_stays_still() {
     let mut rng = Rng::new(31);
@@ -442,7 +450,7 @@ fn a1d001_normal_depth_by_time_stepping() {
         let mut steps = 0;
         loop {
             let before = s.eta.clone();
-            step(&net, &mut s, &src, 10.0, &StepOptions::default()).expect("steps");
+            step(&net, &mut s, &src, 10.0, &entrance()).expect("steps");
             steps += 1;
             let change = s
                 .eta
@@ -529,7 +537,7 @@ fn a1d002_surcharged_grade_line_by_time_stepping() {
     };
     for _ in 0..20_000 {
         let before = s.eta.clone();
-        step(&net, &mut s, &src, 5.0, &StepOptions::default()).expect("steps");
+        step(&net, &mut s, &src, 5.0, &entrance()).expect("steps");
         let change = s
             .eta
             .iter()
@@ -627,6 +635,7 @@ fn a1d005_backwater_through_manholes() {
     ] {
         let opts = StepOptions {
             conduit_advection: advection,
+            entrance_energy: true,
             ..StepOptions::default()
         };
         let mut s = State {
@@ -1058,6 +1067,7 @@ fn upwinded_conduit_advection_keeps_a_near_critical_chain_steady() {
             conduit_advection: scheme,
             conduit_damping: false,
             upwind_area,
+            entrance_energy: true,
             ..StepOptions::default()
         };
         let mut s = State {
@@ -1191,7 +1201,7 @@ fn surcharged_reach_meets_a_free_surface_profile() {
     // on to 1400: at call 1325 the nested Newton iteration used to stall at the edge of its
     // tolerance in the pressurized reach (spec 5.2.1, the inner fraction).
     for _ in 0..1400 {
-        advance(&net, &mut s, &src, 50.0, 5.0, 0.9, &StepOptions::default()).expect("advances");
+        advance(&net, &mut s, &src, 50.0, 5.0, 0.9, &entrance()).expect("advances");
     }
     let (mut free, mut full) = (0.0_f64, 0.0_f64);
     for i in 0..nseg {
@@ -1577,6 +1587,7 @@ fn steep_chain_settles_at_normal_depth() {
                 atol_level: 1e-14,
                 ..Default::default()
             },
+            entrance_energy: true,
             ..StepOptions::default()
         };
         let mut swing = 0.0_f64;
@@ -1734,11 +1745,11 @@ fn reservoir_into_a_steep_pipe_reaches_critical_entrance_energy() {
             conduit_area: Vec::new(),
         };
         for _ in 0..20_000 {
-            step(&net, &mut s, &[qin], 1.0, &StepOptions::default()).expect("steps");
+            step(&net, &mut s, &[qin], 1.0, &entrance()).expect("steps");
         }
         // The pass test takes the entrance's drop as the step does: a steady step is one pass
         // (it re-solved every step, to the limit, when it did not).
-        let r = step(&net, &mut s, &[qin], 1.0, &StepOptions::default()).expect("steps");
+        let r = step(&net, &mut s, &[qin], 1.0, &entrance()).expect("steps");
         assert_eq!(r.pressure_resolves, 0, "Q {qin}");
         assert!(
             (s.eta[0] - exact).abs() < 1e-4 * d,
@@ -1784,7 +1795,7 @@ fn reservoir_into_a_mild_pipe_reaches_normal_flow_energy() {
             conduit_area: Vec::new(),
         };
         for _ in 0..20_000 {
-            step(&net, &mut s, &[qin], 1.0, &StepOptions::default()).expect("steps");
+            step(&net, &mut s, &[qin], 1.0, &entrance()).expect("steps");
         }
         assert!(
             (s.q[0] - qin).abs() < 1e-9 * qin,

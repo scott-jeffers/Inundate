@@ -63,10 +63,6 @@ fn dated_time_series_match_epa_swmm() {
 fn every_shape_carries_steady_flow_as_epa_swmm_does() {
     use inundate_io::inp::simulate_inp;
     let mut im = parse_inp(include_str!("swmm/shapes_steady.inp"), None).expect("parses");
-    // EPA SWMM has no entrance energy: the still water at an inflow junction enters its
-    // conduit with no loss of velocity head. This compares like with like (spec 3.1, 8); the
-    // entrance itself is checked against exact levels in `inundate-hydraulics`.
-    im.options.entrance_energy = false;
     let mut state = im.model.initial_state();
     let (csv, sum) = simulate_inp(&mut im, &mut state, 20.0, 0.9).expect("runs");
     assert!(sum.mass_error < 1e-5, "{sum:?}");
@@ -133,10 +129,6 @@ fn storage_units_hold_water_as_epa_swmm_does() {
     use std::collections::BTreeMap;
     const FT: f64 = 0.3048;
     let mut im = parse_inp(include_str!("swmm/storage_units.inp"), None).expect("parses");
-    // EPA SWMM has no entrance energy: the still water at an inflow junction enters its
-    // conduit with no loss of velocity head. This compares like with like (spec 3.1, 8); the
-    // entrance itself is checked against exact levels in `inundate-hydraulics`.
-    im.options.entrance_energy = false;
     let mut pairs = 0;
     for l in include_str!("swmm/storage_units.storage.csv")
         .lines()
@@ -220,10 +212,6 @@ fn orifices_discharge_as_epa_swmm_does() {
     use inundate_io::inp::simulate_inp;
     use std::collections::BTreeMap;
     let mut im = parse_inp(include_str!("swmm/orifices.inp"), None).expect("parses");
-    // EPA SWMM has no entrance energy: the still water at an inflow junction enters its
-    // conduit with no loss of velocity head. This compares like with like (spec 3.1, 8); the
-    // entrance itself is checked against exact levels in `inundate-hydraulics`.
-    im.options.entrance_energy = false;
     let mut state = im.model.initial_state();
     let (csv, sum) = simulate_inp(&mut im, &mut state, 5.0, 0.9).expect("runs");
     assert!(sum.mass_error < 1e-5, "{sum:?}");
@@ -286,10 +274,6 @@ fn weirs_discharge_as_epa_swmm_does() {
     use inundate_io::inp::simulate_inp;
     use std::collections::BTreeMap;
     let mut im = parse_inp(include_str!("swmm/weirs.inp"), None).expect("parses");
-    // EPA SWMM has no entrance energy: the still water at an inflow junction enters its
-    // conduit with no loss of velocity head. This compares like with like (spec 3.1, 8); the
-    // entrance itself is checked against exact levels in `inundate-hydraulics`.
-    im.options.entrance_energy = false;
     let mut state = im.model.initial_state();
     let (csv, sum) = simulate_inp(&mut im, &mut state, 5.0, 0.9).expect("runs");
     assert!(sum.mass_error < 1e-5, "{sum:?}");
@@ -355,10 +339,6 @@ fn outlets_discharge_as_epa_swmm_does() {
     use inundate_io::inp::simulate_inp;
     use std::collections::BTreeMap;
     let mut im = parse_inp(include_str!("swmm/outlets.inp"), None).expect("parses");
-    // EPA SWMM has no entrance energy: the still water at an inflow junction enters its
-    // conduit with no loss of velocity head. This compares like with like (spec 3.1, 8); the
-    // entrance itself is checked against exact levels in `inundate-hydraulics`.
-    im.options.entrance_energy = false;
     let mut state = im.model.initial_state();
     let (csv, sum) = simulate_inp(&mut im, &mut state, 5.0, 0.9).expect("runs");
     assert!(sum.mass_error < 1e-5, "{sum:?}");
@@ -437,10 +417,6 @@ fn pumps_discharge_as_epa_swmm_does() {
     use inundate_io::inp::simulate_inp;
     use std::collections::BTreeMap;
     let mut im = parse_inp(include_str!("swmm/pumps.inp"), None).expect("parses");
-    // EPA SWMM has no entrance energy: the still water at an inflow junction enters its
-    // conduit with no loss of velocity head. This compares like with like (spec 3.1, 8); the
-    // entrance itself is checked against exact levels in `inundate-hydraulics`.
-    im.options.entrance_energy = false;
     let mut state = im.model.initial_state();
     let (csv, sum) = simulate_inp(&mut im, &mut state, 5.0, 0.9).expect("runs");
     assert!(sum.mass_error < 1e-5, "{sum:?}");
@@ -862,6 +838,8 @@ fn expressions_run_as_in_epa_swmm() {
 fn transects_carry_steady_flow_at_normal_depth() {
     use inundate_io::inp::simulate_inp;
     let mut im = parse_inp(include_str!("swmm/transects.inp"), Some(150.0)).expect("parses");
+    // With the entrance energy (spec 3.1), which the levels below include.
+    im.options.entrance_energy = true;
     let mut state = im.model.initial_state();
     let (csv, sum) = simulate_inp(&mut im, &mut state, 5.0, 0.9).expect("runs");
     assert!(sum.mass_error < 1e-4, "{sum:?}");
@@ -924,6 +902,8 @@ fn transects_carry_steady_flow_at_normal_depth() {
 fn barrels_carry_their_share_at_one_barrels_depth() {
     use inundate_io::inp::simulate_inp;
     let mut im = parse_inp(include_str!("swmm/barrels.inp"), Some(150.0)).expect("parses");
+    // With the entrance energy (spec 3.1), which the levels below include.
+    im.options.entrance_energy = true;
     let mut state = im.model.initial_state();
     let (csv, sum) = simulate_inp(&mut im, &mut state, 5.0, 0.9).expect("runs");
     assert!(sum.mass_error < 1e-4, "{sum:?}");
@@ -1015,6 +995,8 @@ fn culverts_pass_their_inlet_rating() {
     use inundate_io::inp::simulate_inp;
     const FT: f64 = 0.3048;
     let mut im = parse_inp(include_str!("swmm/culverts.inp"), Some(150.0)).expect("parses");
+    // With the entrance energy (spec 3.1), which the levels below include.
+    im.options.entrance_energy = true;
     let mut state = im.model.initial_state();
     let (csv, sum) = simulate_inp(&mut im, &mut state, 5.0, 0.9).expect("runs");
     assert!(sum.mass_error < 1e-4, "{sum:?}");

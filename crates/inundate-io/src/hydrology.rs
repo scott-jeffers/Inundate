@@ -8,7 +8,7 @@ use inundate_hydrology::datetime::{DateTime, decode_time, get_double, str_to_dat
 use inundate_hydrology::gage::{Gage, RainType, Series};
 use inundate_hydrology::gwater::{self, Aquifer, Groundwater};
 use inundate_hydrology::infil::{Infil, Method};
-use inundate_hydrology::lid::{DrainTo, LidProc, LidType, LidUnit};
+use inundate_hydrology::lid::{DrainTo, LidProc, LidRpt, LidType, LidUnit};
 use inundate_hydrology::mathexpr::Expr;
 use inundate_hydrology::rain::{RainFileGage, RainRecord, read_rain_file};
 use inundate_hydrology::rdii::{self, RdiiInflow, UnitHyd};
@@ -70,6 +70,10 @@ pub(crate) struct Sections<'a> {
     pub snowpacks: Rows,
     pub hydrographs: Rows,
     pub rdii: Rows,
+    /// `Title[0]`: the first line of `[TITLE]` as EPA SWMM keeps it.
+    pub title: String,
+    /// `[CURVES]`: each curve's type and points.
+    pub curves: &'a crate::inp::Curves,
     pub opt: &'a dyn Fn(&str) -> Option<String>,
     /// Reads a file named in the deck (relative to the deck's folder).
     pub read_file: &'a dyn Fn(&str) -> Result<String, String>,
@@ -563,12 +567,6 @@ pub(crate) fn run(
                     r.join(" ")
                 ));
             }
-            if r.len() >= 9 {
-                return Err(format!(
-                    "LID control {}: underdrain control curves are not read yet",
-                    r[0]
-                ));
-            }
             let mut x = [0.0; 6];
             for i in 2..8 {
                 if r.len() > i {
@@ -583,6 +581,17 @@ pub(crate) fn run(
             p.drain.delay = x[3] * 3600.0;
             p.drain.h_open = x[4] / rd;
             p.drain.h_close = x[5] / rd;
+            // The control curve, of any type, by name (EPA SWMM's `project_findObject` ignores
+            // case); its points are used as written.
+            p.drain.q_curve = None;
+            if r.len() >= 9 {
+                let c = s
+                    .curves
+                    .iter()
+                    .find(|(k, _)| strcomp(k, &r[8]))
+                    .ok_or_else(|| format!("LID control {}: unknown curve {}", r[0], r[8]))?;
+                p.drain.q_curve = Some(c.1.1.clone());
+            }
         } else if layer.starts_with("REMOVALS") {
             return Err(format!(
                 "LID control {}: pollutant removals are not read (no water quality)",
@@ -597,6 +606,7 @@ pub(crate) fn run(
     // [RptFile DrainTo FromPerv]. EPA SWMM puts each new unit at the head of its
     // subcatchment's list.
     let len = units.length();
+    let mut rpt_paths = std::collections::HashSet::new();
     for r in &s.lid_usage {
         if r.len() < 8 {
             return Err(format!("[LID_USAGE] line needs 8 fields: {}", r.join(" ")));
@@ -621,12 +631,18 @@ pub(crate) fn run(
         if x[2] > 100.0 || x[3] > 100.0 {
             return Err(format!("LID usage in {}: a percentage over 100", r[0]));
         }
-        if r.len() >= 9 && r[8] != "*" {
-            return Err(format!(
-                "LID usage in {}: detailed LID report files are not written yet",
-                r[0]
-            ));
-        }
+        // A detailed report file (`createLidRptFile`, `initLidRptFile`).
+        let rpt = if r.len() >= 9 && r[8] != "*" {
+            if !rpt_paths.insert(r[8].clone()) {
+                return Err(format!(
+                    "LID usage in {}: report file {} is named twice",
+                    r[0], r[8]
+                ));
+            }
+            Some(LidRpt::new(r[8].clone(), &s.title, &r[1], &r[0], us_units))
+        } else {
+            None
+        };
         let mut drain_to = DrainTo::Outlet;
         if r.len() >= 10 && r[9] != "*" {
             drain_to = if let Some(&s) = sc_ix.get(&r[9]) {
@@ -653,6 +669,8 @@ pub(crate) fn run(
             x[5] / 100.0,
             drain_to,
         );
+        let mut unit = unit;
+        unit.rpt = rpt;
         subcatch[j].lids.insert(0, unit);
     }
 

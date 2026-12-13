@@ -117,6 +117,8 @@ pub struct Drain {
     pub delay: f64,
     pub h_open: f64,
     pub h_close: f64,
+    /// Control curve's points (`qCurve`): head in user units against a flow multiplier.
+    pub q_curve: Option<Vec<(f64, f64)>>,
 }
 
 /// Green roof drainage mat (`TDrainMatLayer`).
@@ -327,6 +329,109 @@ pub struct LidUnit {
     pub vol_treated: f64,
     pub next_regen_day: f64,
     pub water_balance: WaterBalance,
+    /// The unit's detailed report file (`TLidRptFile`), if it has one.
+    pub rpt: Option<LidRpt>,
+}
+
+/// A unit's detailed report file (`TLidRptFile`): its text so far, written as EPA SWMM writes
+/// it (`initLidRptFile`, `lidproc_saveResults`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct LidRpt {
+    /// Where the file goes, as the deck names it.
+    pub path: String,
+    /// The file's text so far.
+    pub text: String,
+    /// Successive dry periods (`wasDry`).
+    pub was_dry: i64,
+    /// The last period's line (`results`).
+    pub results: String,
+}
+
+impl LidRpt {
+    /// `initLidRptFile`: the title lines and column headings.
+    #[must_use]
+    pub fn new(path: String, title: &str, lid_id: &str, subcatch_id: &str, us: bool) -> Self {
+        const HEAD1: [&str; 14] = [
+            "\n                    \t",
+            "  Elapsed\t",
+            "    Total\t",
+            "    Total\t",
+            "  Surface\t",
+            " Pavement\t",
+            "     Soil\t",
+            "  Storage\t",
+            "  Surface\t",
+            "    Drain\t",
+            "  Surface\t",
+            " Pavement\t",
+            "     Soil\t",
+            "  Storage",
+        ];
+        const HEAD2: [&str; 14] = [
+            "\n                    \t",
+            "     Time\t",
+            "   Inflow\t",
+            "     Evap\t",
+            "    Infil\t",
+            "     Perc\t",
+            "     Perc\t",
+            "    Exfil\t",
+            "   Runoff\t",
+            "  OutFlow\t",
+            "    Level\t",
+            "    Level\t",
+            " Moisture\t",
+            "    Level",
+        ];
+        const UNITS1: [&str; 14] = [
+            "\nDate        Time    \t",
+            "    Hours\t",
+            "    in/hr\t",
+            "    in/hr\t",
+            "    in/hr\t",
+            "    in/hr\t",
+            "    in/hr\t",
+            "    in/hr\t",
+            "    in/hr\t",
+            "    in/hr\t",
+            "   inches\t",
+            "   inches\t",
+            "  Content\t",
+            "   inches",
+        ];
+        const UNITS2: [&str; 14] = [
+            "\nDate        Time    \t",
+            "    Hours\t",
+            "    mm/hr\t",
+            "    mm/hr\t",
+            "    mm/hr\t",
+            "    mm/hr\t",
+            "    mm/hr\t",
+            "    mm/hr\t",
+            "    mm/hr\t",
+            "    mm/hr\t",
+            "       mm\t",
+            "       mm\t",
+            "  Content\t",
+            "       mm",
+        ];
+        let mut text = format!(
+            "SWMM5 LID Report File\n\nProject:  {title}\nLID Unit: {lid_id} in Subcatchment {subcatch_id}\n"
+        );
+        text.extend(HEAD1);
+        text.extend(HEAD2);
+        text.extend(if us { UNITS1 } else { UNITS2 });
+        text.push_str("\n----------- --------");
+        for _ in 1..14 {
+            text.push_str("\t ---------");
+        }
+        Self {
+            path,
+            text,
+            was_dry: 1,
+            results: String::new(),
+        }
+    }
 }
 
 impl LidUnit {
@@ -372,6 +477,7 @@ impl LidUnit {
             vol_treated: 0.0,
             next_regen_day: 0.0,
             water_balance: WaterBalance::default(),
+            rpt: None,
         }
     }
 }
@@ -436,6 +542,10 @@ pub struct Context {
     pub ucf_raindepth: f64,
     /// `OldRunoffTime`, ms.
     pub old_runoff_time_ms: f64,
+    /// `NewRunoffTime`, ms.
+    pub new_runoff_time_ms: f64,
+    /// `getDateTime(NewRunoffTime)`.
+    pub new_date: crate::datetime::DateTime,
     /// Infiltration factors.
     pub factors: Factors,
 }
@@ -555,6 +665,61 @@ pub fn get_outflow(p: &LidProc, u: &mut LidUnit, inflow: f64, c: &Context) -> Un
         && s.storage_drain < MINFLOW
         && s.storage_exfil < MINFLOW
         && evap < MINFLOW;
+    if let Some(r) = &mut u.rpt {
+        let (rf, rd) = (s.ucf_rainfall, s.ucf_raindepth);
+        let v = [
+            s.surface_inflow * rf,
+            evap * rf,
+            s.surface_infil * rf,
+            s.pave_perc * rf,
+            s.soil_perc * rf,
+            s.storage_exfil * rf,
+            s.surface_outflow * rf,
+            s.storage_drain * rf,
+            u.surface_depth * rd,
+            u.pave_depth * rd,
+            u.soil_moisture,
+            u.storage_depth * rd,
+        ];
+        if !dry && r.was_dry > 1 {
+            r.text.push_str(&r.results);
+        }
+        let hrs = c.new_runoff_time_ms / 1000.0 / 3600.0;
+        r.results = format!(
+            "\n{:>20}\t {hrs:8.3}\t {:8.3}\t {:8.4}\t {:8.3}\t {:8.3}\t {:8.3}\t {:8.3}\t\
+             {:8.3}\t {:8.3}\t {:8.3}\t {:8.3}\t {:8.3}\t {:8.3}",
+            time_stamp(c.new_date),
+            v[0],
+            v[1],
+            v[2],
+            v[3],
+            v[4],
+            v[5],
+            v[6],
+            v[7],
+            v[8],
+            v[9],
+            v[10],
+            v[11]
+        );
+        // snprintf into a 256-byte buffer.
+        if r.results.len() > 255 {
+            let mut n = 255;
+            while !r.results.is_char_boundary(n) {
+                n -= 1;
+            }
+            r.results.truncate(n);
+        }
+        if dry {
+            if r.was_dry == 0 {
+                r.text.push_str(&r.results);
+            }
+            r.was_dry += 1;
+        } else {
+            r.text.push_str(&r.results);
+            r.was_dry = 0;
+        }
+    }
     UnitFlows {
         surface_outflow: s.surface_outflow,
         evap,
@@ -1105,6 +1270,9 @@ impl Proc<'_> {
         if head > ZERO {
             head *= self.ucf_raindepth;
             outflow = p.drain.coeff * head.powf(p.drain.expon);
+            if let Some(c) = &p.drain.q_curve {
+                outflow *= table_lookup(c, head);
+            }
             outflow /= self.ucf_rainfall;
         }
         outflow
@@ -1154,4 +1322,30 @@ impl Proc<'_> {
         *surface_depth = self.p.surface.thickness;
         delta * self.p.surface.void_frac / self.tstep
     }
+}
+
+/// `table_lookup` (`table.c`): the curve's value at `x`, held flat beyond its ends; 0 for a
+/// curve with no points.
+fn table_lookup(pts: &[(f64, f64)], x: f64) -> f64 {
+    let Some(&(mut x1, mut y1)) = pts.first() else {
+        return 0.0;
+    };
+    if x <= x1 {
+        return y1;
+    }
+    for &(x2, y2) in &pts[1..] {
+        if x <= x2 {
+            return crate::table::interpolate(x, x1, y1, x2, y2);
+        }
+        x1 = x2;
+        y1 = y2;
+    }
+    y1
+}
+
+/// `datetime_getTimeStamp(M_D_Y, ...)`: `MM/DD/YYYY HH:MM:SS`.
+fn time_stamp(date: crate::datetime::DateTime) -> String {
+    let (y, m, d) = crate::datetime::decode_date(date);
+    let (hr, min, sec) = crate::datetime::decode_time(date);
+    format!("{m:02}/{d:02}/{y:04} {hr:02}:{min:02}:{sec:02}")
 }

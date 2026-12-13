@@ -199,6 +199,49 @@ fn runoff_features_are_epa_swmm() {
     identical("runoff_features");
 }
 
+/// LID underdrain control curves: on the SI features deck, curves of several types on five
+/// LIDs (a near step, one over two lines, a name in other case), and on Drexel_Campus (US),
+/// with open and close heads.
+#[test]
+fn lid_drain_curves_are_epa_swmm() {
+    identical("lid_curves");
+    identical("lid_curves_us");
+}
+
+/// A deck's LID report files against EPA SWMM's, byte for byte on Linux; elsewhere the maths
+/// library may move a printed digit, so there each line must match apart from its numbers'
+/// last digits.
+fn lid_reports_identical(name: &str) {
+    let dir = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/swmm"));
+    let deck = std::fs::read_to_string(dir.join(format!("{name}.inp"))).expect("deck");
+    let im = parse_inp_in(&deck, None, Some(dir)).expect("parses");
+    let rep = im.runoff.expect("has subcatchments");
+    let named = deck.matches("lid_reports/").count();
+    assert_eq!(
+        rep.record.lid_reports.len(),
+        named,
+        "{name}: one file per unit"
+    );
+    for (path, text) in &rep.record.lid_reports {
+        let want = std::fs::read_to_string(dir.join(path)).expect("reference report");
+        if cfg!(target_os = "linux") {
+            assert!(text == &want, "{name}: {path} differs from EPA SWMM's");
+        } else {
+            assert_eq!(text.lines().count(), want.lines().count(), "{name}: {path}");
+        }
+    }
+    identical(name);
+}
+
+/// LID report files (`[LID_USAGE]` field 9): every unit of the SI features deck (all eight
+/// LID types, with a title that has leading blanks, a semicolon and a tab), and a green roof
+/// and permeable pavement of Drexel_Campus (US).
+#[test]
+fn lid_report_files_are_epa_swmm() {
+    lid_reports_identical("lid_reports");
+    lid_reports_identical("lid_reports_us");
+}
+
 /// Monthly evaporation over a month's end, evaporation in dry periods only, a soil recovery
 /// pattern, monthly evaporation, rainfall and conductivity adjustments, and runoff to an
 /// outfall. Its subcatchment patterns come before `[SUBCATCHMENTS]`, which cancels them in

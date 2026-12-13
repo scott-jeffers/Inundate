@@ -25,6 +25,13 @@ Modes:
     shorter), in the file's units: ``t,node,depth,volume``.
     EPA SWMM computes the volume from the depth with its own storage geometry (``node.c``,
     ``storage_getVolume``), so the pairs record that geometry.
+
+``runoff OUT.csv``
+    Every subcatchment's report-time results from EPA SWMM's binary output, in the file's
+    units and EPA SWMM's single precision: ``t,subcatchment,rainfall,evap,infil,runoff``
+    (rainfall and infiltration per hour, evaporation per day, runoff in flow units, including
+    LID drain flow). Then one line per runoff continuity total from the report file, in
+    ``# name value`` form (acre-feet or hectare-metres, as EPA SWMM prints them).
 """
 
 import argparse
@@ -129,9 +136,46 @@ def report(inp, out):
             output.close(h)
 
 
+def runoff(inp, out):
+    with tempfile.TemporaryDirectory() as tmp:
+        rpt, bout = os.path.join(tmp, "m.rpt"), os.path.join(tmp, "m.out")
+        solver.swmm_run(inp, rpt, bout)
+        h = output.init()
+        output.open(h, bout)
+        try:
+            n_per = output.get_times(h, shared_enum.Time.NUM_PERIODS)
+            step = output.get_times(h, shared_enum.Time.REPORT_STEP)
+            ns = output.get_proj_size(h)[0]
+            if ns == 0:
+                sys.exit("the deck saves no subcatchment results: add [REPORT] SUBCATCHMENTS ALL")
+            ids = [output.get_elem_name(h, shared_enum.ElementType.SUBCATCH, i) for i in range(ns)]
+            A = shared_enum.SubcatchAttribute
+            with open(out, "w", newline="") as f:
+                w = csv.writer(f, lineterminator="\n")
+                w.writerow(["t", "subcatchment", "rainfall", "evap", "infil", "runoff"])
+                for p in range(n_per):
+                    t = (p + 1) * step
+                    cols = [
+                        output.get_subcatch_attribute(h, p, a)
+                        for a in (A.RAINFALL, A.EVAP_LOSS, A.INFIL_LOSS, A.RUNOFF_RATE)
+                    ]
+                    for i, n in enumerate(ids):
+                        w.writerow([t, n] + [repr(c[i]) for c in cols])
+                # Runoff continuity totals as the report file prints them.
+                with open(rpt) as r:
+                    text = r.read()
+                block = text.split("Runoff Quantity Continuity", 1)[1].split("Continuity Error", 1)[0]
+                for line in block.splitlines()[2:]:
+                    if "...." in line:
+                        name = line.split("..")[0].strip()
+                        f.write(f"# {name},{line.split()[-2]}\n")
+        finally:
+            output.close(h)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("mode", choices=["latflow", "report", "storage"])
+    ap.add_argument("mode", choices=["latflow", "report", "storage", "runoff"])
     ap.add_argument("inp")
     ap.add_argument("out")
     ap.add_argument("--every", type=float, default=0.0, help="latflow, storage: keep steps starting on multiples of this many seconds")
@@ -142,6 +186,8 @@ def main():
         latflow(os.path.abspath(a.inp), a.out, a.every)
     elif a.mode == "storage":
         storage(os.path.abspath(a.inp), a.out, a.every)
+    elif a.mode == "runoff":
+        runoff(os.path.abspath(a.inp), a.out)
     else:
         report(os.path.abspath(a.inp), a.out)
 

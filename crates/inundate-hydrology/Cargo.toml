@@ -1,0 +1,14 @@
+[package]
+name = "inundate-hydrology"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Inundate hydrology: EPA SWMM 5.2.4's rain gages, subcatchment runoff, infiltration and LID controls, ported"
+
+[lints]
+workspace = true
+
+[dependencies]

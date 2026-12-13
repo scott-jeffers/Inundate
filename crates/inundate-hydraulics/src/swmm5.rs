@@ -28,6 +28,30 @@ pub(crate) enum Update {
     },
 }
 
+/// The mid-section area EPA SWMM 5's update of conduit `k` divides its flow by for the velocity
+/// (`dwflow.c`: `v = qLast / aMid`), `None` for a conduit it treats as dry. The step's Courant
+/// limit (`stable_dt`) takes the velocity from it, so the limit and the step agree.
+pub(crate) fn velocity_area(
+    net: &Network,
+    k: &Conduit,
+    q: f64,
+    levels: (f64, f64),
+    g: f64,
+) -> Option<f64> {
+    let e = SwmmEnds::new(k, q, levels, end_offsets(net, k), g);
+    (e.class != SwmmClass::Dry && e.a_mid > SWMM_FUDGE * SWMM_FUDGE).then_some(e.a_mid)
+}
+
+/// A conduit's end offsets above its nodes' inverts; an outfall's counts from its water level
+/// (EPA SWMM's `getFlowClass`).
+fn end_offsets(net: &Network, k: &Conduit) -> (f64, f64) {
+    let offset = |e: End, z: f64| match e {
+        End::Volume(i) => z - net.volumes[i].bottom(),
+        End::Head(h) => (z - h).max(0.0),
+    };
+    (offset(k.from, k.z_from), offset(k.to, k.z_to))
+}
+
 /// EPA SWMM 5's momentum update of conduit `k` at flow `q` and end levels `levels`, with
 /// `a_prev` the mid-section area it kept from the previous step (spec 8). As in `dwflow.c`
 /// (`dwflow_findConduitFlow`), with `Q^n` in place of EPA SWMM's Picard iterate and the head
@@ -43,18 +67,7 @@ pub(crate) fn conduit_update(
 ) -> Update {
     let (g, theta) = (opts.g, opts.theta);
     let (eta_f, eta_t) = levels;
-    let offset = |e: End, z: f64| match e {
-        End::Volume(i) => z - net.volumes[i].bottom(),
-        // An outfall's offset counts from its water level (EPA SWMM's getFlowClass).
-        End::Head(h) => (z - h).max(0.0),
-    };
-    let e = SwmmEnds::new(
-        k,
-        q,
-        levels,
-        (offset(k.from, k.z_from), offset(k.to, k.z_to)),
-        g,
-    );
+    let e = SwmmEnds::new(k, q, levels, end_offsets(net, k), g);
     if e.class == SwmmClass::Dry || e.a_mid <= SWMM_FUDGE * SWMM_FUDGE {
         // EPA SWMM keeps the end-mean area of a dry conduit as its next `aOld`.
         return Update::Dry {

@@ -3144,6 +3144,18 @@ pub fn stable_dt(net: &Network, state: &State, opts: &StepOptions, courant: f64)
         return dt;
     }
     for (j, k) in net.conduits.iter().enumerate() {
+        if opts.swmm_momentum {
+            // EPA SWMM 5 compatibility mode: the velocity its own update uses, `Q / aMid` with
+            // its end depths (spec 8), so that a step this limit allows passes the step's check.
+            let q = state.q[j].abs();
+            if q > 0.0 {
+                let levels = (level(k.from), level(k.to));
+                if let Some(a) = swmm5::velocity_area(net, k, state.q[j], levels, opts.g) {
+                    dt = dt.min(courant * k.length * a / q);
+                }
+            }
+            continue;
+        }
         let (h_from, h_to) = (level(k.from) - k.z_from, level(k.to) - k.z_to);
         let (h, _) = conduit_depth(k, state.q[j], h_from, h_to, opts.g, opts.upwind_area);
         let area = k.section.area(h);
@@ -3153,8 +3165,7 @@ pub fn stable_dt(net: &Network, state: &State, opts: &StepOptions, courant: f64)
             // critical depth (spec 4.4). That area is at least `area`, so it is computed only
             // where `area` alone would bind.
             let q = state.q[j].abs();
-            // EPA SWMM 5 compatibility mode keeps its own velocity, Q / A (spec 8).
-            if courant * k.length * area / q < dt && !opts.swmm_momentum {
+            if courant * k.length * area / q < dt {
                 let a = area.max(k.section.area(critical_depth(&k.section, q, opts.g)));
                 dt = dt.min(courant * k.length * a / q);
             } else {

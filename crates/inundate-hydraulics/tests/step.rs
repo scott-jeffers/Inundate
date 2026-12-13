@@ -914,6 +914,56 @@ fn swmm_end_conditions_hold_an_offset_end_at_critical_depth() {
     assert_eq!(run(&adverse, [0.3, -0.9], 0.1), 0.0);
 }
 
+/// `--swmm5` Courant limit (spec 4.4, 8). EPA SWMM's update clamps each end's depth at full, so
+/// a pipe surcharged at one end only has a mid-section area below full and a velocity above
+/// `Q / A_full`. The limit takes the velocity from that same area: a step at the limit passes
+/// the step's own check. It took the area at the mean of the unclamped end depths (full here),
+/// and Bellinge's 2012 storm stopped with Courant number 1.010.
+#[test]
+fn swmm_courant_limit_uses_swmm_mid_area() {
+    let d = 0.2;
+    let net = Network {
+        volumes: vec![
+            VolumeFn::Prismatic(Prismatic::new(0.0, 1.0e6)),
+            VolumeFn::Prismatic(Prismatic::new(-0.1, 1.0e6)),
+        ],
+        conduits: vec![Conduit {
+            from: End::Volume(0),
+            to: End::Volume(1),
+            section: Section::circular(d),
+            length: 10.0,
+            n: 0.013,
+            z_from: 0.0,
+            z_to: -0.1,
+            flap_gate: false,
+            closed: false,
+            inlet_control: None,
+        }],
+        structures: Vec::new(),
+        faces: Vec::new(),
+    };
+    let opts = StepOptions {
+        swmm_momentum: true,
+        ..StepOptions::default()
+    };
+    // Upstream end surcharged (0.27 m on a 0.2 m pipe), downstream end 0.17 m deep.
+    let s0 = State {
+        eta: vec![0.27, 0.07],
+        q: vec![0.07],
+        face_area: Vec::new(),
+        conduit_area: Vec::new(),
+    };
+    let dt = stable_dt(&net, &s0, &opts, 1.0);
+    let full = Section::circular(d).area(d);
+    assert!(
+        dt < 10.0 * full / 0.07,
+        "the limit sees the clamped area: {dt}"
+    );
+    let mut s = s0.clone();
+    let r = step(&net, &mut s, &[0.0, 0.0], dt, &opts).expect("a step at the limit passes");
+    assert!(r.max_courant <= 1.0 + 1e-12, "{}", r.max_courant);
+}
+
 /// Conduit advection on a chain of segments (spec 4.3): EXTRAN Example 1's outfall channel
 /// (conduit 1030: triangular, 3:1 sides, 4500 ft at a 0.26 % slope, n = 0.016) in ten
 /// segments, carrying a steady 122 cfs to a free outfall (held at critical depth), from

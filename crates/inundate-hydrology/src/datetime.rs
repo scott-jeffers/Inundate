@@ -127,6 +127,26 @@ pub fn month_of_year(date: DateTime) -> i64 {
     decode_date(date).1
 }
 
+/// `datetime_dayOfYear`: 1 for 1 January.
+#[must_use]
+pub fn day_of_year(date: DateTime) -> i64 {
+    let (y, _, _) = decode_date(date);
+    let start = encode_date(y, 1, 1).unwrap_or(0.0);
+    #[allow(clippy::cast_possible_truncation)]
+    let d = (date.floor() - start) as i64;
+    d + 1
+}
+
+/// `datetime_daysPerMonth`: 0 for a month outside 1 to 12.
+#[must_use]
+pub fn days_per_month(year: i64, month: i64) -> i64 {
+    if !(1..=12).contains(&month) {
+        return 0;
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    DAYS_PER_MONTH[leap(year)][(month - 1) as usize]
+}
+
 /// `datetime_addSeconds`: the time of day is first rounded to the second.
 #[must_use]
 pub fn add_seconds(date: DateTime, seconds: f64) -> DateTime {

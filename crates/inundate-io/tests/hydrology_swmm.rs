@@ -4,7 +4,7 @@
 //! written by `scripts/swmm_reference.py runoff` (swmm-toolkit 0.17.0). Rerun that script to
 //! regenerate them; never edit them by hand.
 
-use inundate_io::inp::parse_inp;
+use inundate_io::inp::parse_inp_in;
 
 /// A reference row: report time (s), subcatchment, and its rainfall, evap, infil and runoff.
 type Row = (f64, String, [f32; 4]);
@@ -35,7 +35,8 @@ fn reference(csv: &str) -> (Vec<Row>, Vec<(String, f64)>) {
 ///
 /// Loss rates must be within `tol` of the largest one (zero: identical).
 fn compare(deck: &str, csv: &str, tol: f64) -> (f64, usize, usize) {
-    let im = parse_inp(deck, None).expect("parses");
+    let dir = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/swmm"));
+    let im = parse_inp_in(deck, None, Some(dir)).expect("parses");
     let rep = im.runoff.expect("has subcatchments");
     let (rows, totals) = reference(csv);
     let peak = rows.iter().fold(0.0_f32, |m, r| m.max(r.2[3]));
@@ -134,4 +135,53 @@ fn drexel_campus_runoff_is_epa_swmm() {
 #[test]
 fn runoff_features_are_epa_swmm() {
     identical("runoff_features");
+}
+
+/// Monthly evaporation over a month's end, evaporation in dry periods only, a soil recovery
+/// pattern, monthly evaporation, rainfall and conductivity adjustments, and runoff to an
+/// outfall. Its subcatchment patterns come before `[SUBCATCHMENTS]`, which cancels them in
+/// EPA SWMM.
+#[test]
+fn monthly_evaporation_and_adjustments_are_epa_swmm() {
+    identical("climate_monthly");
+}
+
+/// Monthly pervious roughness, depression storage and conductivity patterns given after
+/// `[SUBCATCHMENTS]`, with zero and negative factors and an hourly pattern (ignored).
+#[test]
+fn subcatchment_adjustment_patterns_are_epa_swmm() {
+    identical("climate_patterns");
+}
+
+/// Evaporation and rainfall from time series files (a last line without a newline, lines
+/// without dates), a temperature series and monthly wind speeds.
+#[test]
+fn file_series_evaporation_is_epa_swmm() {
+    identical("climate_series");
+}
+
+/// Hargreaves evaporation from a user-prepared climate file's temperatures, with a missing
+/// value and monthly temperature adjustments.
+#[test]
+fn hargreaves_evaporation_is_epa_swmm() {
+    identical("climate_hargreaves");
+}
+
+/// Pan evaporation from a GHCN Daily file in tenths, read from a given start date, with a
+/// missing value and monthly pan coefficients.
+#[test]
+fn ghcnd_pan_evaporation_is_epa_swmm() {
+    identical("climate_ghcnd");
+}
+
+/// Pan evaporation and temperatures from an NCDC TD-3200 file, with a flagged value.
+#[test]
+fn td3200_pan_evaporation_is_epa_swmm() {
+    identical("climate_td3200");
+}
+
+/// Pan evaporation and temperatures from a Canadian DLY02/DLY04 file, with a missing value.
+#[test]
+fn dly_pan_evaporation_is_epa_swmm() {
+    identical("climate_dly");
 }

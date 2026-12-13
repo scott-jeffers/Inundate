@@ -37,6 +37,14 @@ pub struct Series {
     pub x: Vec<DateTime>,
     /// Entry values, user units.
     pub y: Vec<f64>,
+    /// Read from an external file (`file.mode == USE_FILE`).
+    pub file: bool,
+    /// From a file whose last line holds the last entry and has no newline, so that reading
+    /// that entry reaches the end of the file (`feof`).
+    pub eof_after_last: bool,
+    /// The smallest spacing EPA SWMM found validating the file, when it differs from the
+    /// entries' own (a file whose first lines have no date).
+    pub dx_min_override: Option<f64>,
 }
 
 impl Series {
@@ -44,6 +52,9 @@ impl Series {
     /// two entries.
     #[must_use]
     pub fn dx_min(&self) -> f64 {
+        if let Some(d) = self.dx_min_override {
+            return d;
+        }
         self.x
             .windows(2)
             .map(|w| w[1] - w[0])
@@ -76,6 +87,10 @@ pub struct Gage {
     pub(crate) report_rainfall: f64,
     rain_accum: f64,
     cursor: usize,
+    /// `Adjust.rainFactor` when values are read: the current month's rainfall adjustment.
+    pub rain_factor: f64,
+    /// `unitsFactor`: converts a rain file's depth units to the project's.
+    pub units_factor: f64,
 }
 
 impl Gage {
@@ -97,6 +112,8 @@ impl Gage {
             report_rainfall: 0.0,
             rain_accum: 0.0,
             cursor: 0,
+            rain_factor: 1.0,
+            units_factor: 1.0,
         }
     }
 
@@ -117,8 +134,7 @@ impl Gage {
                 r1
             }
         };
-        // unitsFactor and Adjust.rainFactor are 1 for a time series without adjustments.
-        r1 * 1.0 * 1.0
+        r1 * self.units_factor * self.rain_factor
     }
 
     /// `getNextRainfall`: the next non-zero entry.

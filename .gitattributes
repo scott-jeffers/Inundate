@@ -1,0 +1,3 @@
+# Climate, rain and series files are read byte for byte as EPA SWMM reads them: keep their line endings.
+crates/inundate-io/tests/swmm/*.dat -text
+crates/inundate-io/tests/swmm/*.txt -text

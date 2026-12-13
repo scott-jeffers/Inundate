@@ -177,6 +177,16 @@ pub(crate) fn date_days(s: &str) -> Option<i64> {
     Some(365 * y + y / 4 - y / 100 + y / 400 + (153 * (m - 3) + 2) / 5 + d)
 }
 
+/// The simulation start in EPA SWMM's `DateTime` (days since 30 December 1899).
+fn when_days(opts: &HashMap<String, String>) -> Option<f64> {
+    use inundate_hydrology::datetime::{str_to_date, str_to_time};
+    let d = str_to_date(opts.get("START_DATE")?)?;
+    let t = opts
+        .get("START_TIME")
+        .map_or(Some(0.0), |v| str_to_time(v))?;
+    Some(d + t)
+}
+
 /// Reads one `[TIMESERIES]` line into its series, as EPA SWMM 5.2 does (`table.c`,
 /// `table_readTimeseries`): after the name, any number of `[date] time value` entries. A
 /// date sets the series' current day; a time is decimal hours or `H:MM[:SS]` after that
@@ -220,6 +230,30 @@ fn read_series_line(
 /// an inconsistent network; [`ModelError::Parse`] for malformed lines.
 #[allow(clippy::too_many_lines)]
 pub fn parse_inp(text: &str, max_segment: Option<f64>) -> Result<InpModel, ModelError> {
+    parse_inp_in(text, max_segment, None)
+}
+
+/// [`parse_inp`] for a file in folder `dir`: files the deck names (time series, climate and
+/// rain files) are read relative to it, as EPA SWMM reads them relative to the input file's
+/// folder. Without `dir` they are read relative to the working folder.
+///
+/// # Errors
+///
+/// As [`parse_inp`], and a named file that cannot be read.
+#[allow(clippy::too_many_lines)]
+pub fn parse_inp_in(
+    text: &str,
+    max_segment: Option<f64>,
+    dir: Option<&std::path::Path>,
+) -> Result<InpModel, ModelError> {
+    let read_file = |name: &str| -> Result<String, String> {
+        let p = std::path::Path::new(name);
+        let path = match dir {
+            Some(d) if p.is_relative() => d.join(p),
+            _ => p.to_path_buf(),
+        };
+        std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))
+    };
     let parse = |m: String| ModelError::Parse(m);
     let bad = |m: String| ModelError::Unsupported(m);
     let mut sections: Vec<(String, Vec<Vec<String>>)> = Vec::new();
@@ -288,6 +322,9 @@ pub fn parse_inp(text: &str, max_segment: Option<f64>) -> Result<InpModel, Model
                 "INFILTRATION",
                 "LID_CONTROLS",
                 "LID_USAGE",
+                "TEMPERATURE",
+                "ADJUSTMENTS",
+                "PATTERNS",
             ]
             .contains(&name.as_str());
         if !known {
@@ -435,16 +472,11 @@ depths that control rules read"
             return Err(bad(format!("option {k} {v} is not supported")));
         }
     }
-    for row in get("EVAPORATION") {
-        let k = row[0].to_ascii_uppercase();
-        let zero = k == "CONSTANT" && row.get(1).and_then(|v| v.parse::<f64>().ok()) == Some(0.0);
-        if !(zero || k == "DRY_ONLY") {
-            return Err(bad(format!(
-                "evaporation {} is not supported",
-                row.join(" ")
-            )));
-        }
-    }
+    // Evaporation also draws water from open channels and storage units in EPA SWMM's routing
+    // (link.c, conduit_getLossRate; node.c, storage_getLosses), which Inundate's routing does
+    // not model yet: such networks are refused when evaporation can be non-zero.
+    let evaporating =
+        crate::hydrology::evaporation_possible(&rows("EVAPORATION", 1)?, &rows("ADJUSTMENTS", 1)?);
 
     let num = |row: &[String], i: usize, what: &str| -> Result<f64, ModelError> {
         row.get(i)
@@ -508,7 +540,7 @@ depths that control rules read"
     let transects = read_transects(&rows("TRANSECTS", 1)?, len).map_err(parse)?;
     let mut storages = Vec::new();
     for r in rows("STORAGE", 6)? {
-        storages.push(read_storage(&r, &curves, len, &mut notes)?);
+        storages.push(read_storage(&r, &curves, len, evaporating, &mut notes)?);
     }
     let invert_of: HashMap<String, f64> = js
         .iter()
@@ -674,6 +706,28 @@ depths that control rules read"
         xsec_shape.insert(r[0].clone(), shape);
     }
     let mut conduits = Vec::new();
+    if evaporating {
+        // xsect_isOpen: the shapes whose Amax is 1 lose water to evaporation in EPA SWMM.
+        for r in rows("CONDUITS", 7)? {
+            if let Some(shape) = xsec_shape.get(&r[0])
+                && matches!(
+                    shape.as_str(),
+                    "RECT_OPEN"
+                        | "TRAPEZOIDAL"
+                        | "TRIANGULAR"
+                        | "PARABOLIC"
+                        | "POWER"
+                        | "IRREGULAR"
+                        | "STREET"
+                )
+            {
+                return Err(bad(format!(
+                    "conduit {}: evaporation from open channels is not routed yet",
+                    r[0]
+                )));
+            }
+        }
+    }
     for r in rows("CONDUITS", 7)? {
         let id = r[0].clone();
         let section = xsec
@@ -739,10 +793,18 @@ depths that control rules read"
     let mut last_day: HashMap<String, Option<f64>> = HashMap::new();
     for r in rows("TIMESERIES", 3)? {
         if r[1].eq_ignore_ascii_case("FILE") {
-            return Err(bad(format!(
-                "time series {} from a file is not read yet",
-                r[0]
-            )));
+            // EPA SWMM reads the file's entries in place of the series' lines (table.c).
+            let text = read_file(&r[2]).map_err(|e| bad(format!("time series {}: {e}", r[0])))?;
+            let start_dt =
+                when_days(&opts).ok_or_else(|| parse("START_DATE or START_TIME".into()))?;
+            let ser = inundate_hydrology::table::series_from_file(&r[0], text, start_dt)
+                .map_err(parse)?;
+            let pts = series.entry(r[0].clone()).or_default();
+            pts.clear();
+            for (x, y) in ser.x.iter().zip(&ser.y) {
+                pts.push(((x - start_dt) * 86_400.0, *y));
+            }
+            continue;
         }
         read_series_line(
             &r,
@@ -1391,16 +1453,55 @@ ratings are supported",
             lid_controls: rows("LID_CONTROLS", 1)?,
             lid_usage: rows("LID_USAGE", 1)?,
             timeseries: rows("TIMESERIES", 1)?,
+            evaporation: rows("EVAPORATION", 1)?,
+            temperature: rows("TEMPERATURE", 1)?,
+            adjustments: rows("ADJUSTMENTS", 1)?,
+            adjustments_reset: {
+                // EPA SWMM reads the sections in file order, and reading a subcatchment's
+                // [SUBCATCHMENTS] line clears its adjustment patterns (subcatch.c,
+                // subcatch_readParams): an [ADJUSTMENTS] pattern line before that line has
+                // no effect.
+                let mut sc_line: HashMap<&str, (usize, usize)> = HashMap::new();
+                for (k, (n, rs)) in sections.iter().enumerate() {
+                    if n == "SUBCATCHMENTS" {
+                        for (i, r) in rs.iter().enumerate() {
+                            sc_line.insert(r[0].as_str(), (k, i));
+                        }
+                    }
+                }
+                let mut reset = std::collections::HashSet::new();
+                let mut m = 0;
+                for (k, (n, rs)) in sections.iter().enumerate() {
+                    if n == "ADJUSTMENTS" {
+                        for (i, r) in rs.iter().enumerate() {
+                            if r.len() > 1
+                                && sc_line.get(r[1].as_str()).is_some_and(|&p| p > (k, i))
+                            {
+                                reset.insert(m);
+                            }
+                            m += 1;
+                        }
+                    }
+                }
+                reset
+            },
+            patterns: rows("PATTERNS", 1)?,
             opt: &opt_fn,
+            read_file: &read_file,
         };
         let report =
             crate::hydrology::run(&sections, us_units, &nodes, report_step_s).map_err(bad)?;
         for (n, pts) in &report.record.nodes {
             if *n >= n_volumes {
-                return Err(bad(format!(
-                    "runoff to outfall {} is not routed yet: send it to a junction",
+                // An outfall's lateral inflow leaves the system there without touching its
+                // depth, which EPA SWMM sets from the boundary condition and the connecting
+                // link alone (dynwave.c skips outfalls; link.c, link_setOutfallDepth). With no
+                // Route To subcatchment (refused above) nothing else reads it.
+                notes.push(format!(
+                    "runoff to outfall {} leaves the system there, as in EPA SWMM",
                     nodes[*n]
-                )));
+                ));
+                continue;
             }
             // cfs to the file's flow units (EPA SWMM's Qcf), then to m³/s.
             let to_si = report.units.qcf * flow;
@@ -1703,6 +1804,7 @@ fn read_storage(
     r: &[String],
     curves: &Curves,
     len: f64,
+    evaporating: bool,
     notes: &mut Vec<String>,
 ) -> Result<RawStorage, ModelError> {
     use std::f64::consts::PI;
@@ -1782,6 +1884,11 @@ fn read_storage(
     } else {
         0.0
     };
+    if fevap != 0.0 && evaporating {
+        return Err(bad(format!(
+            "evaporation factor {fevap}: evaporation from storage units is not routed yet"
+        )));
+    }
     if fevap != 0.0 {
         notes.push(format!(
             "storage {id}: evaporation factor {fevap} has no effect without evaporation"
@@ -2010,6 +2117,35 @@ TS 2.0 5
 [COORDINATES]
 J1 0 0
 ";
+
+    /// Evaporation that can be non-zero is refused with an open conduit, which loses water to
+    /// it in EPA SWMM's routing, and read with closed ones only; zero evaporation is read with
+    /// either.
+    #[test]
+    fn evaporation_needs_closed_conduits() {
+        for (evap, ok) in [
+            ("CONSTANT 0.0", true),
+            ("MONTHLY 0 0 0 0 0 0 0 0 0 0 0 0", true),
+            ("CONSTANT 0.1", false),
+            ("MONTHLY 0 0 0 0 0 0 0.1 0 0 0 0 0", false),
+        ] {
+            let text = TWO_PIPES.replace(
+                "[JUNCTIONS]",
+                &format!("[EVAPORATION]\n{evap}\n[JUNCTIONS]"),
+            );
+            let r = parse_inp(&text, None);
+            if ok {
+                r.expect(evap);
+            } else {
+                assert!(
+                    matches!(r, Err(ModelError::Unsupported(ref m)) if m.contains("C2")),
+                    "{evap}"
+                );
+                let closed = text.replace("C2 TRAPEZOIDAL 3 4 1 1 1", "C2 CIRCULAR 3 0 0 0 1");
+                parse_inp(&closed, None).expect(evap);
+            }
+        }
+    }
 
     /// A run saved at a report time and resumed from that state ends bit for bit where the
     /// uninterrupted run ends (a deck without control rules), and `max_steps` and `end` stop

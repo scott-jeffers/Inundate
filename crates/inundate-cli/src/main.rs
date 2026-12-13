@@ -48,7 +48,7 @@
 use inundate_hydraulics::newton::NewtonOptions;
 use inundate_hydraulics::step::{ConduitAdvection, FaceAdvection, Momentum, StepOptions};
 use inundate_io::coupled::{parse_coupling_in, simulate_coupled_span};
-use inundate_io::inp::{InpModel, Span, parse_inp, simulate_inp, simulate_inp_span};
+use inundate_io::inp::{InpModel, Span, parse_inp_in, simulate_inp, simulate_inp_span};
 use inundate_io::{
     DEFAULT_MAX_SEGMENT_M, parse_network_with, read_state, results_csv, simulate, write_state,
 };
@@ -304,7 +304,8 @@ fn run_inp(a: &Args) -> Result<(), String> {
     let text = std::fs::read_to_string(&a.network).map_err(|e| format!("{}: {e}", a.network))?;
     // The SWMM 5 compatibility mode keeps one link per conduit (spec 8).
     let max_segment = if a.swmm5 { None } else { a.max_segment };
-    let mut im = parse_inp(&text, max_segment).map_err(|e| e.to_string())?;
+    let dir = std::path::Path::new(&a.network).parent();
+    let mut im = parse_inp_in(&text, max_segment, dir).map_err(|e| e.to_string())?;
     if a.swmm5 {
         im.options.normal_flow_limit = im.swmm_normal_flow;
         im.options.swmm_momentum = true;

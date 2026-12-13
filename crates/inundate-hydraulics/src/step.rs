@@ -10,7 +10,7 @@
 //! that end's invert). Advection is `Δt (Q²/A_to − Q²/A_from) / L` with the end areas, at time
 //! `n`. These choices were measured on Benchmark1D2D A1D-005; see spec 4.3.
 
-use crate::newton::{ATOL_FLOOR, Edge, NewtonOptions, NewtonStats, SolveError, solve};
+use crate::newton::{ATOL_FLOOR, Edge, NewtonOptions, NewtonStats, SolveError, solve_with_beds};
 use crate::section::critical_depth;
 use crate::swmm5;
 pub use crate::swmm5::NormalFlowLimit;
@@ -1543,6 +1543,9 @@ struct TimeN {
     /// Each volume's water at time n, `V_i(η_i^n)`: the limiter, the right-hand side, the
     /// mass account and the face cross-sections all read it, in every pass and re-solve.
     volume: Vec<f64>,
+    /// Each volume's bed, `VolumeFn::bottom`: the solve leaves out the volumes that are dry,
+    /// still and at or below it (spec 5.2.1, step 4) without reading their geometry.
+    bed: Vec<f64>,
 }
 
 /// What a step's pressure passes hand on to the next (spec 6.1): each culvert's regime at the
@@ -1771,8 +1774,10 @@ fn step_once(
         time_n.volume = (0..nv)
             .map(|i| net.volumes[i].volume(state.eta[i]))
             .collect();
+        time_n.bed = net.volumes.iter().map(VolumeFn::bottom).collect();
     }
     let vol_n = &time_n.volume[..];
+    let bed = &time_n.bed[..];
     let node_flux = time_n.node_flux.as_deref().unwrap_or_default();
     let a_crit_cache = &mut time_n.a_crit;
     for (j, k) in net.conduits.iter().enumerate() {
@@ -2147,6 +2152,7 @@ fn step_once(
         guess,
         culverts,
         vol_n,
+        bed,
     )?;
     let v_new: f64 = (0..nv).map(|i| net.volumes[i].volume(sol.eta[i])).sum();
     let mass_error = v_new - v_old - dt * sources.iter().sum::<f64>() - sol.boundary_inflow;
@@ -2207,6 +2213,7 @@ fn solve_links(
     guess: Option<&[f64]>,
     culverts: &mut CulvertPasses,
     vol_n: &[f64],
+    bed: &[f64],
 ) -> Result<Solved, SolveError> {
     // One-way links (outlets and pumps, spec 6.1) whose new flow comes out negative are closed
     // and the step is solved again. Structures between two volumes whose regime changes within
@@ -2378,6 +2385,17 @@ fn solve_links(
     };
     // Each structure's law at time n, before the limiter scales the explicit parts.
     let q_law = q_old;
+    // The links that can carry or hold water in this call: every conduit and structure, and
+    // each face with a time-n flow, an explicit term or a conductance. A face with none of
+    // these (+0.0 each, by bit pattern) and a tangent regime, which every face has, adds
+    // exact zeros to the limiter, the right-hand side and the flows, and a dead edge, which
+    // the solve ignores; so the loops below pass it by. On Exton_2D about one face in twenty
+    // is live (`docs/results/still-volumes.md`).
+    let live: Vec<usize> = (0..nl)
+        .filter(|&j| {
+            j < nc + ns || big_g[j].to_bits() != 0 || c[j].to_bits() != 0 || q_old[j].to_bits() != 0
+        })
+        .collect();
     let mut transfers: Option<Vec<(usize, f64, f64)>> = None;
     // Levels of the last solve in this step: pass A, or a solve before a one-way re-solve.
     let mut last: Option<Vec<f64>> = None;
@@ -2387,7 +2405,7 @@ fn solve_links(
         let mut q_old = q_old.to_vec();
         let mut th = th.to_vec();
         let mut ends_eff = ends.to_vec();
-        for j in 0..nl {
+        for j in 0..nc + ns {
             match regime[j] {
                 Regime::Tangent => {}
                 Regime::Exact => {
@@ -2432,7 +2450,7 @@ fn solve_links(
                 }
             }
         }
-        for j in (0..nl).filter(|&j| closed[j]) {
+        for j in (0..nc + ns).filter(|&j| closed[j]) {
             big_g[j] = 0.0;
             c[j] = 0.0;
             q_old[j] = 0.0;
@@ -2482,7 +2500,7 @@ fn solve_links(
             }
         };
         let mut out = vec![0.0; nv];
-        for (j, &(from, to)) in ends.iter().enumerate() {
+        for (j, &(from, to)) in live.iter().map(|&j| (j, &ends[j])) {
             let e = outflow_of(j, &big_g, &q_old);
             match (from, to) {
                 (End::Volume(a), _) if e > 0.0 => out[a] += e,
@@ -2497,7 +2515,7 @@ fn solve_links(
             })
             .collect();
         let mut limited = 0;
-        for (j, &(from, to)) in ends.iter().enumerate() {
+        for (j, &(from, to)) in live.iter().map(|&j| (j, &ends[j])) {
             let e = outflow_of(j, &big_g, &q_old);
             let f = match (from, to) {
                 (End::Volume(a), _) if e > 0.0 => factor[a],
@@ -2527,7 +2545,7 @@ fn solve_links(
         let mut anchors = Vec::new();
         let mut edges = Vec::new();
         let mut extra: Vec<Vec<VolumeFn>> = vec![Vec::new(); nv];
-        for (j, &(from, to)) in ends.iter().enumerate() {
+        for (j, &(from, to)) in live.iter().map(|&j| (j, &ends[j])) {
             let w = th[j] * th[j] * dt * dt * c[j];
             let explicit = explicit_of(j, &big_g, &q_old);
             match (from, to) {
@@ -2559,7 +2577,7 @@ fn solve_links(
             }
         }
 
-        for j in 0..nl {
+        for j in 0..nc + ns {
             if !matches!(regime[j], Regime::Exact) {
                 continue; // a culvert under its momentum equation, or not a culvert or pump
             }
@@ -2579,7 +2597,7 @@ fn solve_links(
         let start = last.as_deref().or(guess);
         if let Some(g) = start {
             for (i, e) in eta.iter_mut().enumerate() {
-                if g[i] > net.volumes[i].bottom() {
+                if g[i] > bed[i] {
                     *e = g[i];
                 }
             }
@@ -2588,8 +2606,23 @@ fn solve_links(
         // mass account below uses the real volumes.
         let augmented: Vec<std::borrow::Cow<VolumeFn>>;
         let newton = if extra.iter().all(Vec::is_empty) {
-            solve(&net.volumes, &edges, &anchors, &b, &mut eta, &opts.newton)?
+            solve_with_beds(
+                &net.volumes,
+                bed,
+                &edges,
+                &anchors,
+                &b,
+                &mut eta,
+                &opts.newton,
+            )?
         } else {
+            // An added outflow term can reach below the volume's own bed: such a volume is
+            // never left out.
+            let beds: Vec<f64> = extra
+                .iter()
+                .zip(bed)
+                .map(|(x, &z)| if x.is_empty() { z } else { f64::NEG_INFINITY })
+                .collect();
             // Borrowed where nothing is added: cloning every volume (a surface cell's pixels
             // included) on each solve cost a quarter of a coupled run's time.
             augmented = net
@@ -2606,7 +2639,15 @@ fn solve_links(
                     }
                 })
                 .collect();
-            solve(&augmented, &edges, &anchors, &b, &mut eta, &opts.newton)?
+            solve_with_beds(
+                &augmented,
+                &beds,
+                &edges,
+                &anchors,
+                &b,
+                &mut eta,
+                &opts.newton,
+            )?
         };
         last = Some(eta.clone());
         work.add(&newton);
@@ -2615,7 +2656,7 @@ fn solve_links(
         let mut q_new = vec![0.0; nl];
         let mut boundary_inflow = 0.0;
         let mut boundary_outflow = 0.0;
-        for (j, &(from, to)) in ends.iter().enumerate() {
+        for (j, &(from, to)) in live.iter().map(|&j| (j, &ends[j])) {
             let lev = |e: End| match e {
                 End::Volume(i) => eta[i],
                 End::Head(h) => h,
@@ -2781,8 +2822,8 @@ fn solve_links(
             transfers = None;
             continue;
         }
-        if transfers.is_none() && (0..nl).any(|j| transfer_from_up(regime[j], j).is_some()) {
-            let mut t: Vec<(usize, f64, f64)> = (0..nl)
+        if transfers.is_none() && (0..nc + ns).any(|j| transfer_from_up(regime[j], j).is_some()) {
+            let mut t: Vec<(usize, f64, f64)> = (0..nc + ns)
                 .filter_map(|j| {
                     let from_up = transfer_from_up(regime[j], j)?;
                     let moved = dt * (th[j] * q_new[j] + (1.0 - th[j]) * q_old[j]);

@@ -71,7 +71,7 @@ pub struct Gage {
     pub rain_type: RainType,
     /// Recording interval, s.
     pub interval: i64,
-    /// Snow catch factor (read, unused without snowmelt).
+    /// Snow catch factor, applied to precipitation that falls as snow.
     pub snow_factor: f64,
     /// Used by a subcatchment.
     pub is_used: bool,

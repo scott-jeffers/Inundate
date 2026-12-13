@@ -11,7 +11,15 @@ use inundate_io::inp::parse_inp_in;
 type Row = (f64, String, Vec<f32>);
 
 /// EPA SWMM's rows `t, subcatchment, rainfall, evap, infil, runoff`, and its continuity totals.
-fn reference(csv: &str) -> (Vec<Row>, Vec<(String, f64)>) {
+fn reference(csv: &str) -> (Vec<String>, Vec<Row>, Vec<(String, f64)>) {
+    let head = csv
+        .lines()
+        .next()
+        .expect("header")
+        .split(',')
+        .skip(2)
+        .map(str::to_string)
+        .collect();
     let mut rows = Vec::new();
     let mut totals = Vec::new();
     for l in csv.lines().skip(1) {
@@ -28,7 +36,7 @@ fn reference(csv: &str) -> (Vec<Row>, Vec<(String, f64)>) {
             (2..f.len()).map(v).collect(),
         ));
     }
-    (rows, totals)
+    (head, rows, totals)
 }
 
 /// Compares a deck's runoff with EPA SWMM's: returns the largest runoff difference relative to
@@ -39,7 +47,8 @@ fn compare(deck: &str, csv: &str, tol: f64) -> (f64, usize, usize) {
     let dir = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/swmm"));
     let im = parse_inp_in(deck, None, Some(dir)).expect("parses");
     let rep = im.runoff.expect("has subcatchments");
-    let (rows, totals) = reference(csv);
+    let (head, rows, totals) = reference(csv);
+    let col = |name: &str| head.iter().position(|h| h == name);
     let peak = rows.iter().fold(0.0_f32, |m, r| m.max(r.2[3]));
     let peak_loss = rows.iter().fold(0.0_f32, |m, r| m.max(r.2[1]).max(r.2[2]));
     let mut worst = 0.0_f64;
@@ -75,20 +84,30 @@ fn compare(deck: &str, csv: &str, tol: f64) -> (f64, usize, usize) {
             if r.runoff == v[3] {
                 exact += 1;
             }
-            if v.len() > 4 {
+            if let Some(c) = col("snow_depth") {
+                let peak_snow = rows.iter().fold(0.0_f32, |m, r| m.max(r.2[c]));
+                let d = f64::from((r.snow_depth - v[c]).abs()) / f64::from(peak_snow.max(1e-30));
+                assert!(
+                    d <= tol,
+                    "snow depth of {id} at {t} s: Inundate {} EPA SWMM {}",
+                    r.snow_depth,
+                    v[c]
+                );
+            }
+            if let Some(c) = col("gw_flow") {
                 // Groundwater: flow, and the water table and moisture of the step ending at
                 // the report time or the next one (as the losses).
-                let peak_gw = rows.iter().fold(0.0_f32, |m, r| m.max(r.2[4].abs()));
-                let d = f64::from((r.gw_flow - v[4]).abs()) / f64::from(peak_gw.max(1e-30));
+                let peak_gw = rows.iter().fold(0.0_f32, |m, r| m.max(r.2[c].abs()));
+                let d = f64::from((r.gw_flow - v[c]).abs()) / f64::from(peak_gw.max(1e-30));
                 assert!(
                     d <= tol,
                     "groundwater flow of {id} at {t} s: Inundate {} EPA SWMM {}",
                     r.gw_flow,
-                    v[4]
+                    v[c]
                 );
                 let off = |a: (f32, f32)| {
-                    f64::from((a.0 - v[5]).abs()) / f64::from(v[5].abs().max(1.0))
-                        + f64::from((a.1 - v[6]).abs())
+                    f64::from((a.0 - v[c + 1]).abs()) / f64::from(v[c + 1].abs().max(1.0))
+                        + f64::from((a.1 - v[c + 2]).abs())
                 };
                 let g = off((r.gw_elev, r.soil_moist)).min(off(r.gw_next));
                 assert!(
@@ -96,7 +115,7 @@ fn compare(deck: &str, csv: &str, tol: f64) -> (f64, usize, usize) {
                     "water table and moisture of {id} at {t} s: Inundate {:?} or {:?}, EPA SWMM {:?}",
                     (r.gw_elev, r.soil_moist),
                     r.gw_next,
-                    (v[5], v[6])
+                    (v[c + 1], v[c + 2])
                 );
             }
         }
@@ -115,6 +134,12 @@ fn compare(deck: &str, csv: &str, tol: f64) -> (f64, usize, usize) {
         acft(g.lower_perc),
         acft(g.gwater),
         acft(g.final_storage)
+    );
+    eprintln!(
+        "snow (acre-ft): init {:.3} removed {:.3} final {:.3}",
+        acft(t.init_snow),
+        acft(t.snow_removed),
+        acft(t.final_snow)
     );
     eprintln!(
         "totals (acre-ft): rain {:.3} infil {:.3} runoff {:.3} drains {:.3} init {:.3} final {:.3}; EPA SWMM {totals:?}",
@@ -281,4 +306,26 @@ fn groundwater_reading_the_network_is_refused() {
         let err = parse_inp_in(&text, None, Some(dir)).expect_err(to);
         assert!(err.to_string().contains(why), "{to}: {err}");
     }
+}
+
+/// Snowmelt over two weeks of January: three snow packs (one with no depletion), snow and rain
+/// by temperature with a snow catch factor, plowing to the other areas, out of the system, to
+/// immediate melt and to another subcatchment, areal depletion curves, cold content, rain on
+/// snow, wholly pervious and wholly impervious subcatchments, a subcatchment without a pack,
+/// and permeable pavement.
+#[test]
+fn snowmelt_is_epa_swmm() {
+    identical("snow");
+}
+
+/// The snowmelt deck in SI units, with daily temperatures and wind from a climate file.
+#[test]
+fn snowmelt_si_is_epa_swmm() {
+    identical("snow_si");
+}
+
+/// The snowmelt deck with `IGNORE_SNOWMELT YES`: precipitation falls as rain.
+#[test]
+fn ignored_snowmelt_is_epa_swmm() {
+    identical("snow_ignored");
 }

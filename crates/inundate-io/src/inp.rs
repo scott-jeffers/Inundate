@@ -328,6 +328,7 @@ pub fn parse_inp_in(
                 "AQUIFERS",
                 "GROUNDWATER",
                 "GWF",
+                "SNOWPACKS",
             ]
             .contains(&name.as_str());
         if !known {
@@ -464,6 +465,7 @@ pub fn parse_inp_in(
                 "DRY_STEP",
                 "DRY_DAYS",
                 "IGNORE_GROUNDWATER",
+                "IGNORE_SNOWMELT",
             ]
             .contains(&k.as_str())
         {
@@ -1507,6 +1509,7 @@ ratings are supported",
             aquifers: rows("AQUIFERS", 1)?,
             groundwater: rows("GROUNDWATER", 1)?,
             gwf: rows("GWF", 1)?,
+            snowpacks: rows("SNOWPACKS", 1)?,
             opt: &opt_fn,
             read_file: &read_file,
         };

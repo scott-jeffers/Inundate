@@ -32,6 +32,7 @@ Modes:
     (rainfall and infiltration per hour, evaporation per day, runoff in flow units, including
     LID drain flow). Then one line per runoff continuity total from the report file, in
     ``# name value`` form (acre-feet or hectare-metres, as EPA SWMM prints them).
+    With ``--snow``, a ``snow_depth`` column (in or mm) after ``runoff``.
     With ``--gw``, three more columns ``gw_flow,gw_elev,soil_moist`` (groundwater flow to the
     node, water table elevation and upper zone moisture) and the groundwater continuity
     totals as ``# gw name value``.
@@ -148,7 +149,7 @@ def continuity(text, title):
             yield line.split("..")[0].strip(), line.split()[-2]
 
 
-def runoff(inp, out, gw=False):
+def runoff(inp, out, gw=False, snow=False):
     with tempfile.TemporaryDirectory() as tmp:
         rpt, bout = os.path.join(tmp, "m.rpt"), os.path.join(tmp, "m.out")
         solver.swmm_run(inp, rpt, bout)
@@ -166,6 +167,9 @@ def runoff(inp, out, gw=False):
                 w = csv.writer(f, lineterminator="\n")
                 attrs = [A.RAINFALL, A.EVAP_LOSS, A.INFIL_LOSS, A.RUNOFF_RATE]
                 head = ["t", "subcatchment", "rainfall", "evap", "infil", "runoff"]
+                if snow:
+                    attrs += [A.SNOW_DEPTH]
+                    head += ["snow_depth"]
                 if gw:
                     attrs += [A.GW_OUTFLOW_RATE, A.GW_TABLE_ELEV, A.SOIL_MOISTURE]
                     head += ["gw_flow", "gw_elev", "soil_moist"]
@@ -192,6 +196,7 @@ def main():
     ap.add_argument("mode", choices=["latflow", "report", "storage", "runoff"])
     ap.add_argument("inp")
     ap.add_argument("out")
+    ap.add_argument("--snow", action="store_true", help="runoff: add a snow depth column")
     ap.add_argument("--gw", action="store_true", help="runoff: add groundwater columns and totals")
     ap.add_argument("--every", type=float, default=0.0, help="latflow, storage: keep steps starting on multiples of this many seconds")
     a = ap.parse_args()
@@ -202,7 +207,7 @@ def main():
     elif a.mode == "storage":
         storage(os.path.abspath(a.inp), a.out, a.every)
     elif a.mode == "runoff":
-        runoff(os.path.abspath(a.inp), a.out, a.gw)
+        runoff(os.path.abspath(a.inp), a.out, a.gw, a.snow)
     else:
         report(os.path.abspath(a.inp), a.out)
 

@@ -2,7 +2,7 @@
 
 Measured on main after PR 106 (`a857a26`), on a 4-core container. Instruction counts are from callgrind over the whole Drexel campus run (`crates/inundate-io/tests/swmm/drexel_campus.inp`, 30 h, 21,600 steps of 5 s).
 
-## Repeated work removed (this PR)
+## Repeated work removed (PR 107)
 
 None of these changes any result. The final state of the Drexel run (every level as its 64-bit pattern, `--save-state` at 108,000 s) is identical to main's, and so is the state after 60 steps from the Bellinge rising-limb snapshot (`e6_t22200.state`).
 
@@ -15,6 +15,16 @@ None of these changes any result. The final state of the Drexel run (every level
 Drexel: 48.94 G → 47.43 G instructions (−3.1 %).
 
 Beds that the step passes to `solve_with_beds` are only a lower bound on each volume's bottom (the solve's volumes can differ from the network's), so they are not used for the datum. A first version used them, and Drexel stopped at 42,905 s with an unconverged solve.
+
+## Second round (PR 108), also bit-identical
+
+| change | where it came from |
+|---|---|
+| An isolated volume's level (`solve_scalar`) is found by Newton steps from the upper end of its bracket, each kept strictly inside the bracket and followed by a test of the neighbouring level, with bisection as the fallback. The answer is unchanged: the lowest representable level whose volume reaches the target, which is what bisection to adjacent levels returned (about 55 volume evaluations). | Drexel's dry manholes with inflow, Exton's unconnected cells |
+| Each Newton step's diagonal, right-hand side and correction are refilled in place, not allocated | every plain and inner Newton step |
+| `circle_half_area(d)`: a circle's area at half depth without its `asin`, equal bit for bit to `circle_area(d, d/2)` (test `circle_half_area_is_bit_identical`, 25,000 diameters) | conduit volumes above half full |
+
+Drexel: 47.43 G → 46.68 G instructions (−1.6 %). Exton, 30 s from `carry4800.state`: 24.50 G → 24.35 G (−0.6 %). The checks are the same as above: the Drexel final state, three Bellinge snapshots after 60 steps (dry, rising and peak), and an Exton 300 s window (`--final-state`) are each identical to main's.
 
 ## Not adopted
 

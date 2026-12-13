@@ -670,6 +670,10 @@ fn solve_known_beds<V: std::borrow::Borrow<VolumeFn>>(
     let mut mag = vec![0.0; n];
     let mut r = vec![0.0; n];
     let mut ratio = vec![0.0; n];
+    // Each Newton step's diagonal, right-hand side and correction, refilled in place.
+    let mut d = vec![0.0; n];
+    let mut rhs = vec![0.0; n];
+    let mut delta = vec![0.0; n];
 
     // Step 2a: from a warm start, plain Newton on V itself, which converges quadratically from
     // a good start. It has no monotonicity guarantee (a kink can make it cycle), so it stops as
@@ -718,19 +722,19 @@ fn solve_known_beds<V: std::borrow::Borrow<VolumeFn>>(
             }
             best = worst;
             // V's right derivative, as in the inner iteration's slope at a kink.
-            let d: Vec<f64> = (0..n)
-                .map(|i| {
-                    if connected[i] {
-                        let y = x[i] + SLOPE_PROBE * (1.0 + x[i].abs());
-                        (p_slope(i, y) - q_slope(i, y)).max(0.0)
-                    } else {
-                        1.0 // decoupled identity row; its residual is zero
-                    }
-                })
-                .collect();
+            for (i, di) in d.iter_mut().enumerate() {
+                *di = if connected[i] {
+                    let y = x[i] + SLOPE_PROBE * (1.0 + x[i].abs());
+                    (p_slope(i, y) - q_slope(i, y)).max(0.0)
+                } else {
+                    1.0 // decoupled identity row; its residual is zero
+                };
+            }
             m.set_diagonal(&t, &diag_pos, &d);
-            let rhs: Vec<f64> = r.iter().map(|v| -v).collect();
-            let mut delta = vec![0.0; n];
+            for (h, v) in rhs.iter_mut().zip(&r) {
+                *h = -v;
+            }
+            delta.fill(0.0);
             let cg = linear_solve(&m, &rhs, &mut delta, opts.cg);
             stats.linear_solves += 1;
             stats.cg_iterations += cg.iterations;
@@ -816,23 +820,23 @@ fn solve_known_beds<V: std::borrow::Borrow<VolumeFn>>(
                 restore(eta, &x, datum);
                 return Err(SolveError::NotConverged(stats));
             }
-            let d: Vec<f64> = (0..n)
-                .map(|i| {
-                    if connected[i] {
-                        // The slope just above the iterate: the right derivative of P at a
-                        // kink. Any subgradient keeps the step at or above the solution
-                        // (convexity), and the right one keeps a cell that has just reached
-                        // its bed from getting a zero diagonal, which made Newton cycle on
-                        // near-dry cells (spec 5.2.1).
-                        (p_slope(i, x[i] + SLOPE_PROBE * (1.0 + x[i].abs())) - qm[i]).max(0.0)
-                    } else {
-                        1.0 // decoupled identity row; its residual is zero
-                    }
-                })
-                .collect();
+            for (i, di) in d.iter_mut().enumerate() {
+                *di = if connected[i] {
+                    // The slope just above the iterate: the right derivative of P at a
+                    // kink. Any subgradient keeps the step at or above the solution
+                    // (convexity), and the right one keeps a cell that has just reached
+                    // its bed from getting a zero diagonal, which made Newton cycle on
+                    // near-dry cells (spec 5.2.1).
+                    (p_slope(i, x[i] + SLOPE_PROBE * (1.0 + x[i].abs())) - qm[i]).max(0.0)
+                } else {
+                    1.0 // decoupled identity row; its residual is zero
+                };
+            }
             m.set_diagonal(&t, &diag_pos, &d);
-            let rhs: Vec<f64> = r.iter().map(|v| -v).collect();
-            let mut delta = vec![0.0; n];
+            for (h, v) in rhs.iter_mut().zip(&r) {
+                *h = -v;
+            }
+            delta.fill(0.0);
             let cg = linear_solve(&m, &rhs, &mut delta, opts.cg);
             stats.linear_solves += 1;
             stats.cg_iterations += cg.iterations;
@@ -915,16 +919,50 @@ fn solve_scalar(v: &VolumeFn, target: f64, eta0: f64, tol: f64) -> Option<f64> {
         }
     }
     let mut lo = lo0;
-    // Bisection to the last representable step: robust for any monotone V.
-    for _ in 0..200 {
+    // The bracket shrinks to two adjacent levels, `V(lo) < target ≤ V(hi)`, and the answer is
+    // `hi`: the lowest representable level that holds the target, whatever route finds it.
+    // Newton's step from `hi` (where `V ≥ target`), kept strictly inside the bracket, with its
+    // neighbouring level tested to close the bracket at once, gets there in a few volume
+    // evaluations; bisection, the fallback when Newton's step leaves the bracket, took about
+    // 55 (`docs/results/drexel-step-overheads.md`).
+    let mut v_hi = v.volume(hi);
+    for _ in 0..400 {
         let mid = 0.5 * (lo + hi);
         if mid <= lo || mid >= hi {
             break;
         }
-        if v.volume(mid) < target {
-            lo = mid
+        let slope = v.slope(hi);
+        let newton = hi - (v_hi - target) / slope;
+        let x = if slope > 0.0 && newton > lo && newton < hi {
+            newton
         } else {
-            hi = mid
+            mid
+        };
+        let vx = v.volume(x);
+        if vx < target {
+            lo = x;
+            let up = x.next_up();
+            if up < hi {
+                let v_up = v.volume(up);
+                if v_up >= target {
+                    hi = up;
+                    v_hi = v_up;
+                } else {
+                    lo = up;
+                }
+            }
+        } else {
+            hi = x;
+            v_hi = vx;
+            let down = x.next_down();
+            if down > lo {
+                if v.volume(down) < target {
+                    lo = down;
+                } else {
+                    hi = down;
+                    v_hi = v.volume(down);
+                }
+            }
         }
     }
     Some(hi)

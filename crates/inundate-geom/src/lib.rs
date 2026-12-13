@@ -492,7 +492,7 @@ impl Circular {
         if h <= half {
             self.length * circle_area(self.d, h)
         } else {
-            self.length * (circle_area(self.d, half) + self.d * (h - half))
+            self.length * (circle_half_area(self.d) + self.d * (h - half))
         }
     }
 
@@ -502,7 +502,7 @@ impl Circular {
         if h <= half {
             0.0
         } else {
-            let lin = circle_area(self.d, half) + self.d * (h - half);
+            let lin = circle_half_area(self.d) + self.d * (h - half);
             // Non-negative in exact arithmetic (the tangent line lies above the concave half).
             (self.length * (lin - circle_area(self.d, h))).max(0.0)
         }
@@ -517,7 +517,7 @@ impl Circular {
         if h <= half {
             (v, v, 0.0)
         } else {
-            let lin = circle_area(self.d, half) + self.d * (h - half);
+            let lin = circle_half_area(self.d) + self.d * (h - half);
             (v, self.length * lin, (self.length * (lin - a)).max(0.0))
         }
     }
@@ -936,6 +936,17 @@ fn adaptive_gauss8(f: &impl Fn(f64) -> f64, a: f64, b: f64, tol: f64, depth: u32
     }
 }
 
+/// `circle_area(d, d / 2)`, bit for bit, without its `asin`: at half depth `h / d = 1/2`
+/// exactly, `sin θ`'s factor `1 − 2 h / d` is zero, so the area is `d² θ / 8` with
+/// `θ = 4 asin √(1/2)`, the same `θ` `circle_area` computes. Conduit volumes take it on every
+/// evaluation above half full.
+#[must_use]
+pub fn circle_half_area(d: f64) -> f64 {
+    static THETA: std::sync::LazyLock<f64> =
+        std::sync::LazyLock::new(|| 4.0 * 0.5f64.sqrt().asin());
+    d * d * *THETA / 8.0
+}
+
 /// Area of a circular segment of depth `h` in a circle of diameter `d`, clamped to `[0, d]`.
 ///
 /// Uses `θ = 4 asin(√(h/d))` (equal to `2 acos(1 − 2h/d)`, but accurate for small `h`) and a
@@ -1047,6 +1058,20 @@ mod tests {
                 (s.mean_area(lo, hi) - adaptive).abs() <= 1e-13 * s.area(d),
                 "at {lo}"
             );
+        }
+    }
+
+    /// The half-full shortcut is `circle_area` at half depth, bit for bit.
+    #[test]
+    fn circle_half_area_is_bit_identical() {
+        let mut d = 1e-3;
+        while d < 20.0 {
+            assert_eq!(
+                circle_half_area(d).to_bits(),
+                circle_area(d, 0.5 * d).to_bits(),
+                "d = {d}"
+            );
+            d *= 1.000_37;
         }
     }
 

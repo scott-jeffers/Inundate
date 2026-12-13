@@ -185,3 +185,19 @@ fn td3200_pan_evaporation_is_epa_swmm() {
 fn dly_pan_evaporation_is_epa_swmm() {
     identical("climate_dly");
 }
+
+/// Ten gages reading rain files in every format EPA SWMM reads: its standard format as
+/// intensity, volume (mm) and cumulative depth, with two stations in one file and a start
+/// date; NCDC TD-3240/3260 space delimited (missing, blank and accumulation flags), comma
+/// delimited (a deleted period) and fixed width; NWS online retrieval with an hour-0 value;
+/// Canadian AES hourly and CMC 15 minute (a missing value). US units.
+#[test]
+fn rain_files_are_epa_swmm() {
+    identical("rain_files");
+}
+
+/// The same rain files in an SI project, where EPA SWMM converts their inches to millimetres.
+#[test]
+fn rain_files_in_si_are_epa_swmm() {
+    identical("rain_files_si");
+}

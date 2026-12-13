@@ -1,0 +1,86 @@
+[TITLE]
+Rain gages reading every rain file format
+
+[OPTIONS]
+FLOW_UNITS           CFS
+INFILTRATION         HORTON
+FLOW_ROUTING         DYNWAVE
+START_DATE           06/27/2025
+START_TIME           00:00:00
+REPORT_START_DATE    06/27/2025
+REPORT_START_TIME    00:00:00
+END_DATE             07/06/2025
+END_TIME             00:00:00
+DRY_DAYS             3
+REPORT_STEP          00:30:00
+WET_STEP             00:05:00
+DRY_STEP             01:00:00
+ROUTING_STEP         0:00:10
+
+[RAINGAGES]
+G1  INTENSITY   0:15  1.0  FILE  rain_std.dat        A1      IN  06/25/2025
+G2  VOLUME      0:15  1.0  FILE  rain_std.dat        B2      MM
+G3  CUMULATIVE  1:00  1.0  FILE  rain_cum.dat        C3      MM
+G4  VOLUME      1:00  1.0  FILE  rain_nws_space.dat  123456  IN
+G5  VOLUME      0:15  1.0  FILE  rain_nws_comma.dat  654321  IN
+G6  VOLUME      1:00  1.0  FILE  rain_nws_tape.dat   111222  IN
+G7  VOLUME      1:00  1.0  FILE  rain_nws_online.dat 999888  IN
+G8  VOLUME      1:00  1.0  FILE  rain_aes.dat        7654321 IN
+G9  VOLUME      0:15  1.0  FILE  rain_cmc.dat        7654322 IN
+G10 INTENSITY   0:15  1.0  FILE  rain_std.dat        A1      IN
+
+[SUBCATCHMENTS]
+S1  G1  J1  4.0   35  400  2.0  0
+S2  G2  J1  2.5   60  300  1.5  0
+S3  G3  J2  6.0   20  500  3.0  0
+S4  G4  J2  3.0   45  250  1.0  0
+S5  G5  J2  1.5   10  150  4.0  0
+S6  G6  O1  2.0   80  200  1.0  0
+S7  G7  J1  2.0   50  200  1.0  0
+S8  G8  J2  2.0   50  200  1.0  0
+S9  G9  J1  2.0   50  200  1.0  0
+S10 G10 J1  1.0   50  100  1.0  0
+
+[SUBAREAS]
+S1  0.012 0.15 0.06 0.20 25 OUTLET
+S2  0.015 0.20 0.08 0.25 10 OUTLET
+S3  0.013 0.10 0.05 0.15 0  OUTLET
+S4  0.011 0.25 0.07 0.30 50 OUTLET
+S5  0.014 0.18 0.09 0.22 20 OUTLET
+S6  0.012 0.15 0.06 0.20 30 OUTLET
+S7  0.012 0.15 0.06 0.20 30 OUTLET
+S8  0.012 0.15 0.06 0.20 30 OUTLET
+S9  0.012 0.15 0.06 0.20 30 OUTLET
+S10 0.012 0.15 0.06 0.20 30 OUTLET
+
+[INFILTRATION]
+S1  3.0  0.5  4.0  7  0
+S2  3.0  0.5  4.0  7  0
+S3  3.0  0.5  4.0  7  0
+S4  3.0  0.5  4.0  7  0
+S5  3.0  0.5  4.0  7  0
+S6  3.0  0.5  4.0  7  0
+S7  3.0  0.5  4.0  7  0
+S8  3.0  0.5  4.0  7  0
+S9  3.0  0.5  4.0  7  0
+S10  3.0  0.5  4.0  7  0
+
+[JUNCTIONS]
+J1   100.0  8.0  0  0  0
+J2   99.0   8.0  0  0  0
+
+[OUTFALLS]
+O1   95.0   FREE  NO
+
+[CONDUITS]
+C1   J1  J2  400  0.013  0  0  0  0
+C2   J2  O1  400  0.013  0  0  0  0
+
+[XSECTIONS]
+C1   CIRCULAR  2.0  0  0  0  1
+C2   CIRCULAR  2.5  0  0  0  1
+
+[REPORT]
+SUBCATCHMENTS ALL
+NODES ALL
+LINKS ALL

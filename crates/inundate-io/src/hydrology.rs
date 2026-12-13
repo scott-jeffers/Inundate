@@ -8,6 +8,7 @@ use inundate_hydrology::datetime::{DateTime, decode_time, get_double, str_to_dat
 use inundate_hydrology::gage::{Gage, RainType, Series};
 use inundate_hydrology::infil::{Infil, Method};
 use inundate_hydrology::lid::{DrainTo, LidProc, LidType, LidUnit};
+use inundate_hydrology::rain::{RainFileGage, RainRecord, read_rain_file};
 use inundate_hydrology::table::series_from_file;
 use inundate_hydrology::{Input, Outlet, RouteTo, Runoff, RunoffRecord, Subcatch, Units};
 use std::collections::HashMap;
@@ -211,15 +212,19 @@ pub(crate) fn run(
         }
     }
 
-    // [RAINGAGES]: Name Format Interval SCF TIMESERIES Series.
+    // [RAINGAGES]: Name Format Interval SCF TIMESERIES Series, or
+    // Name Format Interval SCF FILE File Station Units [Start].
     let mut gage_ix = HashMap::new();
     let mut gages = Vec::new();
+    let mut rain_files = RainFiles::default();
     for r in &s.gages {
         if r.len() < 5 {
             return Err(format!("[RAINGAGES] line needs 5 fields: {}", r.join(" ")));
         }
         if kw(&r[4], "FILE") {
-            return Err(format!("rain gage {}: rain files are not read yet", r[0]));
+            gage_ix.insert(r[0].clone(), gages.len());
+            gages.push(read_file_gage(r, &units, s, &mut rain_files, &mut series)?);
+            continue;
         }
         if !kw(&r[4], "TIMESERIES") || r.len() < 6 {
             return Err(format!(
@@ -844,4 +849,102 @@ pub(crate) fn evaporation_possible(evaporation: &Rows, adjustments: &Rows) -> bo
         .iter()
         .any(|r| kw(&r[0], "EVAP") && r[1..].iter().any(|v| get_double(v) != Some(0.0)));
     !zero || adjusted
+}
+
+/// The rain files read so far: each station's record, from the first gage that names it, and
+/// the file it came from (`rain.c`'s interface file, where `findGageInFile` takes the first
+/// header with the gage's station ID).
+#[derive(Default)]
+struct RainFiles {
+    stations: Vec<(String, String, RainRecord)>,
+}
+
+/// A rain gage reading a rain file (`gage_readParams`, `readGageFileFormat`), with its record
+/// read as `rain.c` reads it.
+fn read_file_gage(
+    r: &[String],
+    units: &Units,
+    s: &Sections<'_>,
+    files: &mut RainFiles,
+    series: &mut Vec<Series>,
+) -> Result<Gage, String> {
+    if r.len() < 8 {
+        return Err(format!(
+            "[RAINGAGES] FILE line needs 8 fields: {}",
+            r.join(" ")
+        ));
+    }
+    let rain_type = RainType::from_keyword(&r[1])
+        .ok_or_else(|| format!("rain gage {}: rain type {}", r[0], r[1]))?;
+    let interval = if let Some(h) = get_double(&r[2]) {
+        h * 3600.0
+    } else {
+        let t = str_to_time(&r[2]).ok_or_else(|| format!("rain gage {}: interval", r[0]))?;
+        (t * 86_400.0 + 0.5).floor()
+    };
+    if interval <= 0.0 {
+        return Err(format!("rain gage {}: interval must be positive", r[0]));
+    }
+    let scf = get_double(&r[3]).ok_or_else(|| format!("rain gage {}: SCF", r[0]))?;
+    let mm = if kw(&r[7], "IN") {
+        false
+    } else if kw(&r[7], "MM") {
+        true
+    } else {
+        return Err(format!("rain gage {}: units {}", r[0], r[7]));
+    };
+    let mut start = inundate_hydrology::datetime::NO_DATE;
+    if let Some(d) = r.get(8)
+        && !d.starts_with('*')
+    {
+        let d = str_to_date(d).ok_or_else(|| format!("rain gage {}: start date {d}", r[0]))?;
+        // EPA SWMM stores it through a float (`x[4] = (float) aDate`).
+        #[allow(clippy::cast_possible_truncation)]
+        {
+            start = f64::from(d as f32);
+        }
+    }
+    let (fname, station) = (&r[5], &r[6]);
+    // rainFileConflict: one station, two files.
+    if files
+        .stations
+        .iter()
+        .any(|(st, f, _)| st.eq_ignore_ascii_case(station) && !f.eq_ignore_ascii_case(fname))
+    {
+        return Err(format!(
+            "rain gage {}: station {station} is read from another file too",
+            r[0]
+        ));
+    }
+    if !files.stations.iter().any(|(st, _, _)| st == station) {
+        let text = (s.read_file)(fname).map_err(|e| format!("rain gage {}: {e}", r[0]))?;
+        #[allow(clippy::cast_possible_truncation)]
+        let g = RainFileGage {
+            rain_type,
+            interval: interval as i64,
+            station: station.clone(),
+            mm,
+            start,
+        };
+        let rec =
+            read_rain_file(fname, text, &g).map_err(|e| format!("rain gage {}: {e}", r[0]))?;
+        files.stations.push((station.clone(), fname.clone(), rec));
+    }
+    let rec = &files
+        .stations
+        .iter()
+        .find(|(st, _, _)| st == station)
+        .expect("read above")
+        .2;
+    series.push(Series {
+        x: rec.values.iter().map(|v| v.0).collect(),
+        y: rec.values.iter().map(|v| f64::from(v.1)).collect(),
+        ..Series::default()
+    });
+    let mut g = Gage::new(series.len() - 1, RainType::Volume, rec.interval, scf);
+    g.from_file = true;
+    if units.si {
+        g.units_factor = 25.40;
+    }
+    Ok(g)
 }

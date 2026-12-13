@@ -29,16 +29,19 @@ pub struct SymmetricCsr {
 /// sort. Values are added in the same order as `from_entries` adds them, so the matrix is
 /// identical, bit for bit.
 ///
-/// The last [`CSR_PATTERNS`] patterns are kept, most recent first: a time step can alternate
-/// between a few (with and without its free structures, spec 6.1), and with one kept every
-/// call sorted again.
+/// Up to [`CSR_PATTERNS`] patterns are kept, found by a hash of their positions and then
+/// compared in full: a time step alternates between a few (with and without its free
+/// structures, spec 6.1), and a solve over separate groups has one per group, more than a
+/// hundred on a wet surface (spec 5.2.1, step 4). When the limit is reached they are all
+/// dropped and found again as they recur.
 #[derive(Debug, Clone, Default)]
 pub struct CsrBuilder {
-    patterns: Vec<Pattern>,
+    patterns: std::collections::HashMap<u64, Vec<Pattern>>,
+    kept: usize,
 }
 
 /// Patterns a [`CsrBuilder`] keeps.
-pub const CSR_PATTERNS: usize = 4;
+pub const CSR_PATTERNS: usize = 2048;
 
 /// One sorted pattern of a [`CsrBuilder`].
 #[derive(Debug, Clone, Default)]
@@ -62,21 +65,32 @@ impl CsrBuilder {
     /// The matrix [`SymmetricCsr::from_entries`] builds from the same arguments, and with
     /// the same panics.
     pub fn build(&mut self, n: usize, entries: &[(usize, usize, f64)]) -> SymmetricCsr {
-        let hit = self.patterns.iter().position(|p| {
+        // A cheap multiplicative hash of the positions: a hit is confirmed in full below.
+        let mix =
+            |h: u64, x: usize| (h.rotate_left(5) ^ x as u64).wrapping_mul(0x517c_c1b7_2722_0a95);
+        let key = entries.iter().fold(mix(0, n), |h, e| mix(mix(h, e.0), e.1));
+        let same = |p: &Pattern| {
             p.n == n
                 && p.keys.len() == entries.len()
                 && p.keys.iter().zip(entries).all(|(k, e)| *k == (e.0, e.1))
-        });
-        match hit {
-            Some(k) => self.patterns[..=k].rotate_right(1),
-            None => {
-                if self.patterns.len() == CSR_PATTERNS {
-                    self.patterns.pop();
-                }
-                self.patterns.insert(0, Pattern::new(n, entries));
+        };
+        let found = self
+            .patterns
+            .get(&key)
+            .and_then(|b| b.iter().position(same));
+        let k = if let Some(k) = found {
+            k
+        } else {
+            if self.kept == CSR_PATTERNS {
+                self.patterns.clear();
+                self.kept = 0;
             }
-        }
-        let p = &self.patterns[0];
+            let bucket = self.patterns.entry(key).or_default();
+            bucket.push(Pattern::new(n, entries));
+            self.kept += 1;
+            bucket.len() - 1
+        };
+        let p = &self.patterns[&key][k];
         let mut expanded: Vec<f64> = Vec::with_capacity(2 * entries.len());
         for &(i, j, v) in entries {
             assert!(v.is_finite(), "non-finite entry at ({i}, {j})");

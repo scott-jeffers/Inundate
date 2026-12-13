@@ -1551,9 +1551,10 @@ struct CulvertPasses {
     /// Left inlet control in an earlier pass of the step, per conduit.
     left: Vec<bool>,
     /// Per link, a culvert's or depth pump's outflow over the step as hinges in its inlet's
-    /// level (`None` for other links): they depend only on the step, so the first pass builds
-    /// them and later passes reuse them.
-    hinges: Option<Vec<Option<VolumeFn>>>,
+    /// level (`None` for other links): they depend only on the step, so each is built the
+    /// first time a pass needs it (under inlet control, or a pump that runs) and reused by
+    /// later passes.
+    hinges: Option<Vec<std::cell::OnceCell<Option<VolumeFn>>>>,
 }
 
 /// A node's upwinded momentum flux `F = Σ Q_k |u_k|` over the conduits that feed it, and the
@@ -2248,9 +2249,12 @@ fn solve_links(
             _ => None,
         }
     };
-    let hinges: &[Option<VolumeFn>] = culverts.hinges.get_or_insert_with(|| {
-        (0..nl)
-            .map(|j| {
+    let hinge_cells = culverts
+        .hinges
+        .get_or_insert_with(|| (0..nl).map(|_| std::cell::OnceCell::new()).collect());
+    let hinge = |j: usize| -> Option<&VolumeFn> {
+        hinge_cells[j]
+            .get_or_init(|| {
                 if let Some((_, inlet, ic)) = culvert(j) {
                     return Some(VolumeFn::Hinges(ic.hinges(inlet, dt)));
                 }
@@ -2258,8 +2262,8 @@ fn solve_links(
                 (setting > 0.0)
                     .then(|| VolumeFn::Hinges(depth_pump_hinges(curve, inlet, dt * setting)))
             })
-            .collect()
-    });
+            .as_ref()
+    };
     // Whether a culvert stands full at both ends at these levels: EPA SWMM then applies no
     // inlet control (`dwflow.c`, `isFull`).
     let full_both = |j: usize, eta: &[f64]| {
@@ -2546,11 +2550,11 @@ fn solve_links(
             }
         }
 
-        for (j, h) in hinges.iter().enumerate() {
-            let Some(h) = h else { continue };
+        for j in 0..nl {
             if !matches!(regime[j], Regime::Exact) {
-                continue; // a culvert under its momentum equation
+                continue; // a culvert under its momentum equation, or not a culvert or pump
             }
+            let Some(h) = hinge(j) else { continue };
             // Pass B moves a pump's or culvert's water between volumes as a transfer; to a
             // fixed head it stays an outflow solved in every pass.
             if transfers.is_none() || vol_ends(j).is_none() {
@@ -2800,7 +2804,7 @@ fn solve_links(
                 sent[u] += moved;
                 carried[u] += dt * (q_law[j].abs() + q_new[j].abs());
                 slope[u] += th[j] * dt * (c[j] * th[j] * dt);
-                slope[u] += hinges[j].as_ref().map_or(0.0, VolumeFn::full_area);
+                slope[u] += hinge(j).map_or(0.0, VolumeFn::full_area);
             }
             for (j, moved, _) in &mut t {
                 let u = upstream(*j);

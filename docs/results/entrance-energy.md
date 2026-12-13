@@ -1,6 +1,6 @@
 # Entrance energy at conduit inlets
 
-Spec 3.1, *Entrance energy*. Design note: `docs/design/entrance-energy.md`. Follows `docs/results/steep-entrance.md` (PR 101).
+Spec 3.1, *Entrance energy*. **Off by default** (`--entrance` turns it on) until it is implicit: see *The cost* below. With it off, every result is PR 101's, bit for bit. Design note: `docs/design/entrance-energy.md`. Follows `docs/results/steep-entrance.md` (PR 101).
 
 Still water entering a conduit (from a pond, a storage unit, or a manhole fed from the surface or by a structure) loses its velocity head across the entrance. The conduit's upstream end now stands at the entrance depth `y_e`, whose specific energy for the flow is the node's depth, and the entrance passes at most the critical flow for that energy.
 
@@ -21,18 +21,18 @@ Every interior node is unchanged. The A1D-005 interior errors stay at or below 0
 
 ## Two pass-test bugs, found on Exton
 
-The first Exton run took 705 s against 321 s with `--no-entrance`, with 2.8 times the solves.
+The first Exton run took 705 s against 321 s with entrance off, with 2.8 times the solves.
 
 1. The pass test (spec 4.2) compared the pressure area at the new levels without the entrance's drop against the area used, which had it, so every step with an entrance re-solved to the limit. The drop is now part of the area weight, as the upwind weight is (the same class of bug as PR 97's). Test: a steady step of the steep pond takes no pressure re-solve; it fails without the fix.
 2. A conduit held at its entrance capacity has no pressure term, but its area was still tested. It is no longer.
 
 ## Gate (`SKIP_SLOW=1`, local)
 
-11 of 13 expected passes. A1D-002 (57.4 mm) and A1D-005 (59.5 mm) fail only at their inflow manholes, by the velocity head; every other node and pipe passes. A1D-001 passes because its reference leaves the inflow manhole unscored ("its depth depends on how an engine treats a chain's ends"), and because a conduit now reports the depth it uses: with the mean of its node depths its first pipe read 61 mm high. Benchmark1D2D change needed: leave the inflow manholes of A1D-002 and A1D-005 unscored, as A1D-001 does.
+Default (entrance off): 13 of 13. With the entrance on: 11 of 13. A1D-002 (57.4 mm) and A1D-005 (59.5 mm) fail only at their inflow manholes, by the velocity head; every other node and pipe passes. A1D-001 passes because its reference leaves the inflow manhole unscored ("its depth depends on how an engine treats a chain's ends"), and because a conduit now reports the depth it uses: with the mean of its node depths its first pipe read 61 mm high. Benchmark1D2D change needed: leave the inflow manholes of A1D-002 and A1D-005 unscored, as A1D-001 does.
 
 ## Exton_2D, 2 hours, against OpenSWMM 6
 
-| | PR 101 (= `--no-entrance`, bit-identical) | entrance |
+| | PR 101 (= entrance off, bit-identical) | entrance |
 |---|---|---|
 | node depth, mean \|diff\| over 1,782 nodes (m), 1 h / 1.5 h / 1 h 55 min | 0.053 / 0.034 / 0.036 | 0.058 / 0.036 / 0.036 |
 | coupled nodes (236), mean \|diff\| (m) | 0.055 / 0.049 / 0.119 | 0.060 / 0.050 / 0.119 |
@@ -48,7 +48,7 @@ OpenSWMM has no entrance energy, so its surface-fed manholes stand a velocity he
 
 The real network, scored against measured levels (14 sensors, first 4 h left out; `scripts/bellinge`).
 
-| sensor | EPA SWMM (compat deck) NSE / peak error | Inundate `--no-entrance` | Inundate, entrance |
+| sensor | EPA SWMM (compat deck) NSE / peak error | Inundate entrance off | Inundate, entrance |
 |---|---|---|---|
 | G71F04R L1 | 0.728 / −0.074 m | 0.793 / −0.063 | 0.794 / −0.063 |
 | G71F04R L2 | 0.685 / −0.193 | 0.781 / −0.182 | 0.782 / −0.182 |
@@ -71,7 +71,7 @@ The entrance costs 1.4× on Exton and 1.7× on Bellinge, after the two fixes abo
 
 | run | wall (s) | pressure re-solves | linear solves |
 |---|---|---|---|
-| `--no-entrance` | 245 | 39,598 | 7.81 M |
+| entrance off | 245 | 39,598 | 7.81 M |
 | entrance, capacity never applied | 351 | 43,935 | 8.58 M |
 | entrance, drops under 1 mm ignored | 372 | 50,860 | 8.41 M |
 | entrance | 419 | 66,919 | 10.90 M |

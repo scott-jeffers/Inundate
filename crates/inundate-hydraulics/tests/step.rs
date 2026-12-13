@@ -979,10 +979,11 @@ fn upwinded_conduit_advection_keeps_a_near_critical_chain_steady() {
     };
     let mut sources = vec![0.0; segments];
     sources[0] = q_in;
-    let run = |scheme| {
+    let run = |scheme, upwind_area| {
         let opts = StepOptions {
             conduit_advection: scheme,
             conduit_damping: false,
+            upwind_area,
             ..StepOptions::default()
         };
         let mut s = State {
@@ -1001,14 +1002,21 @@ fn upwinded_conduit_advection_keeps_a_near_critical_chain_steady() {
         }
         (lo / q_in, hi / q_in, s.eta[0] - z(0))
     };
-    let (lo, hi, y0) = run(ConduitAdvection::Upwind);
+    let (lo, hi, y0) = run(ConduitAdvection::Upwind, true);
     assert!(lo > 0.999 && hi < 1.001, "upwind: Q/Q_in from {lo} to {hi}");
     assert!(
         (y0 - yn).abs() < 1e-3,
         "upwind: upstream depth {y0} against normal {yn}"
     );
-    let (lo, hi, _) = run(ConduitAdvection::EndAreas);
+    // The Stage 1a centred form oscillates with the mean of the end depths as the flow area
+    // (spec 4.3). With the area upwinded above Froude 1/2 (spec 3.1) it is steady as well.
+    let (lo, hi, _) = run(ConduitAdvection::EndAreas, false);
     assert!(hi - lo > 0.1, "end areas: Q/Q_in from {lo} to {hi}");
+    let (lo, hi, _) = run(ConduitAdvection::EndAreas, true);
+    assert!(
+        lo > 0.999 && hi < 1.001,
+        "end areas, upwinded area: Q/Q_in from {lo} to {hi}"
+    );
 }
 
 /// Depth along a circular pipe of diameter `d` carrying `q` steadily, pressurized at its
@@ -1417,4 +1425,84 @@ fn a_rising_pipe_passes_nothing_below_its_lip() {
     }
     assert!(s.eta[1] <= 1e-12, "manhole filled to {} m", s.eta[1]);
     assert!((s.eta[0] - 1.0).abs() < 1e-12, "basin at {} m", s.eta[0]);
+}
+
+/// Exact case for upwinded conduit areas (spec 3.1): ten steep pipes (A1D-001's, at slope
+/// 0.05) carry a steady inflow, so the flow is uniform and supercritical and every junction
+/// stands at normal depth. With the mean of the end depths at every Froude number the chain
+/// never settles: its junction depths saw-tooth between about 0.01 m and 0.4 m.
+#[test]
+fn steep_chain_settles_at_normal_depth() {
+    let (d, n, len, slope, g) = (1.0, 0.013, 100.0, 0.05, 9.80665);
+    let section = Section::circular(d);
+    let drop = slope * len;
+    let inverts: Vec<f64> = (0..10).map(|i| 100.0 - drop * f64::from(i)).collect();
+    for qin in [0.15, 0.5] {
+        let yn = section_normal_depth(&section, n, slope, qin);
+        assert!(yn < critical_depth(&section, qin, g), "the chain is steep");
+        let conduits: Vec<Conduit> = (0..10)
+            .map(|i| Conduit {
+                from: End::Volume(i),
+                to: if i == 9 {
+                    End::Head(inverts[9] - drop - 1.0)
+                } else {
+                    End::Volume(i + 1)
+                },
+                section: section.clone(),
+                length: len,
+                n,
+                z_from: inverts[i],
+                z_to: inverts[i] - drop,
+                flap_gate: false,
+                closed: false,
+                inlet_control: None,
+            })
+            .collect();
+        let volumes: Vec<VolumeFn> = (0..10)
+            .map(|i| {
+                let mut att = vec![(inverts[i], d, len)];
+                if i > 0 {
+                    att.push((inverts[i], d, len));
+                }
+                junction(inverts[i], 1.167, &att)
+            })
+            .collect();
+        let net = Network {
+            volumes,
+            conduits,
+            structures: Vec::new(),
+            faces: Vec::new(),
+        };
+        let mut src = vec![0.0; 10];
+        src[0] = qin;
+        let mut s = State {
+            eta: inverts.clone(),
+            q: vec![0.0; 10],
+            face_area: Vec::new(),
+            conduit_area: Vec::new(),
+        };
+        let opts = StepOptions::default();
+        let mut swing = 0.0_f64;
+        for it in 0..20_000 {
+            let before = s.eta.clone();
+            step(&net, &mut s, &src, 1.0, &opts).expect("steps");
+            if it >= 19_900 {
+                for (a, b) in s.eta.iter().zip(&before) {
+                    swing = swing.max((a - b).abs());
+                }
+            }
+        }
+        assert!(swing < 1e-9, "Q {qin}: still moving by {swing} m per step");
+        for q in &s.q {
+            assert!((q - qin).abs() < 1e-9 * qin, "Q {qin}: link flow {q}");
+        }
+        // Every junction but the last two, which feel the free outfall, at normal depth.
+        for i in 0..8 {
+            let depth = s.eta[i] - inverts[i];
+            assert!(
+                (depth - yn).abs() < 1e-5 * d,
+                "Q {qin}: node {i} depth {depth} vs {yn}"
+            );
+        }
+    }
 }

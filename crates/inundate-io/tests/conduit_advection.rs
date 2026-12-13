@@ -8,17 +8,21 @@ use inundate_io::inp::{parse_inp, simulate_inp};
 /// no flow and twice the flow (`docs/results/conduit-full-advection.md`).
 /// - With full advection, the default, every conduit carries the inflow after the first hour.
 /// - With EPA SWMM's partial damping, advection is off at Froude 1 and above, leaving the
-///   local inertial equation, which is unstable there: the flows swing by more than the
-///   inflow itself.
+///   local inertial equation, which is unstable there with conduit areas at the mean of the end
+///   depths: the flows swing by more than the inflow itself.
+/// - With the areas weighted upstream at those Froude numbers (spec 3.1, the default), the
+///   local inertial equation is steady there too: the chain is governed from upstream, as
+///   supercritical flow is (`docs/results/steep-conduits.md`).
 #[test]
 fn full_advection_keeps_a_supercritical_chain_steady() {
     let q_in = 0.27;
-    let swing = |damped: bool| -> f64 {
+    let swing = |damped: bool, upwind_area: bool| -> f64 {
         let mut im =
             parse_inp(include_str!("decks/supercritical_chain.inp"), None).expect("parses");
         assert!(im.swmm_damping, "the deck asks for PARTIAL");
         assert!(!im.options.conduit_damping, "the core engine does not damp");
         im.options.conduit_damping = damped;
+        im.options.upwind_area = upwind_area;
         let mut state = im.model.initial_state();
         let (csv, sum) = simulate_inp(&mut im, &mut state, 4.0, 0.9).expect("runs");
         assert!(sum.mass_error < 1e-6, "{sum:?}");
@@ -33,14 +37,19 @@ fn full_advection_keeps_a_supercritical_chain_steady() {
         }
         (hi - lo) / q_in
     };
-    let full = swing(false);
+    let full = swing(false, true);
     assert!(
         full < 1e-3,
         "full advection: flows swing by {full} of the inflow"
     );
-    let damped = swing(true);
+    let damped = swing(true, false);
     assert!(
         damped > 1.0,
-        "partial damping: flows swing by {damped} of the inflow"
+        "partial damping, mean areas: flows swing by {damped} of the inflow"
+    );
+    let damped = swing(true, true);
+    assert!(
+        damped < 1e-3,
+        "partial damping, upwind areas: flows swing by {damped} of the inflow"
     );
 }

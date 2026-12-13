@@ -9,7 +9,9 @@ use inundate_io::inp::{Span, parse_inp, simulate_inp_span};
 /// its outlet pipe counted as dry in the next step and drained it at twice the flow in the step
 /// after, and the lagged friction then kept it nearly empty
 /// (`docs/results/drexel-empty-manholes.md`). It must now stand within 0.001 ft of the fine-step
-/// depths. (It still sits empty for the first 7 hours.)
+/// depths. With that fixed it still sat empty for the first 6 to 7 hours, until the limiter
+/// counted the water arriving through pipes and a dry upstream end took the upstream area (spec
+/// 3.1, 4.2): it must now hold the fine-step depths at 2 h and 3 h too.
 #[test]
 fn steep_shallow_manholes_hold_water_at_five_second_steps() {
     let deck = include_str!("swmm/drexel_campus.inp");
@@ -29,7 +31,12 @@ fn steep_shallow_manholes_hold_water_at_five_second_steps() {
             .map(|f| f[3].parse().expect("h"))
             .expect("MH064 is reported")
     };
-    for (t, fine) in [(36_000.0, 0.063_54), (39_600.0, 0.083_33)] {
+    for (t, fine) in [
+        (7_200.0, 0.035_65),
+        (10_800.0, 0.038_57),
+        (36_000.0, 0.063_54),
+        (39_600.0, 0.083_33),
+    ] {
         let h = depth(t);
         assert!(
             (h - fine).abs() < 0.001,

@@ -1377,6 +1377,9 @@ pub enum FaceAdvection {
 /// (2019) threshold.
 pub const SD_FILM_DEPTH: f64 = 1e-8;
 
+/// Most sweeps of the explicit-outflow limiter's inflow count in a step (spec 4.2).
+const MAX_LIMITER_SWEEPS: usize = 64;
+
 /// A 2D face's velocity at time `n` (spec 4.3): its discharge over the area of the step that
 /// produced it, or over `area` (the current one) before the first step.
 fn face_velocity(state: &State, nf0: usize, k: usize, area: f64) -> f64 {
@@ -2657,12 +2660,48 @@ fn solve_links(
                 _ => {}
             }
         }
-        let factor: Vec<f64> = (0..nv)
+        let mut factor: Vec<f64> = (0..nv)
             .map(|i| {
                 let avail = vol_n[i] + dt * sources[i].max(0.0);
                 if out[i] > avail { avail / out[i] } else { 1.0 }
             })
             .collect();
+        // Water arriving through links in the step counts as available too (spec 4.2), each
+        // inflow scaled by the factor of the volume it leaves: the largest factors that satisfy
+        // every volume at once, by Jacobi iteration down from the factors above, which they can
+        // only raise. Without it a manhole fed only by a pipe and drained each step could pass
+        // none of its outflow's carried momentum, and stayed empty for hours on Drexel. If the
+        // iteration does not settle exactly, the factors above stand.
+        if factor.iter().any(|&f| f < 1.0) {
+            let mut f = vec![1.0; nv];
+            let mut inflow = vec![0.0; nv];
+            for _ in 0..MAX_LIMITER_SWEEPS {
+                inflow.fill(0.0);
+                for (j, &(from, to)) in live.iter().map(|&j| (j, &ends[j])) {
+                    let e = outflow_of(j, &big_g, &q_old);
+                    match (from, to) {
+                        (End::Volume(a), End::Volume(bb)) if e > 0.0 => inflow[bb] += f[a] * e,
+                        (End::Volume(a), End::Volume(bb)) if e < 0.0 => inflow[a] -= f[bb] * e,
+                        (End::Head(_), End::Volume(bb)) if e > 0.0 => inflow[bb] += e,
+                        (End::Volume(a), End::Head(_)) if e < 0.0 => inflow[a] -= e,
+                        _ => {}
+                    }
+                }
+                let mut settled = true;
+                for i in 0..nv {
+                    let avail = vol_n[i] + dt * sources[i].max(0.0) + inflow[i];
+                    let next = if out[i] > avail { avail / out[i] } else { 1.0 };
+                    if next != f[i] {
+                        settled = false;
+                        f[i] = next;
+                    }
+                }
+                if settled {
+                    factor = f;
+                    break;
+                }
+            }
+        }
         let mut limited = 0;
         for (j, &(from, to)) in live.iter().map(|&j| (j, &ends[j])) {
             let e = outflow_of(j, &big_g, &q_old);
@@ -3238,7 +3277,10 @@ fn conduit_depth(
     }
     let a_up = k.section.area(up);
     if a_up <= 0.0 {
-        return (h, 1.0);
+        // Water arriving at a dry upstream end is infinitely supercritical there: the limit of
+        // the weight is 0, so the pressure area is the dry end's, zero (spec 3.1). The flow area
+        // and friction keep the mean depth.
+        return (h, 0.0);
     }
     // The arriving water's speed, at most the conduit's own at its upstream end.
     let u = u_in.min(q.abs() / a_up);

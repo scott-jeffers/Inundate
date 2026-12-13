@@ -33,7 +33,7 @@ The rules work only together. In the experiments, run with full Newton friction 
 | main | 0.037 ft | 0.46 ft | 213,613 | 3.99 s |
 | this change | **0.0052 ft** | 0.40 ft | **90,176** | **3.62 s** |
 
-The errors are each method against its own 0.1 s run. Most of what is left at 5 s is the empty state, which this change shortens but does not remove: MH064 sits empty until between 6 h and 7 h, then follows the 0.1 s run to 10⁻⁴ ft (0.0471 against 0.0471 ft at 7 h, 0.0636 against 0.0635 at 10 h). Main never left it before the storm peak at 12 h. The test `steep_shallow_manholes_hold_water_at_five_second_steps` (inundate-io) checks MH064 at 10 h and 11 h. The full Newton friction below left the empty state at about 4 h. Removing it entirely is the next step. Main's 0.1 s run and this change's differ by p99 0.005 ft. They differ most at the storm peak (max 0.45 ft at MH018, 42,900 s), where neither 0.5 s nor 0.1 s has converged: the 0.5 s run is 0.56 ft from the 0.1 s run there. Both sit equally far from EPA SWMM's 0.5 s run (p99 0.084 against 0.085 ft): that difference is the methods', not the step's.
+The errors are each method against its own 0.1 s run. Most of what is left at 5 s is the empty state, which this change shortens but does not remove: MH064 sits empty until between 6 h and 7 h, then follows the 0.1 s run to 10⁻⁴ ft (0.0471 against 0.0471 ft at 7 h, 0.0636 against 0.0635 at 10 h). Main never left it before the storm peak at 12 h. The test `steep_shallow_manholes_hold_water_at_five_second_steps` (inundate-io) checks MH064 at 10 h and 11 h. The full Newton friction below left the empty state at about 4 h. Removing it entirely is the follow-up below. Main's 0.1 s run and this change's differ by p99 0.005 ft. They differ most at the storm peak (max 0.45 ft at MH018, 42,900 s), where neither 0.5 s nor 0.1 s has converged: the 0.5 s run is 0.56 ft from the 0.1 s run there. Both sit equally far from EPA SWMM's 0.5 s run (p99 0.084 against 0.085 ft): that difference is the methods', not the step's.
 
 **Longer steps** (`--beyond-routing-step --dt-max S`; opt-in, spec 4.4):
 
@@ -54,9 +54,44 @@ At 20 s and 30 s steps this change is more accurate in p99 than main at 5 s, in 
 |---|---|---|
 | Quick gate | 13/13 | 13/13. EXTRAN volume 5.31 → 5.30, A12-012 discharged volume error −0.00115 → −0.00112; the rest are unchanged to rounding |
 | Bellinge E3, linear solves | 8,213,716 | 4,338,017 (−47 %) |
-| Bellinge E3, 13 sensors | | NSE, RMSE and peak error within 0.012 of main. The largest change is G71F05R_inlet's NSE, −2.416 → −2.403. A 1-ulp control perturbation moved E3's solves by 7.4 % (`circle-asin.md`), so these are within its noise |
+| Bellinge E3, 13 sensors | | NSE, RMSE and peak error within 0.012 of main. The largest change is G71F05R_inlet's NSE, −2.416 → −2.403. The means over the sensors are unchanged (NSE 0.356 → 0.358, RMSE 0.518, mean \|peak error\| 0.618). *Corrected:* this note first called these changes within the noise of the 1-ulp control perturbation (`circle-asin.md`). That control moved the scores by at most 0.004, so they are small real changes, not noise |
 | Bellinge E3, outflow | 22,398.2 m³ | 22,435.9 m³ (+0.17 %) |
 | Exton_2D 2 h, linear solves | 5,206,687 | 4,725,810 (−9 %) |
 | Exton_2D vs OpenSWMM, node depth mean \|diff\| at 1 h / 1.5 h / 1 h 55 | 0.053 / 0.034 / 0.036 m | 0.053 / 0.034 / 0.035 m |
 
 `cargo test --workspace --release` passes with no existing test changed, and the new Drexel test fails on main (MH064 at 0.005 ft against 0.064 ft). `lake_at_rest_over_an_island` is why only volumes the step emptied are reset: its island cells start below their beds and keep those levels.
+
+## Follow-up: the first hours (spec 3.1, 4.2)
+
+Above, MH064 still sat empty for the first 6 to 7 hours. A trace at 1 h 40 min showed:
+
+- At the start of each step the manhole was empty. The limiter counts only a volume's own water and sources, so it scaled C064's carried momentum to zero.
+- C064's whole flow was then its implicit part. The manhole's dry end took no upstream weight (`ρ = 1`), so the pipe kept the mean area from the water at its lower end (MH072). That conductance drained more than arrived, and the solve's level for MH064 fell 0.41 m below its bed.
+
+Two changes, neither enough alone:
+
+- **The limiter counts water arriving through links** (spec 4.2). Each inflow is scaled by its source's factor, at the largest factors that satisfy every volume (Jacobi sweeps down from 1, at most 64; otherwise the old factors stand).
+- **A dry upstream end with water arriving has weight `ρ = 0`** (spec 3.1), the limit of the Froude weighting as the end dries. Its pressure area, and so its conductance, is zero; the conduit carries its time-n momentum, held to the water that arrives.
+
+With only the second, the 5 s p99 is 0.032 ft. With only the first, it is 0.037 ft. MH064 now follows the 0.1 s run from the first hour: 0.0190 against 0.0189 ft at 1 h, and 0.0357 against 0.0356 ft at 2 h.
+
+| Drexel (error against this method's 0.1 s run) | p99 | max | linear solves | wall |
+|---|---|---|---|---|
+| main before PR 110, 5 s | 0.037 ft | 0.46 ft | 213,613 | 3.99 s |
+| PR 110, 5 s | 0.0052 ft | 0.40 ft | 90,176 | 3.54 s |
+| this change, 5 s | **0.0023 ft** | 0.40 ft | 90,654 | 3.60 s |
+| this change, 10 s | 0.0055 ft | 0.56 ft | 47,469 | |
+| this change, 20 s | 0.0098 ft | 0.56 ft | 28,777 | 1.10 s |
+| this change, 30 s | 0.013 ft | 0.56 ft | 25,497 | 0.87 s |
+
+Wall times are medians of 3 at 5 s, and single runs otherwise. The 10 s steps (opt-in `--beyond-routing-step`) are now about as accurate as PR 110's 5 s steps, and 20 s steps are more accurate than main's 5 s steps before PR 110 by a factor of 3.8 in p99. The largest errors are all at the storm peak (MH085, 42,900 s), where the 0.1 s reference has not converged either.
+
+| Other models | PR 110 | this change |
+|---|---|---|
+| Quick gate | 13/13 | 13/13. A12-012's surface-empty error is 0.00039 → 0.00037 and its discharged-volume error is −0.00112 → −0.00110. EXTRAN's volume is 5.30 → 5.31, as before PR 110 |
+| Bellinge E3, linear solves | 4,338,017 | 3,695,726 (−15 %; −55 % against before PR 110) |
+| Bellinge E3, sensors against before PR 110 | | Means unchanged (NSE 0.356 → 0.354, RMSE 0.518, mean \|peak error\| 0.618). The largest change is G71F05R_inlet's NSE, −2.416 → −2.437. The control moves scores by at most 0.004 |
+| Bellinge E3, outflow | 22,435.9 m³ | 22,412.3 m³ (22,398.2 before PR 110) |
+| Exton_2D 2 h, linear solves | 4,725,810 | 4,525,970 (−4 %). Agreement with OpenSWMM is unchanged to 0.001 m |
+
+`cargo test --workspace --release` passes with no test changed. The Drexel test now also checks MH064 at 2 h and 3 h, which fail with PR 110 alone.

@@ -64,6 +64,14 @@ fn random_network(rng: &mut Rng, n: usize) -> Network {
     }
 }
 
+/// The engine with the entrance energy on (spec 3.1; off by default until it is implicit).
+fn entrance() -> StepOptions {
+    StepOptions {
+        entrance_energy: true,
+        ..StepOptions::default()
+    }
+}
+
 #[test]
 fn still_water_stays_still() {
     let mut rng = Rng::new(31);
@@ -442,7 +450,7 @@ fn a1d001_normal_depth_by_time_stepping() {
         let mut steps = 0;
         loop {
             let before = s.eta.clone();
-            step(&net, &mut s, &src, 10.0, &StepOptions::default()).expect("steps");
+            step(&net, &mut s, &src, 10.0, &entrance()).expect("steps");
             steps += 1;
             let change = s
                 .eta
@@ -453,10 +461,16 @@ fn a1d001_normal_depth_by_time_stepping() {
                 break;
             }
         }
+        // The inflow manhole holds still water, which loses its velocity head entering the
+        // first pipe (spec 3.1, entrance energy): it stands at the normal-flow energy
+        // `y_n + u_n² / 2g`. Benchmark1D2D leaves that node unscored for this reason.
+        let un = qin / circle_area(d, yn);
+        let en = yn + un * un / (2.0 * 9.80665);
         for (i, (x, z)) in s.eta.iter().zip(&inverts).enumerate() {
+            let exact = if i == 0 { en } else { yn };
             assert!(
-                (x - z - yn).abs() < 1e-6,
-                "Q {qin}: node {i} depth {} vs {yn}",
+                (x - z - exact).abs() < 1e-6,
+                "Q {qin}: node {i} depth {} vs {exact}",
                 x - z
             );
         }
@@ -523,7 +537,7 @@ fn a1d002_surcharged_grade_line_by_time_stepping() {
     };
     for _ in 0..20_000 {
         let before = s.eta.clone();
-        step(&net, &mut s, &src, 5.0, &StepOptions::default()).expect("steps");
+        step(&net, &mut s, &src, 5.0, &entrance()).expect("steps");
         let change = s
             .eta
             .iter()
@@ -533,13 +547,13 @@ fn a1d002_surcharged_grade_line_by_time_stepping() {
             break;
         }
     }
+    // The inflow manhole holds still water, which loses the full pipe's velocity head entering
+    // it (spec 3.1, entrance energy): S0 stands that much above the pipe's head there.
+    let u = qin / circle_area(d, d);
     for i in 0..5 {
         let depth = s.eta[i] - inverts[i];
-        assert!(
-            (depth - reference[i]).abs() < 1e-7,
-            "S{i}: {depth} vs {}",
-            reference[i]
-        );
+        let exact = reference[i] + if i == 0 { u * u / (2.0 * 9.80665) } else { 0.0 };
+        assert!((depth - exact).abs() < 1e-7, "S{i}: {depth} vs {exact}");
     }
     for q in &s.q {
         assert!((q - qin).abs() < 1e-9, "flow {q}");
@@ -621,6 +635,7 @@ fn a1d005_backwater_through_manholes() {
     ] {
         let opts = StepOptions {
             conduit_advection: advection,
+            entrance_energy: true,
             ..StepOptions::default()
         };
         let mut s = State {
@@ -641,8 +656,21 @@ fn a1d005_backwater_through_manholes() {
                 break;
             }
         }
+        // Under upwind advection the inflow manhole holds still water, which loses its
+        // velocity head entering M0's pipe (spec 3.1, entrance energy): it stands at the
+        // energy `y + u² / 2g` of the profile's first depth. Benchmark1D2D's reference is the
+        // pipe's depth there, which the end-area form, with no entrance, takes for the node.
+        let exact = |i: usize| {
+            let y = reference[i];
+            if i == 0 && advection == ConduitAdvection::Upwind {
+                let u = qin / circle_area(d, y);
+                y + u * u / (2.0 * 9.80665)
+            } else {
+                y
+            }
+        };
         let worst = (0..20).fold(0.0_f64, |m, i| {
-            m.max((s.eta[i] - inverts[i] - reference[i]).abs())
+            m.max((s.eta[i] - inverts[i] - exact(i)).abs())
         });
         assert!(
             worst < bound,
@@ -749,8 +777,12 @@ fn normal_flow_limit_caps_a_steep_pipe_at_its_upstream_normal_flow() {
             face_area: Vec::new(),
             conduit_area: Vec::new(),
         };
+        // The rule as `--swmm5` runs it, where EPA SWMM's conduit has no entrance energy
+        // (spec 8): a still tank above a steep pipe would otherwise hold it at the
+        // entrance's critical flow, below this normal flow (spec 3.1).
         let opts = StepOptions {
             normal_flow_limit: rule,
+            entrance_energy: false,
             ..StepOptions::default()
         };
         step(&net, &mut s, &[0.0, 0.0], 0.1, &opts).expect("step");
@@ -969,7 +1001,8 @@ fn swmm_courant_limit_uses_swmm_mid_area() {
 /// segments, carrying a steady 122 cfs to a free outfall (held at critical depth), from
 /// normal depth everywhere. The flow is subcritical (Froude 0.85 at normal depth), and its
 /// steady state is normal depth upstream with a drawdown to critical depth at the outfall.
-/// - Upwinded node fluxes reach that steady state, at normal depth upstream.
+/// - Upwinded node fluxes reach that steady state, at normal depth upstream, with the inflow
+///   node at the normal-flow energy.
 /// - The Stage 1a end-area form, a centred difference along the chain, without damping
 ///   (`INERTIAL_DAMPING NONE`, as in EXTRAN), does not: the flow oscillates
 ///   (`docs/results/stage1b-conduit-upwind.md`).
@@ -1034,6 +1067,7 @@ fn upwinded_conduit_advection_keeps_a_near_critical_chain_steady() {
             conduit_advection: scheme,
             conduit_damping: false,
             upwind_area,
+            entrance_energy: true,
             ..StepOptions::default()
         };
         let mut s = State {
@@ -1054,9 +1088,13 @@ fn upwinded_conduit_advection_keeps_a_near_critical_chain_steady() {
     };
     let (lo, hi, y0) = run(ConduitAdvection::Upwind, true);
     assert!(lo > 0.999 && hi < 1.001, "upwind: Q/Q_in from {lo} to {hi}");
+    // The inflow node's shaft holds still water, which loses its velocity head entering the
+    // channel (spec 3.1, entrance energy): it stands at the normal-flow energy.
+    let un = q_in / section.area(yn);
+    let en = yn + un * un / (2.0 * 9.80665);
     assert!(
-        (y0 - yn).abs() < 1e-3,
-        "upwind: upstream depth {y0} against normal {yn}"
+        (y0 - en).abs() < 1e-3,
+        "upwind: upstream depth {y0} against normal-flow energy {en}"
     );
     // The Stage 1a centred form oscillates with the mean of the end depths as the flow area
     // (spec 4.3). With the area upwinded above Froude 1/2 (spec 3.1) it is steady as well.
@@ -1163,12 +1201,19 @@ fn surcharged_reach_meets_a_free_surface_profile() {
     // on to 1400: at call 1325 the nested Newton iteration used to stall at the edge of its
     // tolerance in the pressurized reach (spec 5.2.1, the inner fraction).
     for _ in 0..1400 {
-        advance(&net, &mut s, &src, 50.0, 5.0, 0.9, &StepOptions::default()).expect("advances");
+        advance(&net, &mut s, &src, 50.0, 5.0, 0.9, &entrance()).expect("advances");
     }
     let (mut free, mut full) = (0.0_f64, 0.0_f64);
     for i in 0..nseg {
         let x = total - len * i as f64;
-        let err = (s.eta[i] - inverts[i] - mixed_flow_depth(d, n, s0, qin, head, x)).abs();
+        let mut exact = mixed_flow_depth(d, n, s0, qin, head, x);
+        // The inlet manhole holds still water, which loses its velocity head entering the
+        // first pipe (spec 3.1, entrance energy): it stands at the profile's energy there.
+        if i == 0 {
+            let u = qin / circle_area(d, exact);
+            exact += u * u / (2.0 * 9.80665);
+        }
+        let err = (s.eta[i] - inverts[i] - exact).abs();
         if s.eta[i] - inverts[i] > d {
             full = full.max(err);
         } else {
@@ -1177,6 +1222,7 @@ fn surcharged_reach_meets_a_free_surface_profile() {
     }
     // Measured 0.82 mm on the free surface (worst at the inlet; first order in the segment
     // length: 2.93 mm at 100 m, 1.32 mm at 50 m) and 0.0005 mm in the pressurized reach.
+    // With the inlet's entrance energy the inlet is 0.71 mm from its energy, still the worst.
     assert!(
         free < 0.9e-3,
         "free-surface depth error {:.3} mm",
@@ -1479,7 +1525,8 @@ fn a_rising_pipe_passes_nothing_below_its_lip() {
 
 /// Exact case for upwinded conduit areas (spec 3.1): ten steep pipes (A1D-001's, at slope
 /// 0.05) carry a steady inflow, so the flow is uniform and supercritical and every junction
-/// stands at normal depth. With the mean of the end depths at every Froude number the chain
+/// after the first stands at normal depth; the first, fed still water, stands at the critical
+/// entrance energy (spec 3.1). With the mean of the end depths at every Froude number the chain
 /// never settles: its junction depths saw-tooth between about 0.01 m and 0.4 m.
 #[test]
 fn steep_chain_settles_at_normal_depth() {
@@ -1531,7 +1578,18 @@ fn steep_chain_settles_at_normal_depth() {
             face_area: Vec::new(),
             conduit_area: Vec::new(),
         };
-        let opts = StepOptions::default();
+        // The flow check below is of the scheme, not of the solver: at the default level
+        // tolerance (1e-12 m over a junction's 100 m² of pipe surface, 1e-10 m³ a step) the
+        // chain can settle with the last link 1.5e-9 short of the inflow. A tighter solve
+        // takes that out.
+        let opts = StepOptions {
+            newton: inundate_hydraulics::newton::NewtonOptions {
+                atol_level: 1e-14,
+                ..Default::default()
+            },
+            entrance_energy: true,
+            ..StepOptions::default()
+        };
         let mut swing = 0.0_f64;
         for it in 0..20_000 {
             let before = s.eta.clone();
@@ -1546,12 +1604,16 @@ fn steep_chain_settles_at_normal_depth() {
         for q in &s.q {
             assert!((q - qin).abs() < 1e-9 * qin, "Q {qin}: link flow {q}");
         }
-        // Every junction but the last two, which feel the free outfall, at normal depth.
+        // The inflow junction, where the water arrives still, at the critical entrance energy
+        // (spec 3.1, entrance energy); every junction after it but the last two, which feel
+        // the free outfall, at normal depth.
+        let ec = critical_entrance_level(&section, qin, g);
         for i in 0..8 {
             let depth = s.eta[i] - inverts[i];
+            let exact = if i == 0 { ec } else { yn };
             assert!(
-                (depth - yn).abs() < 1e-5 * d,
-                "Q {qin}: node {i} depth {depth} vs {yn}"
+                (depth - exact).abs() < 1e-5 * d,
+                "Q {qin}: node {i} depth {depth} vs {exact}"
             );
         }
     }
@@ -1583,17 +1645,17 @@ fn critical_entrance_level(section: &Section, q: f64, g: f64) -> f64 {
     0.5 * (lo + hi)
 }
 
-/// A still pond, fed at a steady rate, drains by a steep pipe to a free outfall (spec 3.1).
+/// A still pond, fed at a steady rate, drains by a steep pipe to a free outfall (spec 3.1),
+/// with the entrance energy switched off.
 /// - The water arrives at the pipe still, so the pipe keeps the mean of its end depths: the
 ///   pond stands where it did before the upstream weighting (`docs/results/steep-entrance.md`).
 ///   Weighting by the pipe's own speed held it near the pipe's normal depth, 61 to 65 % below
 ///   the exact level.
-/// - The exact level, with no entrance loss, is the energy `E` at which critical flow equals the
-///   inflow (found by bisection, independently of the solver). The pond stands 25 to 31 % below
-///   it; that entrance control is not yet built, so the exact check is
-///   `reservoir_into_a_steep_pipe_reaches_critical_entrance_energy`, ignored.
+/// - Without the entrance it stands 25 to 31 % below the exact level, the critical entrance
+///   energy; `reservoir_into_a_steep_pipe_reaches_critical_entrance_energy` checks that level
+///   with the entrance on.
 #[test]
-fn a_still_pond_above_a_steep_pipe_keeps_the_mean() {
+fn without_an_entrance_a_still_pond_keeps_the_mean() {
     let (d, n, len, drop, g) = (1.0, 0.013, 100.0, 5.0, 9.80665);
     let section = Section::circular(d);
     for qin in [0.1, 0.3, 0.6] {
@@ -1622,6 +1684,7 @@ fn a_still_pond_above_a_steep_pipe_keeps_the_mean() {
             };
             let opts = StepOptions {
                 upwind_area: on,
+                entrance_energy: false,
                 ..StepOptions::default()
             };
             let mut s = State {
@@ -1647,11 +1710,12 @@ fn a_still_pond_above_a_steep_pipe_keeps_the_mean() {
     }
 }
 
-/// The exact pond level of `a_still_pond_above_a_steep_pipe_keeps_the_mean`, with no entrance
-/// loss: the critical entrance energy. Not reached yet (25 to 31 % low): the entrance control is
-/// the next step (`docs/results/steep-entrance.md`).
+/// The pond of `without_an_entrance_a_still_pond_keeps_the_mean` with the entrance energy
+/// (spec 3.1): the still water reaches the pipe at critical depth, so the pond stands at the
+/// energy `E` whose critical flow is the inflow, found independently of the solver. Measured
+/// within 1e-10 m; the pipe's own speed at the entrance sets its weighting, so the conduit
+/// stands at critical depth there and the entrance capacity binds.
 #[test]
-#[ignore = "entrance control not yet built: the pond stands 25 to 31 % low"]
 fn reservoir_into_a_steep_pipe_reaches_critical_entrance_energy() {
     let (d, n, len, drop, g) = (1.0, 0.013, 100.0, 5.0, 9.80665);
     let section = Section::circular(d);
@@ -1681,10 +1745,65 @@ fn reservoir_into_a_steep_pipe_reaches_critical_entrance_energy() {
             conduit_area: Vec::new(),
         };
         for _ in 0..20_000 {
-            step(&net, &mut s, &[qin], 1.0, &StepOptions::default()).expect("steps");
+            step(&net, &mut s, &[qin], 1.0, &entrance()).expect("steps");
         }
+        // The pass test takes the entrance's drop as the step does: a steady step is one pass
+        // (it re-solved every step, to the limit, when it did not).
+        let r = step(&net, &mut s, &[qin], 1.0, &entrance()).expect("steps");
+        assert_eq!(r.pressure_resolves, 0, "Q {qin}");
         assert!(
             (s.eta[0] - exact).abs() < 1e-4 * d,
+            "Q {qin}: {} vs {exact}",
+            s.eta[0]
+        );
+    }
+}
+
+/// A still pond, fed at a steady rate, drains by a mild pipe (A1D-001's, slope 0.002) to an
+/// outfall held at normal depth (spec 3.1, entrance energy). The pipe runs uniform at normal
+/// depth `y_n`, and the still water loses its velocity head entering it: the pond stands at
+/// `y_n + u_n² / 2g`.
+#[test]
+fn reservoir_into_a_mild_pipe_reaches_normal_flow_energy() {
+    let (d, n, len, slope, g) = (1.0, 0.013, 100.0, 0.002, 9.80665);
+    let section = Section::circular(d);
+    for qin in [0.15, 0.5, 1.0] {
+        let yn = normal_depth(qin, d, n, slope);
+        let un = qin / circle_area(d, yn);
+        let exact = yn + un * un / (2.0 * g);
+        let net = Network {
+            volumes: vec![VolumeFn::Prismatic(Prismatic::new(0.0, 20.0))],
+            conduits: vec![Conduit {
+                from: End::Volume(0),
+                to: End::Head(-slope * len + yn),
+                section: section.clone(),
+                length: len,
+                n,
+                z_from: 0.0,
+                z_to: -slope * len,
+                flap_gate: false,
+                closed: false,
+                inlet_control: None,
+            }],
+            structures: Vec::new(),
+            faces: Vec::new(),
+        };
+        let mut s = State {
+            eta: vec![0.0],
+            q: vec![0.0],
+            face_area: Vec::new(),
+            conduit_area: Vec::new(),
+        };
+        for _ in 0..20_000 {
+            step(&net, &mut s, &[qin], 1.0, &entrance()).expect("steps");
+        }
+        assert!(
+            (s.q[0] - qin).abs() < 1e-9 * qin,
+            "Q {qin}: flow {}",
+            s.q[0]
+        );
+        assert!(
+            (s.eta[0] - exact).abs() < 1e-6,
             "Q {qin}: {} vs {exact}",
             s.eta[0]
         );

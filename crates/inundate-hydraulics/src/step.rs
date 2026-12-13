@@ -1187,6 +1187,13 @@ pub struct StepOptions {
     /// the Froude number rises from 1/2 to 1 (spec 3.1). On by default; off restores the mean
     /// of the end depths at every Froude number, for comparison.
     pub upwind_area: bool,
+    /// Water accelerating into a conduit from a slower node loses its velocity head at the
+    /// entrance (Bernoulli), and the entrance passes no more than critical flow for the node's
+    /// energy (spec 3.1, entrance energy). Applies with the full momentum equation and upwinded
+    /// conduit advection. Off by default: decided once per step from time-`n` levels, it costs
+    /// 1.4 to 1.7 times the wall time on real networks (`docs/results/entrance-energy.md`) until
+    /// it is made implicit.
+    pub entrance_energy: bool,
     /// Least weight of the new flow in each structure's volume transfer over a step: 1/2 is
     /// trapezoidal (EPA SWMM averages old and new flows), 1 fully implicit. Each structure
     /// raises it to `1 − 1/z` when stiff (spec 6.1).
@@ -1224,6 +1231,53 @@ pub enum ConduitAdvection {
     Upwind,
 }
 
+/// The node momentum fluxes (spec 4.3) and conduit entrances (spec 3.1) at time `n`, both
+/// empty unless conduits advect by upwind node fluxes with full momentum. An entrance's drop
+/// lowers its conduit's upstream end, so the fluxes are computed again with the drops, as the
+/// conduit loop and [`stable_dt`] both see them.
+fn node_flux_and_entrances(
+    net: &Network,
+    state: &State,
+    opts: &StepOptions,
+    a_crit: &mut [Option<f64>],
+) -> (Vec<Option<NodeFlux>>, Vec<Option<Entrance>>) {
+    if opts.conduit_advection != ConduitAdvection::Upwind
+        || opts.momentum != Momentum::Full
+        || opts.swmm_momentum
+    {
+        return (Vec::new(), Vec::new());
+    }
+    let (nv, g) = (net.volumes.len(), opts.g);
+    let first = conduit_node_flux(net, state, nv, g, a_crit, &[]);
+    if !opts.entrance_energy {
+        return (first, Vec::new());
+    }
+    let level = |e: End| match e {
+        End::Volume(i) => state.eta[i],
+        End::Head(h) => h,
+    };
+    let entrances: Vec<Option<Entrance>> = net
+        .conduits
+        .iter()
+        .enumerate()
+        .map(|(j, k)| {
+            let depths = (level(k.from) - k.z_from, level(k.to) - k.z_to);
+            entrance_state(k, state.q[j], depths, &first, g)
+        })
+        .collect();
+    if entrances.iter().all(Option::is_none) {
+        return (first, entrances);
+    }
+    let drops: Vec<f64> = entrances
+        .iter()
+        .map(|e| e.map_or(0.0, |e| e.drop))
+        .collect();
+    (
+        conduit_node_flux(net, state, nv, g, a_crit, &drops),
+        entrances,
+    )
+}
+
 /// The area at critical depth of conduit `j` for its time-`n` flow `q`, computed once per step
 /// and kept in `cache`: the conduit loop and [`conduit_node_flux`] both need it for the same
 /// `q`, and the bisection in [`critical_depth`] is the costliest part of a conduit's update.
@@ -1241,6 +1295,7 @@ fn conduit_node_flux(
     nv: usize,
     g: f64,
     a_crit: &mut [Option<f64>],
+    drops: &[f64],
 ) -> Vec<Option<NodeFlux>> {
     let level = |e: End| match e {
         End::Volume(i) => state.eta[i],
@@ -1248,12 +1303,16 @@ fn conduit_node_flux(
     };
     let (mut q_in, mut q_out, mut qu_in) = (vec![0.0; nv], vec![0.0; nv], vec![0.0; nv]);
     for (j, k) in net.conduits.iter().enumerate() {
-        let h = 0.5 * ((level(k.from) - k.z_from).max(0.0) + (level(k.to) - k.z_to).max(0.0));
+        let q = state.q[j];
+        // An entrance's drop lowers the conduit's upstream end (spec 3.1, entrance energy).
+        let drop = drops.get(j).copied().unwrap_or(0.0);
+        let (df, dt_) = if q > 0.0 { (drop, 0.0) } else { (0.0, drop) };
+        let h = 0.5
+            * ((level(k.from) - k.z_from - df).max(0.0) + (level(k.to) - k.z_to - dt_).max(0.0));
         let a = k.section.area(h);
         if a <= 0.0 || h < SD_FILM_DEPTH {
             continue;
         }
-        let q = state.q[j];
         // A conduit passes its flow at no less than critical depth, as at its ends below.
         let a = if q != 0.0 {
             a.max(critical_area(a_crit, j, &k.section, q, g))
@@ -1342,6 +1401,7 @@ impl Default for StepOptions {
             momentum: Momentum::Full,
             conduit_damping: false,
             upwind_area: true,
+            entrance_energy: false,
             conduit_advection: ConduitAdvection::Upwind,
             structure_theta: 0.5,
             g: STANDARD_GRAVITY,
@@ -1545,6 +1605,8 @@ fn friction_rate(g: f64, n: f64, u: f64, r: f64) -> f64 {
 struct TimeN {
     a_crit: Vec<Option<f64>>,
     node_flux: Option<Vec<Option<NodeFlux>>>,
+    /// Each conduit's entrance at time n (spec 3.1, entrance energy); empty when off.
+    entrances: Vec<Option<Entrance>>,
     /// Each volume's water at time n, `V_i(η_i^n)`: the limiter, the right-hand side, the
     /// mass account and the face cross-sections all read it, in every pass and re-solve.
     volume: Vec<f64>,
@@ -1766,16 +1828,9 @@ fn step_once(
         time_n.a_crit = vec![None; nc];
     }
     if time_n.node_flux.is_none() {
-        time_n.node_flux = Some(
-            if opts.conduit_advection == ConduitAdvection::Upwind
-                && opts.momentum == Momentum::Full
-                && !opts.swmm_momentum
-            {
-                conduit_node_flux(net, state, nv, g, &mut time_n.a_crit)
-            } else {
-                Vec::new()
-            },
-        );
+        let (flux, entrances) = node_flux_and_entrances(net, state, opts, &mut time_n.a_crit);
+        time_n.node_flux = Some(flux);
+        time_n.entrances = entrances;
     }
     if time_n.volume.len() != nv {
         time_n.volume = (0..nv)
@@ -1838,7 +1893,17 @@ fn step_once(
                 continue;
             }
             q_old[j] = q;
-            let u_in = arrival_speed(&approach, k, q);
+            // Entrance energy (spec 3.1): the depth at the conduit's entrance, a velocity head
+            // below its node's level where the water accelerates into it.
+            let entrance = time_n.entrances.get(j).copied().flatten();
+            let (h_from, h_to) = match entrance {
+                Some(en) if q > 0.0 => (h_from - en.drop, h_to),
+                Some(en) => (h_from, h_to - en.drop),
+                None => (h_from, h_to),
+            };
+            // Past an entrance the water moves at the conduit's own speed there, `Q / A(y_e)`.
+            let u_in = arrival_speed(&approach, k, q)
+                .map(|u| if entrance.is_some() { f64::INFINITY } else { u });
             let (h, rho) = conduit_depth(k, q, h_from, h_to, g, u_in);
             let area = k.section.area(h);
             let r = area / k.section.perimeter(h);
@@ -1866,11 +1931,14 @@ fn step_once(
                     };
                     (at(k.from) - k.z_from, at(k.to) - k.z_to)
                 }
-                None => (h_from, h_to),
+                None => (eta_f - k.z_from, eta_t - k.z_to),
             };
+            // The node depths, with the entrance's drop in the weight, so that the pass test
+            // (`pressure_areas_moved`) takes the drop the same way.
             let weight = AreaWeight {
                 rho,
                 forward: q >= 0.0,
+                drop: entrance.map_or(0.0, |en| en.drop),
             };
             let area_p = weight.pressure_area(k, p_from, p_to);
             pressure_area[j] = Some((area_p, weight));
@@ -1911,6 +1979,9 @@ fn step_once(
                                 / area.max(critical_area(a_crit_cache, j, &k.section, q, g));
                             let own = q.abs() * u_own;
                             let flux = |e: End, feeds: bool| match (e, feeds) {
+                                // Water accelerated at the entrance (`entrance`) carries
+                                // the conduit's own flux in.
+                                (End::Volume(_), false) if entrance.is_some() => own,
                                 (End::Volume(i), false) => node_flux[i]
                                     .map_or(own, |n| n.flux * (q.abs() / n.q_out).min(1.0)),
                                 _ => own,
@@ -1922,8 +1993,30 @@ fn step_once(
                     }
                 }
             }
-            big_g[j] =
-                (q - adv - g * dt * (1.0 - theta) * area_p / k.length * (eta_t - eta_f)) / denom;
+            // The entrance's velocity head, as a lower level at the upstream end.
+            let drop_term = entrance.map_or(0.0, |en| {
+                let sign = if q > 0.0 { 1.0 } else { -1.0 };
+                sign * g * dt * area_p / k.length * en.drop
+            });
+            big_g[j] = (q
+                - adv
+                - drop_term
+                - g * dt * (1.0 - theta) * area_p / k.length * (eta_t - eta_f))
+                / denom;
+            // An entrance passes no more than critical flow for its node's energy: where the
+            // flow at time-n levels would exceed it, the tangent of `Q_c` at the upstream level.
+            if let Some(en) = entrance {
+                let q_dyn = big_g[j] - theta * dt * c[j] * (eta_t - eta_f);
+                if q_dyn * q > 0.0 && q_dyn.abs() > en.q_cap {
+                    let sign = q_dyn.signum();
+                    th[j] = 1.0;
+                    // Q = ±Q_c(E) + dQ_c/dE (η_up^{n+1} − η_up^n), in the symmetric form.
+                    big_g[j] = sign * en.q_cap - en.dq_cap * (eta_f - eta_t);
+                    c[j] = en.dq_cap / dt;
+                    // No pressure term: the pass test has no area to refresh.
+                    pressure_area[j] = None;
+                }
+            }
         }
         if let (Some(rule), true, None) =
             (opts.normal_flow_limit, swmm_subcritical, &k.inlet_control)
@@ -3109,6 +3202,93 @@ fn conduit_depth(
     (up + (h - up) * rho, rho)
 }
 
+/// A conduit's entrance at time `n` (spec 3.1, entrance energy): how far its entrance depth
+/// lies below its node's level, and the critical flow `Q_c(E)` for the node's energy `E` with
+/// its slope `dQ_c/dE`.
+#[derive(Clone, Copy, Debug)]
+struct Entrance {
+    drop: f64,
+    q_cap: f64,
+    dq_cap: f64,
+}
+
+/// The entrance of conduit `k` at flow `q` and end depths `depths`, where water arriving at its
+/// upstream node slower than it leaves accelerates into it; `None` where it does not (no flow,
+/// a fixed head or a culvert upstream, water arriving at least as fast, or a dry node). The node's energy is its depth above the conduit's invert plus the
+/// velocity head of the water arriving, `u = F / Q_out` from the node's momentum flux (spec
+/// 4.3). The entrance depth `y_e` has that energy for `q` on the subcritical branch,
+/// `y_e + q² / (2 g A(y_e)²) = E`; below the critical energy there is none, and the entrance
+/// stands at critical depth.
+fn entrance_state(
+    k: &Conduit,
+    q: f64,
+    depths: (f64, f64),
+    node_flux: &[Option<NodeFlux>],
+    g: f64,
+) -> Option<Entrance> {
+    if q == 0.0 || k.inlet_control.is_some() {
+        return None;
+    }
+    let (up, h_up) = if q > 0.0 {
+        (k.from, depths.0)
+    } else {
+        (k.to, depths.1)
+    };
+    let End::Volume(i) = up else {
+        return None;
+    };
+    if h_up <= 0.0 {
+        return None;
+    }
+    let qa = q.abs();
+    let a_up = k.section.area(h_up);
+    if a_up <= 0.0 {
+        return None;
+    }
+    // Only still water: a node that conduits feed passes their momentum flux on (spec 4.3),
+    // which carries a gradual acceleration; still water arrives with none.
+    if node_flux[i].is_some() {
+        return None;
+    }
+    let u_arr = 0.0;
+    // The conduit's own speed at its upstream end, over no less than its critical area, as the
+    // node fluxes take it (spec 4.3): supercritical water arriving at a supercritical end is not
+    // accelerated.
+    let a_c = k.section.area(critical_depth(&k.section, qa, g));
+    if u_arr >= qa / a_up.max(a_c) {
+        return None;
+    }
+    let e = h_up + u_arr * u_arr / (2.0 * g);
+    // At or above full depth the velocity head is still lost, at the full area (areas are full
+    // above the crown), so the drop is continuous through it.
+    let (q_cap, dq_cap) = crate::section::entrance_capacity(&k.section, e, g)?;
+    let energy = |y: f64| {
+        let a = k.section.area(y);
+        y + qa * qa / (2.0 * g * a * a)
+    };
+    let yc = critical_depth(&k.section, qa, g).min(e);
+    let y_e = if energy(yc) >= e {
+        yc
+    } else {
+        // Specific energy rises with depth above critical: bisect on [y_c, E].
+        let (mut lo, mut hi) = (yc, e);
+        for _ in 0..60 {
+            let mid = 0.5 * (lo + hi);
+            if energy(mid) < e {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        0.5 * (lo + hi)
+    };
+    Some(Entrance {
+        drop: (h_up - y_e).max(0.0),
+        q_cap,
+        dq_cap,
+    })
+}
+
 /// The speed of the water arriving at the upstream end of conduit `k` for flow `q`
 /// (`conduit_depth`): `None` when the weighting is off (`approach` empty), zero at a fixed head.
 fn arrival_speed(approach: &[f64], k: &Conduit, q: f64) -> Option<f64> {
@@ -3167,17 +3347,25 @@ fn approach_speeds(net: &Network, state: &State) -> Vec<f64> {
 type PressureAreas = Vec<Option<(f64, AreaWeight)>>;
 
 /// How a conduit's pressure area is weighted over a step: `rho` on the mean of its end areas and
-/// `1 − rho` on its upstream end's, upstream by the direction of its time-`n` flow (spec 3.1).
-/// Fixed from time `n`, so every pass of a step weights the same way.
+/// `1 − rho` on its upstream end's, upstream by the direction of its time-`n` flow (spec 3.1),
+/// with the upstream end lowered by its entrance's `drop`. Fixed from time `n`, so every pass
+/// of a step weights the same way.
 #[derive(Clone, Copy, Debug)]
 struct AreaWeight {
     rho: f64,
     forward: bool,
+    drop: f64,
 }
 
 impl AreaWeight {
-    /// The pressure area at end depths `h_from` and `h_to` (negative depths count as dry).
+    /// The pressure area at its nodes' depths `h_from` and `h_to` above the conduit's ends
+    /// (negative depths count as dry).
     fn pressure_area(self, k: &Conduit, h_from: f64, h_to: f64) -> f64 {
+        let (h_from, h_to) = if self.forward {
+            (h_from - self.drop, h_to)
+        } else {
+            (h_from, h_to - self.drop)
+        };
         let (hf, ht) = (h_from.max(0.0), h_to.max(0.0));
         let mean = k.section.mean_area(hf, ht);
         if self.rho >= 1.0 {
@@ -3186,6 +3374,47 @@ impl AreaWeight {
         let up = k.section.area(if self.forward { hf } else { ht });
         up + (mean - up) * self.rho
     }
+}
+
+/// Each conduit's depth at time `n` as its update takes it (spec 3.1): its end depths, the
+/// upstream end lowered by an entrance's drop, weighted toward the upstream end by the Froude
+/// number of the water arriving. The depth its flow area, friction and Courant limit use, and
+/// the depth a conduit reports. Not EPA SWMM 5's under [`StepOptions::swmm_momentum`].
+#[must_use]
+pub fn conduit_depths(net: &Network, state: &State, opts: &StepOptions) -> Vec<f64> {
+    let level = |e: End| match e {
+        End::Volume(i) => state.eta[i],
+        End::Head(h) => h,
+    };
+    let approach = if opts.upwind_area && !opts.swmm_momentum {
+        approach_speeds(net, state)
+    } else {
+        Vec::new()
+    };
+    let entrances = if opts.entrance_energy {
+        node_flux_and_entrances(net, state, opts, &mut vec![None; net.conduits.len()]).1
+    } else {
+        Vec::new()
+    };
+    net.conduits
+        .iter()
+        .enumerate()
+        .map(|(j, k)| {
+            let q = state.q[j];
+            let (h_from, h_to) = (level(k.from) - k.z_from, level(k.to) - k.z_to);
+            // As in `step`: an entrance lowers the conduit's upstream end, and past it the
+            // water moves at the conduit's own speed.
+            let entrance = entrances.get(j).copied().flatten();
+            let (h_from, h_to) = match entrance {
+                Some(en) if q > 0.0 => (h_from - en.drop, h_to),
+                Some(en) => (h_from, h_to - en.drop),
+                None => (h_from, h_to),
+            };
+            let u_in = arrival_speed(&approach, k, q)
+                .map(|u| if entrance.is_some() { f64::INFINITY } else { u });
+            conduit_depth(k, q, h_from, h_to, opts.g, u_in).0
+        })
+        .collect()
 }
 
 /// The largest step that keeps every wet link's advective Courant number `|u| Δt / L` at most
@@ -3217,10 +3446,10 @@ pub fn stable_dt(net: &Network, state: &State, opts: &StepOptions, courant: f64)
     if opts.momentum == Momentum::LocalInertial {
         return dt;
     }
-    let approach = if opts.upwind_area && !opts.swmm_momentum {
-        approach_speeds(net, state)
-    } else {
+    let depths = if opts.swmm_momentum {
         Vec::new()
+    } else {
+        conduit_depths(net, state, opts)
     };
     for (j, k) in net.conduits.iter().enumerate() {
         if opts.swmm_momentum {
@@ -3235,9 +3464,7 @@ pub fn stable_dt(net: &Network, state: &State, opts: &StepOptions, courant: f64)
             }
             continue;
         }
-        let (h_from, h_to) = (level(k.from) - k.z_from, level(k.to) - k.z_to);
-        let u_in = arrival_speed(&approach, k, state.q[j]);
-        let (h, _) = conduit_depth(k, state.q[j], h_from, h_to, opts.g, u_in);
+        let h = depths[j];
         let area = k.section.area(h);
         // As in `step`: a film carries no advection and sets no limit (spec 4.4).
         if h >= SD_FILM_DEPTH && area > 0.0 && state.q[j] != 0.0 {

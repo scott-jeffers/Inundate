@@ -1,6 +1,6 @@
-# Proposal: entrance energy at conduit inlets (not yet adopted)
+# Proposal: entrance energy at conduit inlets (adopted in part)
 
-Status: **proposal for the owner's review**. Nothing here is implemented; SPEC.md is unchanged until it is adopted.
+Status: **adopted for still water** (SPEC 3.1, *Entrance energy*; measurements in `docs/results/entrance-energy.md`). The proposal below took the energy from every node's arrival speed. The prototype did that and oscillated near critical, with a spurious drop one node downstream; the adopted rule applies the entrance only where no conduit flows into the node, so the arriving speed is zero. The rest of this note is the proposal as written.
 
 ## Problem
 

@@ -1736,6 +1736,10 @@ fn reservoir_into_a_steep_pipe_reaches_critical_entrance_energy() {
         for _ in 0..20_000 {
             step(&net, &mut s, &[qin], 1.0, &StepOptions::default()).expect("steps");
         }
+        // The pass test takes the entrance's drop as the step does: a steady step is one pass
+        // (it re-solved every step, to the limit, when it did not).
+        let r = step(&net, &mut s, &[qin], 1.0, &StepOptions::default()).expect("steps");
+        assert_eq!(r.pressure_resolves, 0, "Q {qin}");
         assert!(
             (s.eta[0] - exact).abs() < 1e-4 * d,
             "Q {qin}: {} vs {exact}",

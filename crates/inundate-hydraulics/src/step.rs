@@ -1927,19 +1927,16 @@ fn step_once(
                         End::Volume(i) => l[i],
                         End::Head(hh) => hh,
                     };
-                    let drop = entrance.map_or(0.0, |en| en.drop);
-                    let (pf, pt) = (at(k.from) - k.z_from, at(k.to) - k.z_to);
-                    if q > 0.0 {
-                        (pf - drop, pt)
-                    } else {
-                        (pf, pt - drop)
-                    }
+                    (at(k.from) - k.z_from, at(k.to) - k.z_to)
                 }
-                None => (h_from, h_to),
+                None => (eta_f - k.z_from, eta_t - k.z_to),
             };
+            // The node depths, with the entrance's drop in the weight, so that the pass test
+            // (`pressure_areas_moved`) takes the drop the same way.
             let weight = AreaWeight {
                 rho,
                 forward: q >= 0.0,
+                drop: entrance.map_or(0.0, |en| en.drop),
             };
             let area_p = weight.pressure_area(k, p_from, p_to);
             pressure_area[j] = Some((area_p, weight));
@@ -2014,6 +2011,8 @@ fn step_once(
                     // Q = ±Q_c(E) + dQ_c/dE (η_up^{n+1} − η_up^n), in the symmetric form.
                     big_g[j] = sign * en.q_cap - en.dq_cap * (eta_f - eta_t);
                     c[j] = en.dq_cap / dt;
+                    // No pressure term: the pass test has no area to refresh.
+                    pressure_area[j] = None;
                 }
             }
         }
@@ -3346,17 +3345,25 @@ fn approach_speeds(net: &Network, state: &State) -> Vec<f64> {
 type PressureAreas = Vec<Option<(f64, AreaWeight)>>;
 
 /// How a conduit's pressure area is weighted over a step: `rho` on the mean of its end areas and
-/// `1 − rho` on its upstream end's, upstream by the direction of its time-`n` flow (spec 3.1).
-/// Fixed from time `n`, so every pass of a step weights the same way.
+/// `1 − rho` on its upstream end's, upstream by the direction of its time-`n` flow (spec 3.1),
+/// with the upstream end lowered by its entrance's `drop`. Fixed from time `n`, so every pass
+/// of a step weights the same way.
 #[derive(Clone, Copy, Debug)]
 struct AreaWeight {
     rho: f64,
     forward: bool,
+    drop: f64,
 }
 
 impl AreaWeight {
-    /// The pressure area at end depths `h_from` and `h_to` (negative depths count as dry).
+    /// The pressure area at its nodes' depths `h_from` and `h_to` above the conduit's ends
+    /// (negative depths count as dry).
     fn pressure_area(self, k: &Conduit, h_from: f64, h_to: f64) -> f64 {
+        let (h_from, h_to) = if self.forward {
+            (h_from - self.drop, h_to)
+        } else {
+            (h_from, h_to - self.drop)
+        };
         let (hf, ht) = (h_from.max(0.0), h_to.max(0.0));
         let mean = k.section.mean_area(hf, ht);
         if self.rho >= 1.0 {

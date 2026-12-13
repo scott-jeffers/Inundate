@@ -1659,7 +1659,13 @@ pub fn step(
     opts: &StepOptions,
 ) -> Result<StepReport, SolveError> {
     if opts.swmm_momentum || net.conduits.is_empty() {
-        return step_once(
+        let mut time_n = TimeN::default();
+        let eta_n = if opts.swmm_momentum {
+            Vec::new()
+        } else {
+            state.eta.clone()
+        };
+        let rep = step_once(
             net,
             state,
             sources,
@@ -1667,10 +1673,14 @@ pub fn step(
             opts,
             None,
             None,
-            &mut TimeN::default(),
+            &mut time_n,
             &mut CulvertPasses::default(),
         )
-        .map(|(r, _)| r);
+        .map(|(r, _)| r)?;
+        if !opts.swmm_momentum {
+            settle_empty(&mut state.eta, &eta_n, &time_n.bed);
+        }
+        return Ok(rep);
     }
     let start = state.clone();
     // What every pass computes from the time-n state alone, computed in the first.
@@ -1726,7 +1736,22 @@ pub fn step(
         };
         used = a;
     }
+    settle_empty(&mut state.eta, &start.eta, &time_n.bed);
     Ok(rep)
+}
+
+/// Sets each volume that the step emptied, from a level at or above its bed to one below it, to
+/// its bed (spec 5.2). A volume holds nothing at or below its bed, so its water and the mass
+/// balance are unchanged. The solve's level below the bed only balances an outflow larger than
+/// the water there; carried into the next step it stood for water far below a conduit's lip, and
+/// the conduit draining the volume counted as dry (spec 3.1). A level already below the bed at
+/// time n (a dry start) is left as it is.
+fn settle_empty(eta: &mut [f64], eta_n: &[f64], bed: &[f64]) {
+    for ((e, &n), &b) in eta.iter_mut().zip(eta_n).zip(bed) {
+        if *e < b && n >= b {
+            *e = b;
+        }
+    }
 }
 
 /// Whether any conduit's pressure area at `levels` differs from the one its step was solved
@@ -1882,14 +1907,22 @@ fn step_once(
                 }
             }
         } else {
-            if k.section.area(h_up) <= 0.0 {
+            // A conduit that carried flow at time n stays wet while the node it drains has just
+            // emptied (its level at its bed): dry, it carried nothing for a step, the node
+            // filled, and the next step drained it at twice the flow, without end (spec 4.1).
+            let carrying = q != 0.0;
+            if k.section.area(h_up) <= 0.0
+                && (!carrying || k.section.area(0.5 * (h_from.max(0.0) + h_to.max(0.0))) <= 0.0)
+            {
                 continue; // dry link: no flow, no conductance
             }
             // Water crosses a conduit only over its higher end: while neither level reaches that
             // end's invert, no water can leave by it, and the conduit carries no flow. Without
             // this a rising pipe passed water out of its raised end to a lower node, driven by
-            // the level difference of its nodes (spec 4.2).
-            if eta_f.max(eta_t) <= k.z_from.max(k.z_to) {
+            // the level difference of its nodes (spec 4.1). A level at that invert is wet for a
+            // conduit carrying flow, as above.
+            let (top, lip) = (eta_f.max(eta_t), k.z_from.max(k.z_to));
+            if top < lip || (top == lip && !carrying) {
                 continue;
             }
             q_old[j] = q;
@@ -1921,7 +1954,18 @@ fn step_once(
                 max_courant = max_courant.max(speed * dt / k.length);
             }
             let gamma = friction_rate(g, k.n, u, r);
-            let denom = 1.0 + dt * gamma;
+            // Friction `γ Q`, with `γ ∝ |Q|`, as `γ^n ((1 + w) Q^{n+1} − w Q^n)` (spec 4.1). With
+            // `w = 0` (`γ^n Q^{n+1}`) a friction balance is approached with the factor
+            // `(1 − Δt γ) / (1 + Δt γ)` a step, which alternates once `Δt γ > 1`; `w = 1 − 1 / (Δt γ)`
+            // there makes the factor zero. An infinite rate (a vanishing film) still stops the flow.
+            let x = dt * gamma;
+            let w = if x > 1.0 && x.is_finite() {
+                1.0 - 1.0 / x
+            } else {
+                0.0
+            };
+            let denom = 1.0 + (1.0 + w) * x;
+            let carried = if w > 0.0 { q * (1.0 + w * x) } else { q };
             // The pressure area: the mean flow area over the two ends' depths (spec 4.2).
             let (p_from, p_to) = match pressure_levels {
                 Some(l) => {
@@ -1998,7 +2042,7 @@ fn step_once(
                 let sign = if q > 0.0 { 1.0 } else { -1.0 };
                 sign * g * dt * area_p / k.length * en.drop
             });
-            big_g[j] = (q
+            big_g[j] = (carried
                 - adv
                 - drop_term
                 - g * dt * (1.0 - theta) * area_p / k.length * (eta_t - eta_f))

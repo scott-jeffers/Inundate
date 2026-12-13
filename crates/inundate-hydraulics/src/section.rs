@@ -80,11 +80,24 @@ pub fn normal_depth(section: &Section, n: f64, slope: f64, q: f64) -> f64 {
 /// are close to powers of `h`, so in these variables the function is close to linear, and
 /// Brent's interpolation needs about 11 evaluations of the section where bisection to the
 /// same accuracy needed 45 (`docs/results/step-overhead.md`).
+///
+/// Circles (and barrels of circles) instead use `circle_critical_depth`, Newton's method on
+/// the circle's closed forms (spec 3.3, `docs/results/drexel-circle-geometry.md`).
 #[must_use]
 pub fn critical_depth(section: &Section, q: f64, g: f64) -> f64 {
     let d = section.depth();
     if q <= 0.0 {
         return 0.0;
+    }
+    match *section {
+        Section::Circular { d } => return circle_critical_depth(d, q, g),
+        // `count` barrels pass `q / count` each: `(q/n)² T₁ = g A₁³`.
+        Section::Barrels { count, ref one } => {
+            if let Section::Circular { d } = **one {
+                return circle_critical_depth(d, q / f64::from(count), g);
+            }
+        }
+        _ => {}
     }
     let (lo, hi) = (1e-12 * d, (1.0 - 1e-12) * d);
     let excess = |u: f64| {
@@ -104,6 +117,59 @@ pub fn critical_depth(section: &Section, q: f64, g: f64) -> f64 {
         return lo;
     }
     brent_root(excess, u_lo, u_hi, f_lo, f_hi, 5e-14).exp()
+}
+
+/// Critical depth in a circle of diameter `d`, as [`critical_depth`] defines it, by Newton's
+/// method on `F(h) = q² T − g A³` safeguarded by a bracket.
+///
+/// `F' = q² T' − 3 g A² T`, with `T = 2 w`, `w = √(h (d − h))` and `T' = (d − 2 h) / w`. The
+/// first guess is the small-flow limit `h = (9 q² / (8 g d))^{1/4}`, where `A ≈ (4/3) √d h^{3/2}`
+/// and `T ≈ 2 √(d h)`; it is within a few per cent over most of the pipe. A Newton step that
+/// leaves the bracket is replaced by its geometric midpoint, as the root may lie decades below
+/// the crown. It stops when a step moves `h` by less than `1e-13` of itself, so the error is of
+/// the order of that step squared: rounding.
+fn circle_critical_depth(d: f64, q: f64, g: f64) -> f64 {
+    let (lo, hi) = (1e-12 * d, (1.0 - 1e-12) * d);
+    let q2 = q * q;
+    let f = |h: f64| {
+        let (a, t) = inundate_geom::circle_area_width(d, h);
+        let fv = q2 * t - g * a * a * a;
+        let dt = (d - 2.0 * h) / (0.5 * t);
+        (fv, q2 * dt - 3.0 * g * a * a * t)
+    };
+    if f(hi).0 > 0.0 {
+        return hi;
+    }
+    let f_lo = f(lo).0;
+    if f_lo.is_nan() || f_lo <= 0.0 {
+        return lo;
+    }
+    // `F > 0` below the root, `F < 0` above.
+    let (mut a, mut b) = (lo, hi);
+    let mut h = (9.0 * q2 / (8.0 * g * d)).sqrt().sqrt().clamp(lo, hi);
+    for _ in 0..100 {
+        let (fv, dfv) = f(h);
+        if fv == 0.0 {
+            return h;
+        }
+        if fv > 0.0 {
+            a = h;
+        } else {
+            b = h;
+        }
+        let next = h - fv / dfv;
+        if next > a && next < b {
+            if (next - h).abs() <= 1e-13 * h {
+                return next;
+            }
+            h = next;
+        } else if b - a <= 4.0 * f64::EPSILON * a {
+            return h;
+        } else {
+            h = (a * b).sqrt();
+        }
+    }
+    h
 }
 
 /// A root of `f` in `[a, b]`, where `f(a)` and `f(b)` have opposite signs, to within `tol`

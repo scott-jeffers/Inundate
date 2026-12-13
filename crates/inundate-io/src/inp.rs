@@ -102,6 +102,8 @@ pub struct InpModel {
     pub notes: Vec<String>,
     /// Control rules and pump switches, with their state (spec 6.2).
     pub controls: Controls,
+    /// The runoff model's record, for a file with subcatchments (spec 8, hydrology).
+    pub runoff: Option<crate::hydrology::RunoffReport>,
 }
 
 fn clock_seconds(s: &str) -> Option<f64> {
@@ -280,6 +282,12 @@ pub fn parse_inp(text: &str, max_segment: Option<f64>) -> Result<InpModel, Model
                 "TRANSECTS",
                 "INFLOWS",
                 "TIMESERIES",
+                "RAINGAGES",
+                "SUBCATCHMENTS",
+                "SUBAREAS",
+                "INFILTRATION",
+                "LID_CONTROLS",
+                "LID_USAGE",
             ]
             .contains(&name.as_str());
         if !known {
@@ -385,6 +393,7 @@ pub fn parse_inp(text: &str, max_segment: Option<f64>) -> Result<InpModel, Model
         .transpose()?
         .filter(|&a| a > 0.0)
         .map(|a| a * len * len);
+    let has_subcatchments = !get("SUBCATCHMENTS").is_empty();
     for (k, v) in &opts {
         let used = [
             "FLOW_UNITS",
@@ -405,6 +414,12 @@ pub fn parse_inp(text: &str, max_segment: Option<f64>) -> Result<InpModel, Model
             "RULE_STEP",
         ];
         if used.contains(&k.as_str()) {
+            continue;
+        }
+        // The runoff model reads these (spec 8, hydrology).
+        if has_subcatchments
+            && ["INFILTRATION", "WET_STEP", "DRY_STEP", "DRY_DAYS"].contains(&k.as_str())
+        {
             continue;
         }
         if k == "MIN_SLOPE" {
@@ -1359,6 +1374,47 @@ ratings are supported",
             )
         }))
         .collect();
+    // Hydrology (spec 8): EPA SWMM 5.2.4's runoff, computed over the whole period first, then
+    // each receiving node's inflow, linear between runoff times as EPA SWMM interpolates it.
+    let runoff = if has_subcatchments {
+        let mut nodes: Vec<String> = js.iter().map(|j| j.id.clone()).collect();
+        nodes.extend(storages.iter().map(|st| st.id.clone()));
+        let n_volumes = nodes.len();
+        nodes.extend(outfalls.iter().map(|o| o.id.clone()));
+        let opts_owned = opts.clone();
+        let opt_fn = move |k: &str| opts_owned.get(k).cloned();
+        let sections = crate::hydrology::Sections {
+            gages: rows("RAINGAGES", 1)?,
+            subcatchments: rows("SUBCATCHMENTS", 1)?,
+            subareas: rows("SUBAREAS", 1)?,
+            infiltration: rows("INFILTRATION", 1)?,
+            lid_controls: rows("LID_CONTROLS", 1)?,
+            lid_usage: rows("LID_USAGE", 1)?,
+            timeseries: rows("TIMESERIES", 1)?,
+            opt: &opt_fn,
+        };
+        let report =
+            crate::hydrology::run(&sections, us_units, &nodes, report_step_s).map_err(bad)?;
+        for (n, pts) in &report.record.nodes {
+            if *n >= n_volumes {
+                return Err(bad(format!(
+                    "runoff to outfall {} is not routed yet: send it to a junction",
+                    nodes[*n]
+                )));
+            }
+            // cfs to the file's flow units (EPA SWMM's Qcf), then to m³/s.
+            let to_si = report.units.qcf * flow;
+            inflows.push(RawInflow {
+                node: nodes[*n].clone(),
+                q: None,
+                series: Some(pts.iter().map(|&(t, q)| [t, q * to_si]).collect()),
+                outside: Outside::Zero,
+            });
+        }
+        Some(report)
+    } else {
+        None
+    };
     let raw = RawNetwork {
         units: Some("SI".into()),
         junctions: js
@@ -1473,6 +1529,7 @@ conduits in the file, {} segments; --max-segment none keeps one link per conduit
         swmm_damping,
         notes,
         controls,
+        runoff,
     })
 }
 

@@ -1,0 +1,137 @@
+//! Runoff checked against EPA SWMM 5.2.4 itself (spec 8, hydrology).
+//!
+//! Each deck in `tests/swmm/` comes with EPA SWMM 5.2.4's report-time subcatchment results,
+//! written by `scripts/swmm_reference.py runoff` (swmm-toolkit 0.17.0). Rerun that script to
+//! regenerate them; never edit them by hand.
+
+use inundate_io::inp::parse_inp;
+
+/// A reference row: report time (s), subcatchment, and its rainfall, evap, infil and runoff.
+type Row = (f64, String, [f32; 4]);
+
+/// EPA SWMM's rows `t, subcatchment, rainfall, evap, infil, runoff`, and its continuity totals.
+fn reference(csv: &str) -> (Vec<Row>, Vec<(String, f64)>) {
+    let mut rows = Vec::new();
+    let mut totals = Vec::new();
+    for l in csv.lines().skip(1) {
+        if let Some(t) = l.strip_prefix("# ") {
+            let (k, v) = t.split_once(',').expect("total");
+            totals.push((k.to_string(), v.parse().expect("value")));
+            continue;
+        }
+        let f: Vec<&str> = l.split(',').collect();
+        let v = |i: usize| f[i].parse::<f32>().expect("value");
+        rows.push((
+            f[0].parse().expect("t"),
+            f[1].to_string(),
+            [v(2), v(3), v(4), v(5)],
+        ));
+    }
+    (rows, totals)
+}
+
+/// Compares a deck's runoff with EPA SWMM's: returns the largest runoff difference relative to
+/// the peak, after checking rainfall exactly.
+///
+/// Loss rates must be within `tol` of the largest one (zero: identical).
+fn compare(deck: &str, csv: &str, tol: f64) -> (f64, usize, usize) {
+    let im = parse_inp(deck, None).expect("parses");
+    let rep = im.runoff.expect("has subcatchments");
+    let (rows, totals) = reference(csv);
+    let peak = rows.iter().fold(0.0_f32, |m, r| m.max(r.2[3]));
+    let peak_loss = rows.iter().fold(0.0_f32, |m, r| m.max(r.2[1]).max(r.2[2]));
+    let mut worst = 0.0_f64;
+    let (mut exact, mut n) = (0, 0);
+    let mut k = 0;
+    for (t, res) in &rep.record.reports {
+        for (j, r) in res.iter().enumerate() {
+            let (ts, id, v) = &rows[k];
+            k += 1;
+            assert_eq!(*ts, *t);
+            assert_eq!(*id, rep.subcatch_ids[j]);
+            assert_eq!(r.rainfall, v[0], "rainfall of {id} at {t} s");
+            // EPA SWMM's loss rates are those of the runoff step its routing is in at the
+            // report time: the step ending there, or the next one.
+            let off = |a: (f32, f32)| f64::from((a.0 - v[1]).abs().max((a.1 - v[2]).abs()));
+            let loss = off((r.evap, r.infil)).min(off(r.losses_next));
+            assert!(
+                loss <= tol * f64::from(peak_loss),
+                "losses of {id} at {t} s: Inundate {:?} or {:?}, EPA SWMM {:?}",
+                (r.evap, r.infil),
+                r.losses_next,
+                (v[1], v[2])
+            );
+            let d = f64::from((r.runoff - v[3]).abs()) / f64::from(peak);
+            if d > worst {
+                eprintln!(
+                    "{id} at {t} s: Inundate {} EPA SWMM {} (infil {} vs {})",
+                    r.runoff, v[3], r.infil, v[2]
+                );
+            }
+            worst = worst.max(d);
+            n += 1;
+            if r.runoff == v[3] {
+                exact += 1;
+            }
+        }
+    }
+    assert_eq!(k, rows.len(), "report count");
+    let t = &rep.record.totals;
+    let acft = |v: f64| v / 43_560.0;
+    eprintln!(
+        "totals (acre-ft): rain {:.3} infil {:.3} runoff {:.3} drains {:.3} init {:.3} final {:.3}; EPA SWMM {totals:?}",
+        acft(t.rainfall),
+        acft(t.infil),
+        acft(t.runoff),
+        acft(t.drains),
+        acft(t.init_storage),
+        acft(t.final_storage)
+    );
+    (worst, exact, n)
+}
+
+#[test]
+#[ignore = "local: set DECK and CSV"]
+fn local_deck_matches_epa_swmm() {
+    let deck = std::fs::read_to_string(std::env::var("DECK").expect("DECK")).expect("deck");
+    let csv = std::fs::read_to_string(std::env::var("CSV").expect("CSV")).expect("csv");
+    let (worst, exact, n) = compare(&deck, &csv, 0.0);
+    eprintln!("worst runoff difference {worst:e} of peak; {exact} of {n} values identical");
+}
+
+/// Asserts that a committed deck's runoff is EPA SWMM 5.2.4's, value for value.
+///
+/// The references were written on Linux (glibc). Inundate's `exp`, `ln` and `powf` come from
+/// the platform's maths library, whose last-bit rounding differs elsewhere, so other platforms
+/// are held to 1e-6 of the peak instead of bit equality.
+fn identical(name: &str) {
+    let tol = if cfg!(target_os = "linux") { 0.0 } else { 1e-6 };
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/swmm/");
+    let deck = std::fs::read_to_string(format!("{dir}{name}.inp")).expect("deck");
+    let csv = std::fs::read_to_string(format!("{dir}{name}.runoff.csv")).expect("csv");
+    let (worst, exact, n) = compare(&deck, &csv, tol);
+    if tol == 0.0 {
+        assert_eq!(
+            (exact, worst),
+            (n, 0.0),
+            "{name}: {exact} of {n} runoff values identical"
+        );
+    } else {
+        assert!(worst <= tol, "{name}: runoff differs by {worst:e} of peak");
+    }
+}
+
+/// Drexel_Campus demo model (Horton, 97 subcatchments, green roofs, permeable pavement and
+/// bio-retention cells), with its report step lengthened to an hour to keep the reference small.
+#[test]
+fn drexel_campus_runoff_is_epa_swmm() {
+    identical("drexel_campus");
+}
+
+/// Synthetic SI deck: every infiltration method, intensity, volume and cumulative gages and a
+/// co-gage, internal subarea routing, subcatchment outlets, and all eight LID types with
+/// drains to nodes and to subcatchments.
+#[test]
+fn runoff_features_are_epa_swmm() {
+    identical("runoff_features");
+}

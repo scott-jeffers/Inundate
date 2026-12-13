@@ -682,10 +682,21 @@ impl Section {
                 let moment = |h: f64| {
                     let y = h.min(d);
                     circle_area(d, y) * (y - 0.5 * d)
-                        + 2.0 / 3.0 * (y * (d - y)).max(0.0).powf(1.5)
+                        + 2.0 / 3.0 * {
+                            let w2 = (y * (d - y)).max(0.0);
+                            w2 * w2.sqrt()
+                        }
                         + circle_area(d, d) * (h - y)
                 };
                 return (moment(hi) - moment(lo)) / (hi - lo);
+            }
+            // A short interval clear of the invert and crown, where the width's square-root
+            // ends do not reach: `A` is analytic there, with radius of convergence at least the
+            // distance to the nearer rim, which is 50 times the interval at least. One 8-point
+            // Gauss rule (error of order (interval / distance)^16) is exact to rounding.
+            let rim = lo.min(d - hi);
+            if rim >= 50.0 * (hi - lo) {
+                return gauss8(&|h| circle_area(d, h), lo, hi) / (hi - lo);
             }
         }
         // A transect's area is piecewise quadratic: its integral in closed form, piece by piece.
@@ -931,22 +942,35 @@ fn adaptive_gauss8(f: &impl Fn(f64) -> f64, a: f64, b: f64, tol: f64, depth: u32
 /// series for `θ − sin θ` when `θ` is small, to avoid cancellation.
 #[must_use]
 pub fn circle_area(d: f64, h: f64) -> f64 {
+    circle_area_width(d, h).0
+}
+
+/// The flow area and free-surface width of a circle of diameter `d` at depth `h`, m² and m:
+/// `A = d² (θ − sin θ) / 8` with `θ = 4 asin √(h/d)`, and `T = 2 √(h (d − h))`; zero width when
+/// dry or full. With `s = √(h/d)` and `c = √((d − h)/d)`, `sin θ = 4 s c (1 − 2 s²)` and
+/// `T = 2 d s c`, so one `asin` and two square roots give both.
+#[must_use]
+pub fn circle_area_width(d: f64, h: f64) -> (f64, f64) {
     if h <= 0.0 {
-        return 0.0;
+        return (0.0, 0.0);
     }
     if h >= d {
-        return 0.25 * PI * d * d;
+        return (0.25 * PI * d * d, 0.0);
     }
-    let theta = 4.0 * (h / d).sqrt().asin();
+    let x = h / d;
+    let s = x.sqrt();
+    // From `d − h`, exact near the crown, rather than `1 − x`.
+    let c = ((d - h) / d).sqrt();
+    let theta = 4.0 * s.asin();
     let t_minus_sin = if theta < 0.05 {
         // θ − sin θ = θ³/6 − θ⁵/120 + θ⁷/5040 − θ⁹/362880 + …; for θ < 0.05 the next term is
         // below 1e-17 of the sum.
         let t2 = theta * theta;
         theta * t2 * (1.0 / 6.0 - t2 * (1.0 / 120.0 - t2 * (1.0 / 5040.0 - t2 / 362_880.0)))
     } else {
-        theta - theta.sin()
+        theta - 4.0 * s * c * (1.0 - 2.0 * x)
     };
-    d * d * t_minus_sin / 8.0
+    (d * d * t_minus_sin / 8.0, 2.0 * d * s * c)
 }
 
 #[cfg(test)]
@@ -993,6 +1017,37 @@ mod tests {
             }),
         };
         assert!(!nested.is_valid());
+    }
+
+    /// The algebraic `sin θ` and width agree with `θ − sin θ` and `2 √(h (d − h))`, and the
+    /// one-rule mean area with the adaptive quadrature, to rounding.
+    #[test]
+    fn circle_shortcuts_agree_with_direct_forms() {
+        let d = 0.9;
+        for i in 1..20_000 {
+            let h = d * f64::from(i) / 20_000.0;
+            let (a, t) = circle_area_width(d, h);
+            let theta = 4.0 * (h / d).sqrt().asin();
+            if theta >= 0.05 {
+                let direct = d * d * (theta - theta.sin()) / 8.0;
+                assert!((a - direct).abs() <= 1e-12 * direct, "area at {h}");
+            }
+            assert!(
+                (t - 2.0 * (h * (d - h)).sqrt()).abs() <= 1e-15,
+                "width at {h}"
+            );
+        }
+        let s = Section::circular(d);
+        for i in 1..200 {
+            let lo = d * f64::from(i) / 200.0 * 0.9;
+            let hi = lo + 2e-4 * d;
+            let tol = 1e-12 * s.area(d) * (hi - lo);
+            let adaptive = adaptive_gauss8(&|h| s.area(h), lo, hi, tol, 40) / (hi - lo);
+            assert!(
+                (s.mean_area(lo, hi) - adaptive).abs() <= 1e-13 * s.area(d),
+                "at {lo}"
+            );
+        }
     }
 
     #[test]

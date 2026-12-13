@@ -35,16 +35,22 @@ jobs:
           # pull request that reports before and after numbers (spec 10.1).
           ref: ee4ac22cc2df87f646c8dbdf83336bab2e65fc95
           path: benchmark1d2d
+      # The components rust-toolchain.toml lists: without them, rustup's sync on the first
+      # cargo call fails ("detected conflict: bin/cargo-fmt").
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.97"
+          components: rustfmt, clippy
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
       - run: pip install -e ./benchmark1d2d
       # SKIP_SLOW leaves out EA Test 4 (80,000 cells, several minutes); run it locally or on
       # a schedule.
-      - run: SKIP_SLOW=1 scripts/score_benchmark1d2d.sh benchmark1d2d target/benchmark1d2d | tee score.log
+      # pipefail: the gate's exit status, not tee's, decides the step.
+      - run: |
+          set -o pipefail
+          SKIP_SLOW=1 scripts/score_benchmark1d2d.sh benchmark1d2d target/benchmark1d2d | tee score.log
   qaqc:
     # The QA/QC dashboard (tools/qaqc): its readers, comparison and API, and an end-to-end run of
     # EPA SWMM 5.2.4, OpenSWMM 6 and Inundate on the EXTRAN example.
@@ -54,6 +60,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.97"
+          components: rustfmt, clippy
       - run: cargo build --release -p inundate-cli
       - uses: actions/setup-python@v5
         with:

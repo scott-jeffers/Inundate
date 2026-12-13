@@ -27,11 +27,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "inundate-hydrology"
+version = "0.0.1"
+
+[[package]]
 name = "inundate-io"
 version = "0.0.1"
 dependencies = [
  "inundate-geom",
  "inundate-hydraulics",
+ "inundate-hydrology",
  "inundate-mesh",
  "serde",
  "serde_json",

@@ -171,3 +171,111 @@ def test_api(tmp_path):
     assert len(s["series"][0]["values"]) == 960
     assert c.get("/").status_code == 200
     assert c.post("/api/models", json={"path": str(tmp_path / "nope.inp")}).status_code == 400
+
+
+# ---- 2D surfaces ---------------------------------------------------------------------------
+from qaqc import coupling, surface  # noqa: E402
+
+
+def test_crs_detection(tmp_path):
+    f = tmp_path / "m.inp"
+    f.write_text(";; SOURCE_CRS: EPSG:25832\n[OPTIONS]\nFLOW_UNITS CMS\n[JUNCTIONS]\nJ1 1 2\n")
+    assert inp.parse(f).crs == "EPSG:25832"
+    f.write_text("[OPTIONS]\nFLOW_UNITS CMS\nCRS EPSG:2272\n[JUNCTIONS]\nJ1 1 2\n")
+    assert inp.parse(f).crs == "EPSG:2272"
+    net = inp.parse(DATA / "plane2d.inp")
+    assert net.has_2d and net.crs is None and net.options_2d["OUTPUT_FILE"] == "plane2d.2d.h5"
+
+
+def test_coupling_network_and_transform():
+    c = coupling.parse(DATA / "tiny_coupling.json")
+    assert set(c.network.nodes) == {"J0", "M1", "CAP"}
+    assert (c.network.nodes["M1"].x, c.network.nodes["M1"].y) == (5.0, 2.0)
+    assert c.network.nodes["J0"].x is None  # no manhole, no position
+    assert c.cell_size == 2.0 and c.extent == (0.0, 0.0, 20.0, 4.0)
+    t = coupling.parse(DATA / "tiny_coupling.json", origin_x=1000.0, origin_y=2000.0, metres_per_unit=0.3048)
+    assert t.network.nodes["M1"].x == pytest.approx(1000 + 5 / 0.3048)
+    assert t.extent[2] == pytest.approx(1000 + 20 / 0.3048)
+
+
+def test_surface_from_inundate_cells(tmp_path):
+    f = tmp_path / "c.csv"
+    f.write_text(
+        "t,element_id,element_type,x,y,h,u,v,p,z,Q,V\n"
+        "0,c0,cell,1,1,0.0,0,0,0,1.0,,\n0,c1,cell,3,1,0.0,0,0,0,0.9,,\n0,J1,node,,,0.2,,,,,,\n"
+        "60,c0,cell,1,1,0.1,0.3,0.4,0,1.0,,\n60,c1,cell,3,1,0.05,0,0,0,0.9,,\n"
+    )
+    s = surface.from_inundate_cells(f, 2.0)
+    assert s.n_faces == 2 and list(s.times) == [0, 60]
+    assert s.fields["speed"][1, 0] == pytest.approx(0.5)
+    assert s.fields["head"][1, 1] == pytest.approx(0.95)
+    assert (s.node_x[s.faces[0]].min(), s.node_x[s.faces[0]].max()) == (0.0, 2.0)
+    assert s.at("depth", 30.0)[0] == pytest.approx(0.05)
+    assert s.peak("depth").tolist() == pytest.approx([0.1, 0.05])
+    s.save(tmp_path / "s.npz")
+    assert surface.Surface.load(tmp_path / "s.npz").fields["depth"].shape == (2, 2)
+
+
+@pytest.mark.skipif(not INUNDATE, reason="needs the inundate binary")
+def test_inundate_coupled_run(tmp_path):
+    ws = Workspace(tmp_path / "ws")
+    key = ws.add_model(DATA / "tiny_coupling.json")
+    assert ws.models()[key]["kind"] == "coupling"
+    meta = engines.run(spec_for("inundate"), DATA / "tiny_coupling.json", tmp_path / "run", INUNDATE, ws.settings(key))
+    assert meta["status"] == "ok", meta
+    assert meta["surface"]["faces"] == 20 and meta["mass_error_pct"] < 1e-6
+    s = surface.Surface.load(tmp_path / "run" / "surface.npz")
+    assert np.nanmax(s.fields["depth"]) > 0.01
+    bad = engines.run(spec_for("swmm5"), DATA / "tiny_coupling.json", tmp_path / "run2", INUNDATE)
+    assert bad["status"] == "error" and "coupling" in bad["message"]
+
+
+@pytest.mark.skipif(not HAS_OPENSWMM, reason="openswmm not installed")
+def test_openswmm_2d_run(tmp_path):
+    import shutil
+
+    model = tmp_path / "plane2d.inp"
+    shutil.copy(DATA / "plane2d.inp", model)
+    meta = engines.run(spec_for("openswmm"), model, tmp_path / "run", None)
+    assert meta["status"] == "ok", meta
+    assert meta["surface"]["faces"] == 18
+    assert not (tmp_path / "plane2d.2d.h5").exists()  # moved into the run folder
+    s = surface.Surface.load(tmp_path / "run" / "surface.npz")
+    assert s.times[0] >= 0 and s.times[-1] <= 1800
+    assert np.nanmax(s.fields["depth"]) > 0.001  # J1 surcharges onto the plane
+    fx, fy = s.centroids()
+    assert 0 < fx.min() and fx.max() < 30
+
+
+@pytest.mark.skipif(not INUNDATE, reason="needs the inundate binary")
+def test_surface_api(tmp_path):
+    import time
+
+    from fastapi.testclient import TestClient
+
+    from qaqc.server import create_app
+
+    ws = Workspace(tmp_path / "ws")
+    c = TestClient(create_app(ws))
+    key = c.post("/api/models", json={"path": str(DATA / "tiny_coupling.json")}).json()["key"]
+    net = c.get(f"/api/models/{key}/network").json()
+    assert net["kind"] == "coupling" and net["surface_extent"] == [0.0, 0.0, 20.0, 4.0]
+    jid = c.post(f"/api/models/{key}/run", json={"engines": ["inundate"]}).json()["job"]
+    for _ in range(300):
+        if c.get(f"/api/jobs/{jid}").json()["status"] == "done":
+            break
+        time.sleep(0.1)
+    run = c.get(f"/api/models/{key}/runs").json()[0]["id"]
+    body = c.get("/api/surface/mesh", params={"model": key, "run": run}).content
+    nl = body.index(b"\n")
+    import json as _json
+
+    head = _json.loads(body[:nl])
+    assert head["n_faces"] == 20 and (nl + 1) % 8 == 0
+    assert len(body) - nl - 1 == 16 * head["n_nodes"] + 16 * head["n_faces"]
+    v = np.frombuffer(c.get("/api/surface/frame", params={"model": key, "run": run, "how": "max"}).content, "<f4")
+    assert len(v) == 20 and np.nanmax(v) > 0.01
+    d = np.frombuffer(c.get("/api/surface/frame", params={"model": key, "run": run, "ref": run, "t": 120}).content, "<f4")
+    assert np.nanmax(np.abs(d)) == 0
+    s = c.get("/api/surface/series", params={"model": key, "run": run, "face": 3}).json()
+    assert len(s["times"]) == len(s["values"]) == 6

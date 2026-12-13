@@ -52,6 +52,10 @@ class Network:
     links: dict[str, Link]
     polygons: dict[str, list[tuple[float, float]]]
     mesh_file: str | None = None  # OpenSWMM's [2D_MESH_FILE], if any
+    crs: str | None = None  # "EPSG:nnnn" from OpenSWMM's CRS option or SOURCE_CRS header
+
+    has_2d: bool = False  # OpenSWMM [2D_*] sections
+    options_2d: dict[str, str] = field(default_factory=dict)  # OpenSWMM [2D_OPTIONS]
 
     @property
     def flow_units(self) -> str:
@@ -114,7 +118,9 @@ class Network:
             "flow_units": self.flow_units,
             "length_unit": self.length_unit,
             "mesh_file": self.mesh_file,
+            "has_2d": self.has_2d,
             "start": self.start().isoformat() if self.start() else None,
+            "crs": self.crs,
             "nodes": [
                 {"id": n.id, "kind": n.kind, "invert": n.invert, "max_depth": n.max_depth, "x": n.x, "y": n.y}
                 for n in self.nodes.values()
@@ -228,5 +234,18 @@ def parse(path: str | Path) -> Network:
                 polygons.setdefault(r[0], []).append((x, y))
 
     mesh = sec.get("2D_MESH_FILE")
-    mesh_file = " ".join(mesh[0]) if mesh else None
-    return Network(title, options, nodes, links, polygons, mesh_file)
+    mesh_file = None
+    if mesh:
+        row = mesh[0][1:] if mesh[0][0].upper() == "FILE" and len(mesh[0]) > 1 else mesh[0]
+        mesh_file = " ".join(row)
+    has_2d = mesh_file is not None or "2D_TRIANGLES" in sec
+    crs = None
+    m = re.search(r"EPSG:\s*(\d+)", options.get("CRS", ""), re.I) or re.search(
+        r"^;;\s*SOURCE_CRS:\s*EPSG:\s*(\d+)", text, re.I | re.M
+    )
+    if m:
+        crs = f"EPSG:{m.group(1)}"
+    net = Network(title, options, nodes, links, polygons, mesh_file, crs)
+    net.has_2d = has_2d
+    net.options_2d = {r[0].upper(): " ".join(r[1:]) for r in sec.get("2D_OPTIONS", []) if r}
+    return net

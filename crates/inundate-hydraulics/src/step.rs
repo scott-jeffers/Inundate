@@ -1731,6 +1731,11 @@ fn step_once(
         End::Volume(i) => state.eta[i],
         End::Head(h) => h,
     };
+    let approach = if opts.upwind_area && !opts.swmm_momentum {
+        approach_speeds(net, state)
+    } else {
+        Vec::new()
+    };
 
     // Momentum coefficients: Q^{n+1} = G − θ Δt c (η_to − η_from).
     // A link that is dry at time n carries no flow in this step, explicit part included:
@@ -1833,7 +1838,8 @@ fn step_once(
                 continue;
             }
             q_old[j] = q;
-            let (h, rho) = conduit_depth(k, q, h_from, h_to, g, opts.upwind_area);
+            let u_in = arrival_speed(&approach, k, q);
+            let (h, rho) = conduit_depth(k, q, h_from, h_to, g, u_in);
             let area = k.section.area(h);
             let r = area / k.section.perimeter(h);
             let u = q / area;
@@ -3062,16 +3068,29 @@ fn inertial_damping(u: f64, area: f64, top_width: f64, g: f64) -> f64 {
 }
 
 /// A conduit's depth for its flow area, friction and advection, and the weight `ρ` on the mean
-/// (spec 3.1): the mean of its end depths, moved towards its upstream end's as the Froude number
-/// of the water entering it rises from 1/2 to 1 (`ρ` from 1 to 0), when `upwind` is set.
-/// Supercritical flow is governed from upstream; the centred mean made a steep chain's junction
-/// depths saw-tooth without end (`docs/results/steep-conduits.md`). The Froude number is the
-/// upstream end's, not the mean's: across a jump the mean of two unlike ends is no state of the
-/// flow, and on a pressurization front it called the bore's toe supercritical.
-fn conduit_depth(k: &Conduit, q: f64, h_from: f64, h_to: f64, g: f64, upwind: bool) -> (f64, f64) {
+/// (spec 3.1): the mean of its end depths, moved towards its upstream end's as the water arriving
+/// at its upstream end turns supercritical (`ρ` from 1 to 0 as that Froude number rises from 1/2
+/// to 1). `u_in` is that water's speed: the flow-weighted speed of the conduits feeding the
+/// upstream volume (`approach_speeds`), `None` for no weighting. Supercritical flow is governed
+/// from upstream; the centred mean made a steep chain's junction depths saw-tooth without end
+/// (`docs/results/steep-conduits.md`). Still water (a pond, a manhole fed from the surface)
+/// arrives at no speed, so a conduit it feeds keeps the mean: weighting there by the conduit's
+/// own speed held a pond above a steep pipe near the pipe's normal depth, far below the critical
+/// entrance energy (`docs/results/steep-entrance.md`).
+fn conduit_depth(
+    k: &Conduit,
+    q: f64,
+    h_from: f64,
+    h_to: f64,
+    g: f64,
+    u_in: Option<f64>,
+) -> (f64, f64) {
     let (hf, ht) = (h_from.max(0.0), h_to.max(0.0));
     let h = 0.5 * (hf + ht);
-    if !upwind || q == 0.0 {
+    let Some(u_in) = u_in else {
+        return (h, 1.0);
+    };
+    if q == 0.0 || u_in <= 0.0 {
         return (h, 1.0);
     }
     let up = if q >= 0.0 { hf } else { ht };
@@ -3084,8 +3103,63 @@ fn conduit_depth(k: &Conduit, q: f64, h_from: f64, h_to: f64, g: f64, upwind: bo
     if a_up <= 0.0 {
         return (h, 1.0);
     }
-    let rho = inertial_damping(q / a_up, a_up, k.section.top_width(up), g);
+    // The arriving water's speed, at most the conduit's own at its upstream end.
+    let u = u_in.min(q.abs() / a_up);
+    let rho = inertial_damping(u, a_up, k.section.top_width(up), g);
     (up + (h - up) * rho, rho)
+}
+
+/// The speed of the water arriving at the upstream end of conduit `k` for flow `q`
+/// (`conduit_depth`): `None` when the weighting is off (`approach` empty), zero at a fixed head.
+fn arrival_speed(approach: &[f64], k: &Conduit, q: f64) -> Option<f64> {
+    if approach.is_empty() {
+        return None;
+    }
+    let up = if q >= 0.0 { k.from } else { k.to };
+    Some(match up {
+        End::Volume(i) => approach[i],
+        End::Head(_) => 0.0,
+    })
+}
+
+/// Each volume's arrival speed at time `n` (spec 3.1): the speed of the conduits that flow into
+/// it, weighted by their flows, each over its area at the mean of its end depths; zero where no
+/// conduit flows in.
+fn approach_speeds(net: &Network, state: &State) -> Vec<f64> {
+    let nv = net.volumes.len();
+    let (mut q_in, mut qu_in) = (vec![0.0; nv], vec![0.0; nv]);
+    let depth = |e: End, z: f64| match e {
+        End::Volume(v) => (state.eta[v] - z).max(0.0),
+        End::Head(hh) => (hh - z).max(0.0),
+    };
+    for (j, k) in net.conduits.iter().enumerate() {
+        let q = state.q[j];
+        let down = if q > 0.0 {
+            k.to
+        } else if q < 0.0 {
+            k.from
+        } else {
+            continue;
+        };
+        if let End::Volume(i) = down {
+            let a = k
+                .section
+                .area(0.5 * (depth(k.from, k.z_from) + depth(k.to, k.z_to)));
+            if a > 0.0 {
+                q_in[i] += q.abs();
+                qu_in[i] += q * q / a;
+            }
+        }
+    }
+    (0..nv)
+        .map(|i| {
+            if q_in[i] > 0.0 {
+                qu_in[i] / q_in[i]
+            } else {
+                0.0
+            }
+        })
+        .collect()
 }
 
 /// Each conduit's pressure area in a pass and how it was weighted, `None` for a conduit without
@@ -3143,6 +3217,11 @@ pub fn stable_dt(net: &Network, state: &State, opts: &StepOptions, courant: f64)
     if opts.momentum == Momentum::LocalInertial {
         return dt;
     }
+    let approach = if opts.upwind_area && !opts.swmm_momentum {
+        approach_speeds(net, state)
+    } else {
+        Vec::new()
+    };
     for (j, k) in net.conduits.iter().enumerate() {
         if opts.swmm_momentum {
             // EPA SWMM 5 compatibility mode: the velocity its own update uses, `Q / aMid` with
@@ -3157,7 +3236,8 @@ pub fn stable_dt(net: &Network, state: &State, opts: &StepOptions, courant: f64)
             continue;
         }
         let (h_from, h_to) = (level(k.from) - k.z_from, level(k.to) - k.z_to);
-        let (h, _) = conduit_depth(k, state.q[j], h_from, h_to, opts.g, opts.upwind_area);
+        let u_in = arrival_speed(&approach, k, state.q[j]);
+        let (h, _) = conduit_depth(k, state.q[j], h_from, h_to, opts.g, u_in);
         let area = k.section.area(h);
         // As in `step`: a film carries no advection and sets no limit (spec 4.4).
         if h >= SD_FILM_DEPTH && area > 0.0 && state.q[j] != 0.0 {

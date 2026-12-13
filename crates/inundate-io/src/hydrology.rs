@@ -3,10 +3,12 @@
 //! read as EPA SWMM 5.2.4 reads them (`gage.c`, `subcatch.c`, `infil.c`, `lid.c`,
 //! `table.c`; public domain) into [`inundate_hydrology`]'s runoff model.
 
+use inundate_hydrology::climate::{ClimateInput, EvapType, FileUnits, TempSource};
 use inundate_hydrology::datetime::{DateTime, decode_time, get_double, str_to_date, str_to_time};
 use inundate_hydrology::gage::{Gage, RainType, Series};
 use inundate_hydrology::infil::{Infil, Method};
 use inundate_hydrology::lid::{DrainTo, LidProc, LidType, LidUnit};
+use inundate_hydrology::table::series_from_file;
 use inundate_hydrology::{Input, Outlet, RouteTo, Runoff, RunoffRecord, Subcatch, Units};
 use std::collections::HashMap;
 
@@ -49,7 +51,62 @@ pub(crate) struct Sections<'a> {
     pub lid_controls: Rows,
     pub lid_usage: Rows,
     pub timeseries: Rows,
+    pub evaporation: Rows,
+    pub temperature: Rows,
+    pub adjustments: Rows,
+    /// Rows of `adjustments` that a later `[SUBCATCHMENTS]` line cancels.
+    pub adjustments_reset: std::collections::HashSet<usize>,
+    pub patterns: Rows,
     pub opt: &'a dyn Fn(&str) -> Option<String>,
+    /// Reads a file named in the deck (relative to the deck's folder).
+    pub read_file: &'a dyn Fn(&str) -> Result<String, String>,
+}
+
+/// EPA SWMM's `strcomp`: equal ignoring case.
+fn strcomp(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b)
+}
+
+/// `[PATTERNS]` as EPA SWMM reads them (`inflow_readDwfPattern`): each pattern's type and up
+/// to 24 factors (1 where not given).
+fn read_patterns(rows: &Rows) -> Result<HashMap<String, (bool, [f64; 24])>, String> {
+    let mut out: HashMap<String, (bool, [f64; 24], usize)> = HashMap::new();
+    for r in rows {
+        if r.len() < 2 {
+            return Err(format!("[PATTERNS] line needs 2 fields: {}", r.join(" ")));
+        }
+        let mut n = 1;
+        if !out.contains_key(&r[0]) {
+            let monthly = if kw(&r[1], "MONTHLY") {
+                true
+            } else if kw(&r[1], "DAILY") || kw(&r[1], "HOURLY") || kw(&r[1], "WEEKEND") {
+                false
+            } else {
+                return Err(format!("pattern {}: type {}", r[0], r[1]));
+            };
+            out.insert(r[0].clone(), (monthly, [1.0; 24], 0));
+            n = 2;
+        }
+        let p = out.get_mut(&r[0]).expect("inserted");
+        while r.len() > n && p.2 < 24 {
+            p.1[p.2] = get_double(&r[n]).ok_or_else(|| format!("pattern {}: {}", r[0], r[n]))?;
+            p.2 += 1;
+            n += 1;
+        }
+    }
+    Ok(out.into_iter().map(|(k, v)| (k, (v.0, v.1))).collect())
+}
+
+/// Twelve numbers from `r[from..]`, or EPA SWMM's message.
+fn twelve(r: &[String], from: usize, what: &str) -> Result<[f64; 12], String> {
+    if r.len() < from + 12 {
+        return Err(format!("{what} needs 12 values: {}", r.join(" ")));
+    }
+    let mut x = [0.0; 12];
+    for i in 0..12 {
+        x[i] = get_double(&r[from + i]).ok_or_else(|| format!("{what}: {}", r[from + i]))?;
+    }
+    Ok(x)
 }
 
 /// Reads the hydrology sections and runs the runoff model over the period. `nodes` are the
@@ -111,7 +168,18 @@ pub(crate) fn run(
     let mut series: Vec<Series> = Vec::new();
     let mut last_date: Vec<DateTime> = Vec::new();
     for r in &s.timeseries {
-        if r.len() < 3 || kw(&r[1], "FILE") {
+        if r.len() < 3 {
+            continue;
+        }
+        if strcomp(&r[1], "FILE") {
+            let text = (s.read_file)(&r[2]).map_err(|e| format!("time series {}: {e}", r[0]))?;
+            let ser = series_from_file(&r[0], text, start)?;
+            let j = *series_ix.entry(r[0].clone()).or_insert_with(|| {
+                series.push(Series::default());
+                last_date.push(start);
+                series.len() - 1
+            });
+            series[j] = ser;
             continue;
         }
         let j = *series_ix.entry(r[0].clone()).or_insert_with(|| {
@@ -180,7 +248,7 @@ pub(crate) fn run(
     }
     // EPA SWMM requires strictly increasing times (table_validate).
     for (name, &j) in &series_ix {
-        if series[j].x.windows(2).any(|w| w[1] <= w[0]) {
+        if !series[j].file && series[j].x.windows(2).any(|w| w[1] <= w[0]) {
             return Err(format!("time series {name}: times must increase"));
         }
     }
@@ -525,7 +593,19 @@ pub(crate) fn run(
         subcatch[j].lids.insert(0, unit);
     }
 
-    let evap_rate = 0.0;
+    let patterns = read_patterns(&s.patterns)?;
+    let climate = read_climate(s, &units, &series_ix, &patterns, &sc_ix, &mut subcatch)?;
+    // A gage reading the series that evaporation or temperature is read from would share its
+    // read position with them in EPA SWMM; Inundate keeps them apart, so refuses that.
+    for g in &gages {
+        if matches!(climate.evap_type, EvapType::Timeseries(k) if k == g.series)
+            || matches!(climate.temp_source, TempSource::Series(k) if k == g.series)
+        {
+            return Err("a rain gage reads the time series used for evaporation or \
+                        temperature"
+                .into());
+        }
+    }
     let runoff = Runoff::new(Input {
         units,
         start,
@@ -533,8 +613,7 @@ pub(crate) fn run(
         wet_step,
         dry_step,
         dry_days,
-        evap_rate,
-        evap_dry_only: false,
+        climate,
         series,
         gages,
         subcatch,
@@ -551,4 +630,218 @@ pub(crate) fn run(
         record,
         units,
     })
+}
+
+/// `[EVAPORATION]`, `[TEMPERATURE]` and `[ADJUSTMENTS]` as EPA SWMM reads them
+/// (`climate_readEvapParams`, `climate_readParams`, `climate_readAdjustments`), with the
+/// subcatchments' monthly patterns.
+#[allow(clippy::too_many_lines)]
+fn read_climate(
+    s: &Sections<'_>,
+    units: &Units,
+    series_ix: &HashMap<String, usize>,
+    patterns: &HashMap<String, (bool, [f64; 24])>,
+    sc_ix: &HashMap<String, usize>,
+    subcatch: &mut [Subcatch],
+) -> Result<ClimateInput, String> {
+    let mut c = ClimateInput::default();
+    let find_series = |name: &str| -> Result<usize, String> {
+        series_ix
+            .get(name)
+            .copied()
+            .ok_or_else(|| format!("unknown time series {name}"))
+    };
+    // A monthly pattern's twelve factors; another type of pattern is ignored, as EPA SWMM
+    // ignores it.
+    let monthly = |name: &str| -> Result<Option<[f64; 12]>, String> {
+        let (m, f) = patterns
+            .get(name)
+            .ok_or_else(|| format!("unknown pattern {name}"))?;
+        let mut x = [0.0; 12];
+        x.copy_from_slice(&f[..12]);
+        Ok(m.then_some(x))
+    };
+    for r in &s.evaporation {
+        let k = &r[0];
+        if kw(k, "RECOVERY") {
+            let name = r.get(1).ok_or("evaporation RECOVERY needs a pattern")?;
+            c.recovery = monthly(name)?;
+            continue;
+        }
+        if kw(k, "DRY_ONLY") {
+            let v = r.get(1).ok_or("evaporation DRY_ONLY needs YES or NO")?;
+            c.dry_only = if strcomp(v, "NO") {
+                false
+            } else if strcomp(v, "YES") {
+                true
+            } else {
+                return Err(format!("evaporation DRY_ONLY {v}"));
+            };
+            continue;
+        }
+        let is_temp = kw(k, "TEMPERATURE");
+        if !is_temp && r.len() < 2 {
+            return Err(format!(
+                "[EVAPORATION] line needs 2 fields: {}",
+                r.join(" ")
+            ));
+        }
+        if kw(k, "CONSTANT") {
+            let x = get_double(&r[1]).ok_or_else(|| format!("evaporation {}", r[1]))?;
+            c.evap_type = EvapType::Constant;
+            c.monthly_evap = [x; 12];
+        } else if kw(k, "MONTHLY") {
+            c.evap_type = EvapType::Monthly;
+            c.monthly_evap = twelve(r, 1, "evaporation MONTHLY")?;
+        } else if kw(k, "TIMESERIES") {
+            c.evap_type = EvapType::Timeseries(find_series(&r[1])?);
+        } else if is_temp {
+            c.evap_type = EvapType::Temperature;
+        } else if kw(k, "FILE") {
+            c.evap_type = EvapType::File;
+            if r.len() > 1 {
+                c.pan_coeff = twelve(r, 1, "evaporation FILE pan coefficients")?;
+            }
+        } else {
+            return Err(format!("evaporation {k}"));
+        }
+    }
+    for r in &s.temperature {
+        let k = &r[0];
+        if kw(k, "TIMESERIES") {
+            let name = r.get(1).ok_or("temperature TIMESERIES needs a name")?;
+            c.temp_source = TempSource::Series(find_series(name)?);
+        } else if kw(k, "FILE") {
+            let name = r.get(1).ok_or("temperature FILE needs a file name")?;
+            c.temp_source = TempSource::File;
+            let text = (s.read_file)(name).map_err(|e| format!("climate file {name}: {e}"))?;
+            c.file = Some((name.clone(), text));
+            c.file_start = inundate_hydrology::datetime::NO_DATE;
+            if let Some(d) = r.get(2)
+                && !d.starts_with('*')
+            {
+                c.file_start =
+                    str_to_date(d).ok_or_else(|| format!("climate file start date {d}"))?;
+            }
+            c.file_units = None;
+            if let Some(u) = r.get(3) {
+                c.file_units = Some(if kw(u, "C10") {
+                    FileUnits::C10
+                } else if kw(u, "C") {
+                    FileUnits::C
+                } else if kw(u, "F") {
+                    FileUnits::F
+                } else {
+                    return Err(format!("climate file units {u}"));
+                });
+            }
+        } else if kw(k, "WINDSPEED") {
+            let v = r.get(1).ok_or("WINDSPEED needs MONTHLY or FILE")?;
+            if strcomp(v, "FILE") {
+                c.wind_from_file = true;
+            } else {
+                c.wind_from_file = false;
+                c.wind_monthly = twelve(r, 2, "WINDSPEED MONTHLY")?;
+            }
+        } else if kw(k, "SNOWMELT") {
+            if r.len() < 7 {
+                return Err(format!("SNOWMELT needs 6 values: {}", r.join(" ")));
+            }
+            let mut x = [0.0; 6];
+            for i in 1..7 {
+                x[i - 1] = get_double(&r[i]).ok_or_else(|| format!("SNOWMELT {}", r[i]))?;
+            }
+            if units.si {
+                x[0] = 9. / 5. * x[0] + 32.0;
+            }
+            c.snotmp = x[0];
+            c.tipm = x[1];
+            c.rnm = x[2];
+            c.elev = x[3] / units.length();
+            c.anglat = x[4];
+            c.dtlong = x[5] / 60.0;
+        } else if kw(k, "ADC") {
+            if r.len() < 12 {
+                return Err(format!("ADC needs 10 values: {}", r.join(" ")));
+            }
+            let i = if kw(&r[1], "IMPERV") {
+                0
+            } else if kw(&r[1], "PERV") {
+                1
+            } else {
+                return Err(format!("ADC {}", r[1]));
+            };
+            for j in 0..10 {
+                c.adc[i][j] = get_double(&r[j + 2])
+                    .filter(|y| (0.0..=1.0).contains(y))
+                    .ok_or_else(|| format!("ADC {}", r[j + 2]))?;
+            }
+        } else {
+            return Err(format!("[TEMPERATURE] keyword {k}"));
+        }
+    }
+    for (row, r) in s.adjustments.iter().enumerate() {
+        if r.len() == 1 {
+            continue;
+        }
+        let k = &r[0];
+        if kw(k, "TEMP") {
+            c.adjust_temp = twelve(r, 1, "TEMPERATURE adjustments")?;
+        } else if kw(k, "EVAP") {
+            c.adjust_evap = twelve(r, 1, "EVAPORATION adjustments")?;
+        } else if kw(k, "RAIN") {
+            c.adjust_rain = twelve(r, 1, "RAINFALL adjustments")?;
+        } else if kw(k, "CONDUCT") {
+            c.adjust_hydcon = twelve(r, 1, "CONDUCTIVITY adjustments")?;
+            for v in &mut c.adjust_hydcon {
+                if *v <= 0.0 {
+                    *v = 1.0;
+                }
+            }
+        } else if kw(k, "N-PERV") || kw(k, "DSTORE") || kw(k, "INFIL") {
+            if r.len() < 3 {
+                return Err(format!(
+                    "[ADJUSTMENTS] line needs 3 fields: {}",
+                    r.join(" ")
+                ));
+            }
+            let j = *sc_ix
+                .get(&r[1])
+                .ok_or_else(|| format!("adjustment for unknown subcatchment {}", r[1]))?;
+            let mut p = monthly(&r[2])?;
+            if s.adjustments_reset.contains(&row) {
+                p = None;
+            }
+            if kw(k, "N-PERV") {
+                subcatch[j].nperv_pattern = p;
+            } else if kw(k, "DSTORE") {
+                subcatch[j].dstore_pattern = p;
+            } else {
+                subcatch[j].infil_pattern = p;
+            }
+        } else {
+            return Err(format!("[ADJUSTMENTS] keyword {k}"));
+        }
+    }
+    Ok(c)
+}
+
+/// Whether the evaporation rate can be other than zero at some time.
+pub(crate) fn evaporation_possible(evaporation: &Rows, adjustments: &Rows) -> bool {
+    let mut zero = true;
+    for r in evaporation {
+        let k = &r[0];
+        if kw(k, "RECOVERY") || kw(k, "DRY_ONLY") {
+            continue;
+        }
+        zero = if kw(k, "CONSTANT") || kw(k, "MONTHLY") {
+            r[1..].iter().all(|v| get_double(v) == Some(0.0))
+        } else {
+            false
+        };
+    }
+    let adjusted = adjustments
+        .iter()
+        .any(|r| kw(&r[0], "EVAP") && r[1..].iter().any(|v| get_double(v) != Some(0.0)));
+    !zero || adjusted
 }

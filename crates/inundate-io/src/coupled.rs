@@ -272,7 +272,12 @@ pub fn parse_coupling_in(json: &str, base: &std::path::Path) -> Result<CoupledMo
             if raw.network.is_some() {
                 return bad("give network or network_inp, not both".into());
             }
-            let im = super::inp::parse_inp(&read(path)?, Some(super::DEFAULT_MAX_SEGMENT_M))?;
+            let full = base.join(path);
+            let im = super::inp::parse_inp_in(
+                &read(path)?,
+                Some(super::DEFAULT_MAX_SEGMENT_M),
+                full.parent(),
+            )?;
             if !im.controls.is_empty() || !im.model.pump_switches.is_empty() {
                 return bad(format!(
                     "{path}: control rules and pump switches are not read in a coupled model yet"

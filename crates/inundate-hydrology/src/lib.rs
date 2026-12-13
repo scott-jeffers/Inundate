@@ -14,13 +14,17 @@
 
 #![forbid(unsafe_code)]
 
+pub mod climate;
+mod cscan;
 pub mod datetime;
 pub mod gage;
 pub mod infil;
 pub mod lid;
 mod odesolve;
+pub mod table;
 
-use datetime::{DateTime, add_seconds, time_diff};
+use climate::{Climate, ClimateInput};
+use datetime::{DateTime, add_seconds, month_of_year, time_diff};
 use gage::{Gage, Series};
 use infil::{Factors, Infil};
 use lid::{Context, DrainTo, LidProc, LidUnit};
@@ -142,6 +146,12 @@ pub struct Subcatch {
     pub runon: f64,
     pub evap_loss: f64,
     pub infil_loss: f64,
+    /// Monthly conductivity factors (`[ADJUSTMENTS] INFIL`), overriding the global ones.
+    pub infil_pattern: Option<[f64; 12]>,
+    /// Monthly pervious depression storage factors (`[ADJUSTMENTS] DSTORE`).
+    pub dstore_pattern: Option<[f64; 12]>,
+    /// Monthly pervious roughness factors (`[ADJUSTMENTS] N-PERV`).
+    pub nperv_pattern: Option<[f64; 12]>,
 }
 
 impl Subcatch {
@@ -181,6 +191,9 @@ impl Subcatch {
             runon: 0.0,
             evap_loss: 0.0,
             infil_loss: 0.0,
+            infil_pattern: None,
+            dstore_pattern: None,
+            nperv_pattern: None,
         }
     }
 
@@ -314,10 +327,8 @@ pub struct Input {
     pub dry_step: i64,
     /// `DRY_DAYS`.
     pub dry_days: f64,
-    /// Constant evaporation, ft/s.
-    pub evap_rate: f64,
-    /// `DRY_ONLY`: evaporate only in periods without rain.
-    pub evap_dry_only: bool,
+    /// Evaporation, temperature, wind and monthly adjustments.
+    pub climate: ClimateInput,
     /// Time series used by gages.
     pub series: Vec<Series>,
     /// Rain gages.
@@ -375,7 +386,8 @@ pub struct Runoff {
     is_raining: bool,
     has_runoff: bool,
     has_wet_lids: bool,
-    next_evap_date: DateTime,
+    climate: Climate,
+    /// `InfilFactor` and `Evap.recoveryFactor` as last set.
     factors: Factors,
     /// Volume totals so far.
     pub totals: Totals,
@@ -524,6 +536,7 @@ impl Runoff {
         let dry_step = input.dry_step.max(wet_step);
         #[allow(clippy::cast_possible_truncation)]
         let total_duration = ((input.end - input.start) * datetime::SECS_PER_DAY).floor() * 1000.0;
+        let climate = Climate::new(input.climate.clone(), u.si, input.start.floor())?;
         let mut r = Self {
             input,
             old_time: 0.0,
@@ -534,7 +547,7 @@ impl Runoff {
             is_raining: false,
             has_runoff: false,
             has_wet_lids: false,
-            next_evap_date: 0.0,
+            climate,
             factors: Factors::default(),
             totals: Totals::default(),
         };
@@ -544,8 +557,10 @@ impl Runoff {
 
     /// `project_init` and `massbal_init` for the runoff objects.
     fn init(&mut self) {
-        // climate_initState: NextEvapDate starts at the start date (without its time).
-        self.next_evap_date = self.input.start.floor();
+        // climate_initState (with the table_tseriesInit after it).
+        let end = self.input.end;
+        self.climate
+            .init(&self.input.series, self.input.start.floor(), end);
         // lid_initState
         let dry_time = self.input.dry_days * datetime::SECS_PER_DAY;
         self.has_wet_lids = false;
@@ -639,7 +654,7 @@ impl Runoff {
     /// `runoff_getTimeStep`.
     fn time_step(&self, date: DateTime) -> i64 {
         let mut max_step = self.dry_step;
-        let ts = time_diff(self.next_evap_date, date);
+        let ts = time_diff(self.climate.next_evap_date(), date);
         if ts > 0 && ts < max_step {
             max_step = ts;
         }
@@ -664,10 +679,8 @@ impl Runoff {
     /// A time step that is not positive.
     pub fn execute(&mut self) -> Result<(), String> {
         let date = self.date_of(self.new_time);
-        // climate_setState: constant evaporation; setNextEvapDate.
-        if self.next_evap_date <= date {
-            self.next_evap_date = date + 365.;
-        }
+        self.climate
+            .set_state(date, self.input.start, self.input.end, &self.input.series)?;
         if self.input.subcatch.is_empty() {
             self.old_time = self.new_time;
             #[allow(clippy::cast_precision_loss)]
@@ -684,6 +697,7 @@ impl Runoff {
             } else {
                 let s = self.input.gages[j].series;
                 let series = &self.input.series[s];
+                self.input.gages[j].rain_factor = self.climate.rain_factor;
                 self.input.gages[j].set_state(series, date);
             }
             if self.input.gages[j].rainfall > 0.0 {
@@ -809,10 +823,19 @@ impl Runoff {
         let rainfall = self.input.subcatch[j]
             .gage
             .map_or(0.0, |g| self.input.gages[g].rainfall / u.rainfall());
-        let factors = self.factors;
-        let evap = self.input.evap_rate;
-        let dry_only = self.input.evap_dry_only;
+        let evap = self.climate.evap_rate;
+        let dry_only = self.climate.dry_only();
+        // infil_setInfilFactor, with the month of the step's start (OldRunoffTime).
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let month = (month_of_year(self.date_of(self.old_time)) - 1) as usize;
         let sc = &mut self.input.subcatch[j];
+        let factors = Factors {
+            infil: sc
+                .infil_pattern
+                .map_or(self.climate.hydcon_factor, |p| p[month]),
+            recovery: self.climate.recovery_factor,
+        };
+        self.factors = factors;
         let non_lid = sc.area - sc.lid_area;
         let v_runon = sc.runon * tstep * non_lid;
         v.inflow = v_runon + sc.depth() * non_lid;
@@ -828,7 +851,9 @@ impl Runoff {
         if non_lid > 0.0 {
             for i in 0..3 {
                 let area = non_lid * sc.sub_area[i].f_area;
-                let r = subarea_runoff(sc, i, area, net_precip, evap_rate, tstep, factors, &mut v);
+                let r = subarea_runoff(
+                    sc, i, area, net_precip, evap_rate, tstep, factors, month, &mut v,
+                );
                 sc.sub_area[i].runoff = r;
                 runoff += r * area;
             }
@@ -863,10 +888,10 @@ impl Runoff {
         if sc.lids.is_empty() {
             return;
         }
-        let evap_rate = if self.input.evap_dry_only && sc.rainfall > 0.0 {
+        let evap_rate = if self.climate.dry_only() && sc.rainfall > 0.0 {
             0.0
         } else {
-            self.input.evap_rate
+            self.climate.evap_rate
         };
         // findNativeInfil
         let non_lid = sc.area - sc.lid_area;
@@ -1146,6 +1171,7 @@ fn subarea_runoff(
     evap: f64,
     tstep: f64,
     factors: Factors,
+    month: usize,
     v: &mut Vols,
 ) -> f64 {
     if area == 0.0 {
@@ -1163,6 +1189,7 @@ fn subarea_runoff(
             .as_mut()
             .map_or(0.0, |o| o.infil(factors, tstep, precip, inflow, depth));
     }
+    let (dstore_pattern, nperv_pattern) = (sc.dstore_pattern, sc.nperv_pattern);
     let a = &mut sc.sub_area[i];
     a.inflow += precip;
     surf_moisture += a.inflow;
@@ -1173,8 +1200,25 @@ fn subarea_runoff(
         v.pevap += v.evap;
     }
     v.infil += infil * area * tstep;
-    let alpha = a.alpha;
-    let d_store = a.d_store;
+    let mut alpha = a.alpha;
+    let mut d_store = a.d_store;
+    // adjustSubareaParams: monthly pervious depression storage and roughness.
+    if i == PERV {
+        if let Some(p) = dstore_pattern {
+            let f = p[month];
+            if f >= 0.0 {
+                d_store *= f;
+            }
+        }
+        if let Some(p) = nperv_pattern {
+            let f = p[month];
+            if f <= 0.0 {
+                alpha = 0.0;
+            } else {
+                alpha /= f;
+            }
+        }
+    }
     if surf_evap + infil >= surf_moisture {
         a.depth = 0.0;
     } else {

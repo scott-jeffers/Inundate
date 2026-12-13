@@ -27,21 +27,21 @@ Callgrind on main (`72aa363` plus the runoff port, #103), first 16 h, 37.1 × 10
 
 **Speed** (wall clock, three alternating runs each, 4-core Xeon 2.1 GHz, timing result): main 9.08, 8.74, 8.93 s; this change 5.65, 5.57, 5.72 s. That is 1.58× faster. EPA SWMM 5.2.4 takes 1.31 s on the same machine.
 
-**Results move, but far less than the step's own error.** Node depths at every 5 min report time, against main and against main run at a quarter of the Courant number with steps of at most 0.5 s ("tight"):
+**Results move, but far less than the step's own error.** Node depths (the model is in US units, so in feet; an earlier version of this note gave them in metres by mistake) at every 5 min report time, against main and against main run at a quarter of the Courant number with steps of at most 0.5 s ("tight"):
 
 | | p99 | max | mean |
 |---|---|---|---|
-| main vs tight | 3.70 × 10⁻² m | 0.715 m | 1.82 × 10⁻³ m |
-| this change vs tight | 3.70 × 10⁻² m | 0.715 m | 1.82 × 10⁻³ m |
-| this change vs main | 4.3 × 10⁻⁴ m | 2.32 × 10⁻² m | 1.6 × 10⁻⁵ m |
+| main vs tight | 3.70 × 10⁻² ft | 0.715 ft | 1.82 × 10⁻³ ft |
+| this change vs tight | 3.70 × 10⁻² ft | 0.715 ft | 1.82 × 10⁻³ ft |
+| this change vs main | 4.3 × 10⁻⁴ ft | 2.32 × 10⁻² ft | 1.6 × 10⁻⁵ ft |
 
 Inflow and outflow volumes are unchanged to the printed 10⁻³ m³ (10,332.161 m³ in, 10,301.011 m³ out). Solver work fell slightly (168,262 against 168,771 linear solves).
 
-**Why a 10⁻¹³ change moves depths by up to 2.3 cm.** The largest difference is at MH079 at 2,700 s, while dry pipes first wet. With 5 s steps, main's depth there rises to 5.7 cm and falls back to 4.0 cm. This change rises smoothly to 3.4 cm, and the tight run to 3.1 cm. Changing only the area formula (change 1) moves C094's flow at 1,800 s from 0.0053 to 0.0077 m³/s. So the engine at 5 s steps amplifies rounding while dry pipes wet, a property of main and not of this change. Over the first 90 minutes both builds sit 2.1 × 10⁻² m (p99) from the tight run.
+**Why a 10⁻¹³ change moves depths by up to 0.023 ft.** The largest difference is at MH079 at 2,700 s, while dry pipes first wet. With 5 s steps, main's depth there rises to 0.057 ft and falls back to 0.040 ft. This change rises smoothly to 0.034 ft, and the tight run to 0.031 ft. Changing only the area formula (change 1) moves C094's flow at 1,800 s from 0.0053 to 0.0077 cfs. So the engine at 5 s steps amplifies rounding while dry pipes wet, a property of main and not of this change. Over the first 90 minutes both builds sit 2.1 × 10⁻² ft (p99) from the tight run.
 
 **Gates.** `cargo test --workspace --release` passes, including `critical_depth_agrees_with_bisection` (3,000 circles and trapezoids within 10⁻¹³ of the depth). The quick gate runs in CI.
 
 ## Open
 
-- Main's 0.715 m largest difference from the tight run (5 s steps, at the storm peak) is worth its own study: the time step, not the geometry, sets accuracy on this model.
+- Main's 0.715 ft largest difference from the tight run (5 s steps, at the storm peak) is worth its own study: the time step, not the geometry, sets accuracy on this model. Studied in `drexel-empty-manholes.md`.
 - Still in the profile: the conjugate gradient, allocations in `newton::solve`, and `stable_dt`'s repeat of the step's critical depths.

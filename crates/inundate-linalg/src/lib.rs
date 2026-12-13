@@ -231,8 +231,16 @@ impl SymmetricCsr {
     /// entry off the diagonal, in increasing order: both from one pass over the entries.
     #[must_use]
     pub fn diagonal_and_coupled_rows(&self) -> (Vec<f64>, Vec<usize>) {
-        let mut d = vec![0.0; self.n];
-        let mut coupled = Vec::new();
+        let (mut d, mut coupled) = (Vec::new(), Vec::new());
+        self.diagonal_and_coupled_rows_into(&mut d, &mut coupled);
+        (d, coupled)
+    }
+
+    /// [`Self::diagonal_and_coupled_rows`], into the given vectors, which are cleared first.
+    pub fn diagonal_and_coupled_rows_into(&self, d: &mut Vec<f64>, coupled: &mut Vec<usize>) {
+        d.clear();
+        d.resize(self.n, 0.0);
+        coupled.clear();
         for i in 0..self.n {
             let mut off = false;
             for k in self.row_ptr[i]..self.row_ptr[i + 1] {
@@ -246,7 +254,6 @@ impl SymmetricCsr {
                 coupled.push(i);
             }
         }
-        (d, coupled)
     }
 
     /// The entries of row `i` as `(column, value)` pairs.
@@ -519,38 +526,65 @@ pub fn pcg(a: &SymmetricCsr, b: &[f64], x: &mut [f64], opts: CgOptions) -> CgSta
 pub fn solve(a: &SymmetricCsr, b: &[f64], x: &mut [f64], opts: CgOptions) -> CgStats {
     let n = a.dim();
     assert!(b.len() == n && x.len() == n, "dimension mismatch");
-    let (diag, active) = a.diagonal_and_coupled_rows();
-    let saved = x.to_vec();
-    if ldl::solve_rows(a, b, x, &active) {
+    let direct = SOLVE_SCRATCH.with(|s| {
+        let s = &mut *s.borrow_mut();
+        a.diagonal_and_coupled_rows_into(&mut s.diag, &mut s.active);
+        s.saved.clear();
+        s.saved.extend_from_slice(x);
+        if !ldl::solve_rows(a, b, x, &s.active) {
+            return None;
+        }
         // Rows that are their own equation, as in `pcg`.
-        let mut coupled = vec![false; n];
-        for &i in &active {
-            coupled[i] = true;
+        s.coupled.clear();
+        s.coupled.resize(n, false);
+        for &i in &s.active {
+            s.coupled[i] = true;
         }
         for i in 0..n {
-            if !coupled[i] && diag[i] != 0.0 {
-                x[i] = b[i] / diag[i];
+            if !s.coupled[i] && s.diag[i] != 0.0 {
+                x[i] = b[i] / s.diag[i];
             }
         }
-        let mut r = vec![0.0; n];
-        a.mul_vec(x, &mut r);
+        s.r.clear();
+        s.r.resize(n, 0.0);
+        a.mul_vec(x, &mut s.r);
         let residual = b
             .iter()
-            .zip(&r)
+            .zip(&s.r)
             .map(|(b, ax)| (b - ax) * (b - ax))
             .sum::<f64>()
             .sqrt();
         let target = opts.rtol * norm(b) + opts.atol;
         if residual <= target.max(f64::MIN_POSITIVE) {
-            return CgStats {
-                iterations: 0,
-                residual,
-                converged: true,
-            };
+            Some(residual)
+        } else {
+            x.copy_from_slice(&s.saved);
+            None
         }
+    });
+    match direct {
+        Some(residual) => CgStats {
+            iterations: 0,
+            residual,
+            converged: true,
+        },
+        None => pcg(a, b, x, opts),
     }
-    x.copy_from_slice(&saved);
-    pcg(a, b, x, opts)
+}
+
+/// Working arrays for [`solve`], kept per thread so that a solve allocates nothing.
+#[derive(Default)]
+struct SolveScratch {
+    diag: Vec<f64>,
+    active: Vec<usize>,
+    saved: Vec<f64>,
+    coupled: Vec<bool>,
+    r: Vec<f64>,
+}
+
+thread_local! {
+    static SOLVE_SCRATCH: std::cell::RefCell<SolveScratch> =
+        std::cell::RefCell::new(SolveScratch::default());
 }
 
 /// Dense Cholesky solve of `A x = b` for symmetric positive definite `A`. Returns `None` if a

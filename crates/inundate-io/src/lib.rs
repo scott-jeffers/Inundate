@@ -1096,14 +1096,20 @@ pub fn series_mean(pts: &[(f64, f64)], t0: f64, t1: f64) -> f64 {
     // which is exact for a linear piece.
     let lo = pts.partition_point(|p| p.0 <= t0);
     let hi = pts.partition_point(|p| p.0 < t1);
-    let mut cuts: Vec<f64> = Vec::with_capacity(hi.saturating_sub(lo) + 2);
-    cuts.push(t0);
-    cuts.extend(pts[lo..hi.max(lo)].iter().map(|p| p.0));
-    cuts.push(t1);
-    let area: f64 = cuts
-        .windows(2)
-        .map(|w| 0.5 * (at(w[0]) + at(w[1])) * (w[1] - w[0]))
-        .sum();
+    // The cuts t0, the breakpoints inside, t1, in order, without collecting them: this runs
+    // for every hydrograph on every step. Summed from −0.0 in the same order as
+    // `Iterator::sum`, so the mean is unchanged bit for bit.
+    let cuts = std::iter::once(t0)
+        .chain(pts[lo..hi.max(lo)].iter().map(|p| p.0))
+        .chain(std::iter::once(t1));
+    let mut area = -0.0;
+    let mut prev: Option<f64> = None;
+    for c in cuts {
+        if let Some(a) = prev {
+            area += 0.5 * (at(a) + at(c)) * (c - a);
+        }
+        prev = Some(c);
+    }
     area / (t1 - t0)
 }
 

@@ -302,7 +302,28 @@ pub fn solve<V: std::borrow::Borrow<VolumeFn>>(
     eta: &mut [f64],
     opts: &NewtonOptions,
 ) -> Result<NewtonStats, SolveError> {
+    let beds: Vec<f64> = volumes.iter().map(|v| v.borrow().bottom()).collect();
+    solve_known_beds(volumes, &beds, edges, anchors, b, eta, opts)
+}
+
+/// [`solve`], given each volume's `VolumeFn::bottom` in `beds`, exactly. A manhole's bottom is
+/// the lowest of its parts, found by a search; found once in [`solve`], it is handed to each
+/// group's solve rather than found again there.
+fn solve_known_beds<V: std::borrow::Borrow<VolumeFn>>(
+    volumes: &[V],
+    beds: &[f64],
+    edges: &[Edge],
+    anchors: &[(usize, f64, f64)],
+    b: &[f64],
+    eta: &mut [f64],
+    opts: &NewtonOptions,
+) -> Result<NewtonStats, SolveError> {
     let n = volumes.len();
+    debug_assert!(
+        beds.len() == n
+            && (0..n).all(|i| beds[i].to_bits() == volumes[i].borrow().bottom().to_bits()),
+        "beds must be the volumes' bottoms"
+    );
     if b.len() != n || eta.len() != n {
         return Err(SolveError::BadInput(
             "volumes, b and eta must have equal length".into(),
@@ -382,7 +403,7 @@ pub fn solve<V: std::borrow::Borrow<VolumeFn>>(
     // in representing levels scales with depths, not with absolute elevations.
     let datum = (0..n)
         .filter(|&i| connected[i])
-        .map(|i| volumes[i].borrow().bottom())
+        .map(|i| beds[i])
         .fold(f64::INFINITY, f64::min);
     let datum = if datum.is_finite() { datum } else { 0.0 };
 
@@ -435,9 +456,11 @@ pub fn solve<V: std::borrow::Borrow<VolumeFn>>(
             let set = &members[c];
             let sub_volumes = &group_volumes[c];
             let sub_b: Vec<f64> = set.iter().map(|&i| b[i]).collect();
+            let sub_beds: Vec<f64> = set.iter().map(|&i| beds[i]).collect();
             let mut sub_eta: Vec<f64> = set.iter().map(|&i| eta[i]).collect();
-            let r = solve(
+            let r = solve_known_beds(
                 sub_volumes,
+                &sub_beds,
                 &sub_edges[c],
                 &sub_anchors[c],
                 &sub_b,
@@ -536,10 +559,7 @@ pub fn solve<V: std::borrow::Borrow<VolumeFn>>(
     let p_slope = |i: usize, y: f64| volumes[i].borrow().p_slope(y + datum);
     let q_slope = |i: usize, y: f64| volumes[i].borrow().q_slope(y + datum);
     // Each volume's bottom, once: a manhole's is the lowest of its parts, found by a search.
-    let bottoms: Vec<f64> = volumes
-        .iter()
-        .map(|v| v.borrow().bottom() - datum)
-        .collect();
+    let bottoms: Vec<f64> = beds.iter().map(|&z| z - datum).collect();
     let bottom = |i: usize| bottoms[i];
 
     // (T y)_i from level differences, and the size of its terms for the tolerance: the flux

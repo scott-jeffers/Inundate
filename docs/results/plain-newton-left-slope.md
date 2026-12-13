@@ -26,9 +26,7 @@ A connected volume at or below its bed with a positive residual (`V + Tη − b 
 | Bellinge E6 (2021-07-31) | 2,346,301 → 1,419,607 (−39 %) | 278 → 253 s |
 | Exton_2D, 2 h coupled | 4,526,450 → 4,111,326 (−9 %) | 392 → 387 s |
 
-Wall time falls by much less than linear solves do. Two costs remain:
-- On Drexel, each Newton iteration also evaluates every volume function and flux.
-- On Bellinge and Exton, the nested iteration's outer iterations dominate: E3 takes 1.40 million outer iterations for 91,700 solves, about 15 per solve. That is the next target.
+Wall time falls by much less than linear solves do, because a linear solve is only part of a Newton iteration's cost: each iteration also evaluates every volume function and flux. On Bellinge almost all the work is plain Newton (2.02 of E3's 2.06 million linear solves). The run summary's "outer" count, 1.40 million on E3, sums one per group per solve: it counts groups (about 15 a solve), not nested iterations.
 
 ## Accuracy
 

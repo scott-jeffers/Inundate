@@ -329,6 +329,8 @@ pub fn parse_inp_in(
                 "GROUNDWATER",
                 "GWF",
                 "SNOWPACKS",
+                "HYDROGRAPHS",
+                "RDII",
             ]
             .contains(&name.as_str());
         if !known {
@@ -434,7 +436,8 @@ pub fn parse_inp_in(
         .transpose()?
         .filter(|&a| a > 0.0)
         .map(|a| a * len * len);
-    let has_subcatchments = !get("SUBCATCHMENTS").is_empty();
+    // RDII needs the hydrology too: its gages, wet step and climate adjustments.
+    let has_subcatchments = !get("SUBCATCHMENTS").is_empty() || !get("RDII").is_empty();
     for (k, v) in &opts {
         let used = [
             "FLOW_UNITS",
@@ -466,6 +469,7 @@ pub fn parse_inp_in(
                 "DRY_DAYS",
                 "IGNORE_GROUNDWATER",
                 "IGNORE_SNOWMELT",
+                "IGNORE_RDII",
             ]
             .contains(&k.as_str())
         {
@@ -1510,6 +1514,8 @@ ratings are supported",
             groundwater: rows("GROUNDWATER", 1)?,
             gwf: rows("GWF", 1)?,
             snowpacks: rows("SNOWPACKS", 1)?,
+            hydrographs: rows("HYDROGRAPHS", 1)?,
+            rdii: rows("RDII", 1)?,
             opt: &opt_fn,
             read_file: &read_file,
         };
@@ -1534,6 +1540,37 @@ ratings are supported",
                 q: None,
                 series: Some(pts.iter().map(|&(t, q)| [t, q * to_si]).collect()),
                 outside: Outside::Zero,
+            });
+        }
+        // RDII (rdii.c): each set of node flows held over its RDII step, as EPA SWMM's routing
+        // reads its interface file (routing.c, addRdiiInflows).
+        let rd = &report.record.rdii;
+        #[allow(clippy::cast_precision_loss)]
+        let step = rd.step as f64;
+        for (c, &n) in rd.nodes.iter().enumerate() {
+            if n >= n_volumes {
+                notes.push(format!(
+                    "RDII to outfall {} leaves the system there, as in EPA SWMM",
+                    nodes[n]
+                ));
+                continue;
+            }
+            let to_si = report.units.qcf * flow;
+            let mut pts: Vec<[f64; 2]> = Vec::new();
+            for (k, (t, q)) in rd.flows.iter().enumerate() {
+                pts.push([*t, f64::from(q[c]) * to_si]);
+                if rd.flows.get(k + 1).is_none_or(|next| next.0 != t + step) {
+                    pts.push([t + step, 0.0]);
+                }
+            }
+            if pts.is_empty() {
+                continue;
+            }
+            inflows.push(RawInflow {
+                node: nodes[n].clone(),
+                q: None,
+                series: Some(pts),
+                outside: Outside::Steps,
             });
         }
         Some(report)

@@ -6,12 +6,14 @@ Needs swmm-toolkit 0.17.0 (EPA SWMM 5.2.4): ``pip install swmm-toolkit==0.17.0``
 
 Modes:
 
-``latflow OUT.csv [--every S]``
+``latflow OUT.csv [--every S] [--stride N] [--nodes A,B]``
     Each node's external (lateral) inflow at the start of every routing step (or of those
     that start on a multiple of ``S`` seconds), in the file's
     flow units: ``t,node,Q`` with ``t`` in seconds after the simulation start. EPA SWMM
     evaluates external inflows at the start of each routing step (``routing.c``,
     ``routing_execute``), so these are the values its inflow time series give at ``t``.
+    ``--stride N`` keeps every Nth routing step only (EPA SWMM's first step is shorter, so
+    later steps need not start on round times), and ``--nodes`` only the nodes named.
 
 ``report OUT.csv``
     EPA SWMM's own report-time results in Inundate's results contract
@@ -47,7 +49,7 @@ import tempfile
 from swmm.toolkit import output, shared_enum, solver
 
 
-def latflow(inp, out, every):
+def latflow(inp, out, every, stride=1, only=None):
     with tempfile.TemporaryDirectory() as tmp:
         rpt, bout = os.path.join(tmp, "m.rpt"), os.path.join(tmp, "m.out")
         solver.swmm_open(inp, rpt, bout)
@@ -56,16 +58,19 @@ def latflow(inp, out, every):
             solver.project_get_id(shared_enum.ObjectType.NODE, i)
             for i in range(solver.project_get_count(shared_enum.ObjectType.NODE))
         ]
-        rows, before = [], 0.0
+        rows, before, k = [], 0.0, -1
         while True:
             after = solver.swmm_step()
             if after == 0.0:
                 break
+            k += 1
             t = round(before * 86400.0, 3)
-            if every and abs(t / every - round(t / every)) > 1e-9:
+            if (every and abs(t / every - round(t / every)) > 1e-9) or k % stride:
                 before = after
                 continue
             for i, n in enumerate(nodes):
+                if only and n not in only:
+                    continue
                 q = solver.node_get_result(i, shared_enum.NodeResult.LATERAL_INFLOW)
                 rows.append((t, n, repr(q)))
             before = after
@@ -198,12 +203,15 @@ def main():
     ap.add_argument("out")
     ap.add_argument("--snow", action="store_true", help="runoff: add a snow depth column")
     ap.add_argument("--gw", action="store_true", help="runoff: add groundwater columns and totals")
+    ap.add_argument("--stride", type=int, default=1, help="latflow: keep every Nth routing step")
+    ap.add_argument("--nodes", default="", help="latflow: only these nodes (comma separated)")
     ap.add_argument("--every", type=float, default=0.0, help="latflow, storage: keep steps starting on multiples of this many seconds")
     a = ap.parse_args()
     if solver.swmm_version_info() != "5.2.4":
         sys.exit(f"expected EPA SWMM 5.2.4, found {solver.swmm_version_info()}")
     if a.mode == "latflow":
-        latflow(os.path.abspath(a.inp), a.out, a.every)
+        only = set(a.nodes.split(",")) if a.nodes else None
+        latflow(os.path.abspath(a.inp), a.out, a.every, a.stride, only)
     elif a.mode == "storage":
         storage(os.path.abspath(a.inp), a.out, a.every)
     elif a.mode == "runoff":

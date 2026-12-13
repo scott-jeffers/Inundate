@@ -11,6 +11,7 @@ use inundate_hydrology::infil::{Infil, Method};
 use inundate_hydrology::lid::{DrainTo, LidProc, LidType, LidUnit};
 use inundate_hydrology::mathexpr::Expr;
 use inundate_hydrology::rain::{RainFileGage, RainRecord, read_rain_file};
+use inundate_hydrology::rdii::{self, RdiiInflow, UnitHyd};
 use inundate_hydrology::snow::{self, Snowmelt, Snowpack};
 use inundate_hydrology::table::series_from_file;
 use inundate_hydrology::{Input, Outlet, RouteTo, Runoff, RunoffRecord, Subcatch, Units};
@@ -25,6 +26,8 @@ pub struct RunoffReport {
     pub record: RunoffRecord,
     /// `UCF(LANDAREA)`-style factors of the file, for reporting volumes.
     pub units: Units,
+    /// The node ids that the record's node indices refer to.
+    pub node_ids: Vec<String>,
 }
 
 /// A section's rows.
@@ -65,6 +68,8 @@ pub(crate) struct Sections<'a> {
     pub groundwater: Rows,
     pub gwf: Rows,
     pub snowpacks: Rows,
+    pub hydrographs: Rows,
+    pub rdii: Rows,
     pub opt: &'a dyn Fn(&str) -> Option<String>,
     /// Reads a file named in the deck (relative to the deck's folder).
     pub read_file: &'a dyn Fn(&str) -> Result<String, String>,
@@ -664,6 +669,8 @@ pub(crate) fn run(
                 .into());
         }
     }
+    let (unit_hyds, rdii_inflows, ignore_rdii) =
+        read_rdii(s, &units, &gage_ix, &node_ix, &mut gages)?;
     let (aquifers, ignore_groundwater) = read_groundwater(
         s,
         &units,
@@ -689,6 +696,9 @@ pub(crate) fn run(
         ignore_groundwater,
         snowmelts,
         ignore_snowmelt,
+        unit_hyds,
+        rdii_inflows,
+        ignore_rdii,
     })?;
     let subcatch_ids = runoff
         .subcatchments()
@@ -700,7 +710,126 @@ pub(crate) fn run(
         subcatch_ids,
         record,
         units,
+        node_ids: nodes.to_vec(),
     })
+}
+
+/// `[HYDROGRAPHS]` and `[RDII]` as EPA SWMM reads them (`rdii_readUnitHydParams`,
+/// `readOldUHFormat`, `rdii_readRdiiInflow`), with `IGNORE_RDII`. A gage named by a unit
+/// hydrograph group counts as used, as in EPA SWMM.
+#[allow(clippy::type_complexity)]
+fn read_rdii(
+    s: &Sections<'_>,
+    units: &Units,
+    gage_ix: &HashMap<String, usize>,
+    node_ix: &HashMap<&str, usize>,
+    gages: &mut [Gage],
+) -> Result<(Vec<UnitHyd>, Vec<RdiiInflow>, bool), String> {
+    let mut uh_ix: HashMap<String, usize> = HashMap::new();
+    let mut uhs: Vec<UnitHyd> = Vec::new();
+    for r in &s.hydrographs {
+        uh_ix.entry(r[0].clone()).or_insert_with(|| {
+            uhs.push(UnitHyd::new(&r[0]));
+            uhs.len() - 1
+        });
+    }
+    let num = |t: &str, id: &str| get_double(t).ok_or_else(|| format!("unit hydrograph {id}: {t}"));
+    for r in &s.hydrographs {
+        let j = uh_ix[&r[0]];
+        if r.len() == 2 {
+            let g = *gage_ix.get(&r[1]).ok_or_else(|| {
+                format!("unit hydrograph {} names unknown rain gage {}", r[0], r[1])
+            })?;
+            uhs[j].rain_gage = g;
+            gages[g].is_used = true;
+            continue;
+        }
+        if r.len() < 6 {
+            return Err(format!(
+                "[HYDROGRAPHS] line needs 6 fields: {}",
+                r.join(" ")
+            ));
+        }
+        // datetime_findMonth: the first three letters, ignoring case.
+        let b = r[1].to_ascii_uppercase();
+        let m = [
+            "JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC",
+        ]
+        .iter()
+        .position(|w| b.len() >= 3 && &b[..3] == *w)
+        .map_or(0, |i| i + 1);
+        if m == 0 && !kw(&r[1], "ALL") {
+            return Err(format!("unit hydrograph {}: month {}", r[0], r[1]));
+        }
+        if let Some(k) = rdii::UH_TYPES.iter().position(|w| kw(&r[2], w)) {
+            let mut x = [0.0; 6];
+            for i in 0..3 {
+                x[i] = num(&r[i + 3], &r[0])?;
+            }
+            for i in 3..6 {
+                if r.len() > i + 3 {
+                    x[i] = num(&r[i + 3], &r[0])?;
+                }
+            }
+            uhs[j].set_params(k, m, &x);
+        } else {
+            // readOldUHFormat: three R-T-K sets, then the initial abstraction.
+            if r.len() < 11 {
+                return Err(format!(
+                    "[HYDROGRAPHS] line needs 11 fields: {}",
+                    r.join(" ")
+                ));
+            }
+            let mut p = [0.0; 9];
+            for i in 0..9 {
+                p[i] = num(&r[i + 2], &r[0])?;
+            }
+            let mut x = [0.0; 6];
+            for i in 0..3 {
+                if r.len() > i + 11 {
+                    x[i + 3] = num(&r[i + 11], &r[0])?;
+                }
+            }
+            for k in 0..3 {
+                for i in 0..3 {
+                    x[i] = p[3 * k + i];
+                    uhs[j].set_params(k, m, &x);
+                }
+            }
+        }
+    }
+    let mut by_node: HashMap<usize, RdiiInflow> = HashMap::new();
+    for r in &s.rdii {
+        if r.len() < 3 {
+            return Err(format!("[RDII] line needs 3 fields: {}", r.join(" ")));
+        }
+        let node = *node_ix
+            .get(r[0].as_str())
+            .ok_or_else(|| format!("[RDII] names unknown node {}", r[0]))?;
+        let unit_hyd = *uh_ix
+            .get(&r[1])
+            .ok_or_else(|| format!("[RDII] names unknown unit hydrograph {}", r[1]))?;
+        let a = get_double(&r[2])
+            .filter(|a| *a >= 0.0)
+            .ok_or_else(|| format!("RDII of {}: area {}", r[0], r[2]))?;
+        by_node.insert(
+            node,
+            RdiiInflow {
+                node,
+                unit_hyd,
+                area: a / units.landarea(),
+            },
+        );
+    }
+    let mut inflows: Vec<RdiiInflow> = by_node.into_values().collect();
+    inflows.sort_by_key(|f| f.node);
+    let ignore = match (s.opt)("IGNORE_RDII") {
+        None => false,
+        Some(v) if kw(&v, "YES") => true,
+        Some(v) if kw(&v, "NO") => false,
+        Some(v) => return Err(format!("IGNORE_RDII {v}")),
+    };
+    Ok((uhs, inflows, ignore))
 }
 
 /// `[AQUIFERS]`, `[GROUNDWATER]` and `[GWF]` as EPA SWMM reads them

@@ -5,7 +5,7 @@
 //! one written out in spec Section 5.2.1.
 
 use inundate_geom::VolumeFn;
-use inundate_linalg::{CgOptions, CsrBuilder, pcg};
+use inundate_linalg::{CgOptions, CsrBuilder, solve as linear_solve};
 use std::cell::RefCell;
 
 thread_local! {
@@ -711,7 +711,7 @@ pub fn solve<V: std::borrow::Borrow<VolumeFn>>(
             m.set_diagonal(&t, &diag_pos, &d);
             let rhs: Vec<f64> = r.iter().map(|v| -v).collect();
             let mut delta = vec![0.0; n];
-            let cg = pcg(&m, &rhs, &mut delta, opts.cg);
+            let cg = linear_solve(&m, &rhs, &mut delta, opts.cg);
             stats.linear_solves += 1;
             stats.cg_iterations += cg.iterations;
             stats.plain_linear_solves += 1;
@@ -813,7 +813,7 @@ pub fn solve<V: std::borrow::Borrow<VolumeFn>>(
             m.set_diagonal(&t, &diag_pos, &d);
             let rhs: Vec<f64> = r.iter().map(|v| -v).collect();
             let mut delta = vec![0.0; n];
-            let cg = pcg(&m, &rhs, &mut delta, opts.cg);
+            let cg = linear_solve(&m, &rhs, &mut delta, opts.cg);
             stats.linear_solves += 1;
             stats.cg_iterations += cg.iterations;
             stats.unconverged_linear_solves += usize::from(!cg.converged);

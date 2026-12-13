@@ -46,6 +46,17 @@ inundate-qaqc run C:\Models\model.inp --engines swmm5,openswmm,inundate,inundate
 inundate-qaqc compare C:\Models\model.inp RUN_A RUN_B --kind link --var flow
 ```
 
+## Bellinge example
+
+`examples/bellinge.py OUT_DIR` downloads OpenSWMM's bundled Bellinge 1D/2D example (the storm of 29 June 2012) and writes two models to add to the dashboard:
+
+- `OUT_DIR/swmm5/runs/B2012_compat.inp`: 1,020 nodes and 1,044 links, which all four engine options run. It is made the way `scripts/bellinge/README.md` describes: EPA SWMM's runoff becomes direct inflows, and Inundate-compatible changes are listed in `B2012_compat_changes.txt`.
+- `OUT_DIR/openswmm2d/BellingeSWMM_v021_nopervious.inp`: the coupled 1D/2D model as published. Only OpenSWMM 6 runs it (about 5 minutes on 4 cores), and its surface shows on the map.
+
+```powershell
+python tools/qaqc/examples/bellinge.py C:\Models\Bellinge
+```
+
 ## Notes
 
 - The workspace holds each run as `runs/<model>/<run>/` with `meta.json`, `results.npz` (every report time of every node and link), `log.txt` and the engine's `model.rpt`. Delete a run from the dashboard or the folder.

@@ -888,7 +888,7 @@ impl Trapezoid {
 }
 
 /// Wetted perimeter of a circular segment of depth `h` in a circle of diameter `d`:
-/// `d θ / 2 = 2 d asin(√(h/d))`, clamped to `[0, π d]`.
+/// `d θ / 2 = 2 d asin(√(h/d))`, clamped to `[0, π d]`, with [`asin_unit`].
 #[must_use]
 pub fn circle_perimeter(d: f64, h: f64) -> f64 {
     if h <= 0.0 {
@@ -896,7 +896,7 @@ pub fn circle_perimeter(d: f64, h: f64) -> f64 {
     } else if h >= d {
         PI * d
     } else {
-        2.0 * d * (h / d).sqrt().asin()
+        2.0 * d * asin_unit((h / d).sqrt())
     }
 }
 
@@ -943,13 +943,63 @@ fn adaptive_gauss8(f: &impl Fn(f64) -> f64, a: f64, b: f64, tol: f64, depth: u32
 #[must_use]
 pub fn circle_half_area(d: f64) -> f64 {
     static THETA: std::sync::LazyLock<f64> =
-        std::sync::LazyLock::new(|| 4.0 * 0.5f64.sqrt().asin());
+        std::sync::LazyLock::new(|| 4.0 * asin_unit(0.5f64.sqrt()));
     d * d * *THETA / 8.0
+}
+
+/// `asin(s)` for `0 ≤ s < 1`, the only arguments the circle's geometry passes.
+///
+/// Ported from the Rust `libm` crate (MIT; `src/math/asin.rs`), itself from FreeBSD's
+/// `msun/src/e_asin.c`, under this notice:
+///
+/// Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
+/// Developed at SunSoft, a Sun Microsystems, Inc. business.
+/// Permission to use, copy, modify, and distribute this software is freely granted,
+/// provided that this notice is preserved.
+///
+/// The same algorithm as the platform's `asin` on Linux (glibc), without the sign, NaN,
+/// `|s| ≥ 1` and errno handling, and the same on every platform.
+#[inline]
+fn asin_unit(s: f64) -> f64 {
+    const PIO2_HI: f64 = f64::from_bits(0x3ff9_21fb_5444_2d18);
+    const PIO2_LO: f64 = f64::from_bits(0x3c91_a626_3314_5c07);
+    const P_S0: f64 = f64::from_bits(0x3fc5_5555_5555_5555);
+    const P_S1: f64 = f64::from_bits(0xbfd4_d612_03eb_6f7d);
+    const P_S2: f64 = f64::from_bits(0x3fc9_c155_0e88_4455);
+    const P_S3: f64 = f64::from_bits(0xbfa4_8228_b568_8f3b);
+    const P_S4: f64 = f64::from_bits(0x3f49_efe0_7501_b288);
+    const P_S5: f64 = f64::from_bits(0x3f02_3de1_0dfd_f709);
+    const Q_S1: f64 = f64::from_bits(0xc003_3a27_1c8a_2d4b);
+    const Q_S2: f64 = f64::from_bits(0x4000_2ae5_9c59_8ac8);
+    const Q_S3: f64 = f64::from_bits(0xbfe6_066c_1b8d_0159);
+    const Q_S4: f64 = f64::from_bits(0x3fb3_b8c5_b12e_9282);
+    // The constants as bit patterns, as the source gives them in its comments.
+    let r = |z: f64| {
+        let p = z * (P_S0 + z * (P_S1 + z * (P_S2 + z * (P_S3 + z * (P_S4 + z * P_S5)))));
+        let q = 1.0 + z * (Q_S1 + z * (Q_S2 + z * (Q_S3 + z * Q_S4)));
+        p / q
+    };
+    if s < 0.5 {
+        if s < f64::from_bits(0x3e50_0000_0000_0000) {
+            return s;
+        }
+        return s + s * r(s * s);
+    }
+    let z = (1.0 - s) * 0.5;
+    let sq = z.sqrt();
+    let rz = r(z);
+    if s >= f64::from_bits(0x3fef_3333_0000_0000) {
+        PIO2_HI - (2.0 * (sq + sq * rz) - PIO2_LO)
+    } else {
+        let f = f64::from_bits(sq.to_bits() & 0xffff_ffff_0000_0000);
+        let c = (z - f * f) / (sq + f);
+        0.5 * PIO2_HI - (2.0 * sq * rz - (PIO2_LO - 2.0 * c) - (0.5 * PIO2_HI - 2.0 * f))
+    }
 }
 
 /// Area of a circular segment of depth `h` in a circle of diameter `d`, clamped to `[0, d]`.
 ///
-/// Uses `θ = 4 asin(√(h/d))` (equal to `2 acos(1 − 2h/d)`, but accurate for small `h`) and a
+/// Uses `θ = 4 asin(√(h/d))` ([`asin_unit`]; equal to `2 acos(1 − 2h/d)`, but accurate for small `h`) and a
 /// series for `θ − sin θ` when `θ` is small, to avoid cancellation.
 #[must_use]
 pub fn circle_area(d: f64, h: f64) -> f64 {
@@ -972,7 +1022,7 @@ pub fn circle_area_width(d: f64, h: f64) -> (f64, f64) {
     let s = x.sqrt();
     // From `d − h`, exact near the crown, rather than `1 − x`.
     let c = ((d - h) / d).sqrt();
-    let theta = 4.0 * s.asin();
+    let theta = 4.0 * asin_unit(s);
     let t_minus_sin = if theta < 0.05 {
         // θ − sin θ = θ³/6 − θ⁵/120 + θ⁷/5040 − θ⁹/362880 + …; for θ < 0.05 the next term is
         // below 1e-17 of the sum.
@@ -1059,6 +1109,26 @@ mod tests {
                 "at {lo}"
             );
         }
+    }
+
+    /// The ported `asin` is within 1 ulp of the platform's on `[0, 1)`, dense near both ends.
+    /// Against 200-bit references (mpmath, 299,581 points) its largest error is 0.81 ulp
+    /// (`docs/results/circle-asin.md`).
+    #[test]
+    fn asin_unit_matches_the_platform() {
+        let mut worst: f64 = 0.0;
+        let mut check = |s: f64| {
+            let (a, b) = (asin_unit(s), s.asin());
+            worst = worst.max((a - b).abs() / b.abs().max(f64::MIN_POSITIVE) / f64::EPSILON);
+        };
+        for i in 0..200_000 {
+            let u = f64::from(i) / 200_000.0;
+            check(u);
+            check(u.powi(8));
+            check(1.0 - u.powi(8).max(f64::EPSILON));
+        }
+        // Relative difference in units of ε: 1 ulp is at most 1 ε of the value.
+        assert!(worst <= 2.0, "worst {worst} ε");
     }
 
     /// The half-full shortcut is `circle_area` at half depth, bit for bit.

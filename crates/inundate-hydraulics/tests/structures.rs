@@ -1712,10 +1712,24 @@ fn roadway_weir_follows_epa_swmm_and_is_monotone() {
 /// enters inlet control at most once in a step and never leaves it in the step. When full at
 /// both ends forced it out, it left and re-entered in every pass: 3 re-solves a pass, and 6
 /// to 12 a step before the regime carried from pass to pass, and 3 a step after.
+///
+/// With the mean of the end depths at every Froude number, the culvert cycles in and out of
+/// inlet control (its flow swings from 0.28 to 0.93 m³/s under a steady 0.5), which enters it
+/// often: those runs keep the rule exercised. With the conduit depths weighted upstream (spec
+/// 3.1) the 5 and 20 m² cases no longer cycle: the culvert's flow rises to the inflow and never
+/// overshoots it (`docs/results/steep-conduits.md`).
 #[test]
 fn full_culverts_stay_under_inlet_control_in_a_step() {
     use inundate_hydraulics::culvert::InletControl;
-    for (area, inflow) in [(1.0, 2.0), (5.0, 0.5), (20.0, 0.5)] {
+    let cases = [
+        (1.0, 2.0, false),
+        (5.0, 0.5, false),
+        (20.0, 0.5, false),
+        (1.0, 2.0, true),
+        (5.0, 0.5, true),
+        (20.0, 0.5, true),
+    ];
+    for (area, inflow, upwind_area) in cases {
         let section = Section::circular(0.5);
         let culvert = Conduit {
             from: End::Volume(0),
@@ -1756,22 +1770,44 @@ fn full_culverts_stay_under_inlet_control_in_a_step() {
             face_area: Vec::new(),
             conduit_area: Vec::new(),
         };
-        let (mut entered, mut with_passes, opts) = (0, 0, StepOptions::default());
+        let opts = StepOptions {
+            upwind_area,
+            ..StepOptions::default()
+        };
+        let (mut entered, mut with_passes, mut last_q) = (0, 0, 0.0);
         for k in 0..40 {
             let dt = 5.0_f64.min(stable_dt(&net, &s, &opts, 0.9));
             let r = step(&net, &mut s, &[0.5, inflow], dt, &opts).expect("steps");
             assert!(
                 r.work.culvert_resolves <= 1,
-                "area {area}, step {k}: {:?}",
+                "area {area}, upwind {upwind_area}, step {k}: {:?}",
                 r.work
             );
             entered += r.work.culvert_resolves;
             with_passes += usize::from(r.work.pressure_resolves > 0);
+            if upwind_area && area > 1.0 {
+                // Rises to the inflow, never overshooting it, and never falls back.
+                assert!(
+                    s.q[0] >= last_q && s.q[0] <= 0.5,
+                    "area {area}, step {k}: {} after {last_q}",
+                    s.q[0]
+                );
+                last_q = s.q[0];
+                // The passes converge: each weights the pressure area as the step does, so
+                // a settled culvert takes none (they ran to the limit when they compared it
+                // with the unweighted mean).
+                assert!(
+                    k < 20 || r.pressure_resolves == 0,
+                    "area {area}, step {k}: {r:?}"
+                );
+            }
         }
-        // The case arises: the culvert enters inlet control, in steps with pressure passes.
-        assert!(
-            entered > 5 && with_passes > 5,
-            "area {area}: {entered}, {with_passes}"
-        );
+        if !upwind_area || area == 1.0 {
+            // The case arises: the culvert enters inlet control, in steps with pressure passes.
+            assert!(
+                entered > 5 && with_passes > 5,
+                "area {area}, upwind {upwind_area}: {entered}, {with_passes}"
+            );
+        }
     }
 }

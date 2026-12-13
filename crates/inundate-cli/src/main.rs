@@ -2,10 +2,10 @@
 //!
 //! ```text
 //! inundate run <network.json | model.inp> [--duration S] [--dt-max S] [--courant C]
-//!                             [--local-inertial] [--damped-advection] [--end-area-advection] [--partial-damping]
+//!                             [--local-inertial] [--damped-advection] [--end-area-advection] [--partial-damping] [--mean-areas]
 //!                             [--wave-courant C] [--theta T] [--threads N] [--max-segment M|none] [--swmm5] [--beyond-routing-step] [--out results.csv]
 //! inundate couple <coupling.json> [--dt-max S] [--courant C] [--local-inertial]
-//!                             [--damped-advection] [--end-area-advection] [--wave-courant C] [--theta T] [--threads N] [--out results.csv]
+//!                             [--damped-advection] [--end-area-advection] [--mean-areas] [--wave-courant C] [--theta T] [--threads N] [--out results.csv]
 //! inundate couple <coupling.json> --save-at T --save-state snapshot.txt [options]
 //! inundate couple <coupling.json> --state snapshot.txt [--for S | --steps N] [--final-state final.txt] [--out results.csv] [options]
 //! inundate run <model.inp> --save-at T --save-state snapshot.txt [options]
@@ -32,6 +32,8 @@
 //! compatibility mode for parity runs of a `.inp` file (spec 8): one link per conduit and the
 //! file's `NORMAL_FLOW_LIMITED` and `INERTIAL_DAMPING`. `--partial-damping` applies EPA SWMM's
 //! partial inertial damping to conduits in the core engine, for comparison (spec 4.3).
+//! `--mean-areas` takes every conduit's areas at the mean of its end depths, without the
+//! upstream weighting of supercritical flow, for comparison (spec 3.1).
 //!
 //! `run` writes the final state of a `network.json`, or every report step of an EPA SWMM 5
 //! `.inp` file (in the file's units); `couple` writes every output interval of a coupled
@@ -49,8 +51,8 @@ use inundate_io::{
 use std::process::ExitCode;
 
 const USAGE: &str = "usage: inundate run <network.json | model.inp> [--duration S] \
-[--dt-max S] [--courant C] [--local-inertial] [--damped-advection] [--end-area-advection] [--partial-damping] [--wave-courant C] [--theta T] [--threads N] [--max-segment M|none] [--swmm5] [--beyond-routing-step] [--out results.csv]\n       inundate couple <coupling.json> \
-[--dt-max S] [--courant C] [--local-inertial] [--damped-advection] [--end-area-advection] [--wave-courant C] [--theta T] [--threads N] [--out results.csv]\n       inundate couple <coupling.json> --save-at T --save-state snapshot.txt [options]\n       inundate couple <coupling.json> --state snapshot.txt [--for S | --steps N] [--final-state final.txt] [--out results.csv] [options]\n       inundate run <model.inp> --save-at T --save-state snapshot.txt [options]\n       inundate bench <model.inp> --state snapshot.txt (--steps N | --for S) [--out final-state.txt] [--bottoms bottoms.txt] [options]";
+[--dt-max S] [--courant C] [--local-inertial] [--damped-advection] [--end-area-advection] [--partial-damping] [--mean-areas] [--wave-courant C] [--theta T] [--threads N] [--max-segment M|none] [--swmm5] [--beyond-routing-step] [--out results.csv]\n       inundate couple <coupling.json> \
+[--dt-max S] [--courant C] [--local-inertial] [--damped-advection] [--end-area-advection] [--mean-areas] [--wave-courant C] [--theta T] [--threads N] [--out results.csv]\n       inundate couple <coupling.json> --save-at T --save-state snapshot.txt [options]\n       inundate couple <coupling.json> --state snapshot.txt [--for S | --steps N] [--final-state final.txt] [--out results.csv] [options]\n       inundate run <model.inp> --save-at T --save-state snapshot.txt [options]\n       inundate bench <model.inp> --state snapshot.txt (--steps N | --for S) [--out final-state.txt] [--bottoms bottoms.txt] [options]";
 
 struct Args {
     coupled: bool,
@@ -69,6 +71,7 @@ struct Args {
     local_inertial: bool,
     swmm5: bool,
     partial_damping: bool,
+    mean_areas: bool,
     damped: bool,
     end_area: bool,
     wave_courant: Option<f64>,
@@ -107,6 +110,7 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
         local_inertial: false,
         swmm5: false,
         partial_damping: false,
+        mean_areas: false,
         damped: false,
         end_area: false,
         wave_courant: None,
@@ -134,6 +138,7 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
             "--end-area-advection" => a.end_area = true,
             // EPA SWMM's partial inertial damping of conduit advection, for comparison (spec 4.3).
             "--partial-damping" => a.partial_damping = true,
+            "--mean-areas" => a.mean_areas = true,
             // The default since spec 4.3 adopted it; still accepted.
             "--stelling-duinmeijer" => a.damped = false,
             "--wave-courant" => a.wave_courant = Some(num(it.next(), "--wave-courant")?),
@@ -204,6 +209,7 @@ fn options(a: &Args) -> StepOptions {
         },
         conduit_advection: conduit_advection(a),
         conduit_damping: a.partial_damping,
+        upwind_area: !a.mean_areas,
         wave_courant: a.wave_courant,
         theta: a.theta,
         newton: NewtonOptions {
@@ -308,6 +314,7 @@ fn run_inp(a: &Args) -> Result<(), String> {
             );
         }
         im.options.conduit_damping = a.partial_damping;
+        im.options.upwind_area = !a.mean_areas;
     }
     for n in &im.notes {
         eprintln!("inundate: note: {n}");

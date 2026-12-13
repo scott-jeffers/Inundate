@@ -1183,6 +1183,10 @@ pub struct StepOptions {
     /// The SWMM 5 compatibility mode sets it from the file (spec 8); `--partial-damping` turns
     /// it on in the core engine, for comparison.
     pub conduit_damping: bool,
+    /// A conduit's friction radius and pressure area are weighted towards its upstream end as
+    /// the Froude number rises from 1/2 to 1 (spec 3.1). On by default; off restores the mean
+    /// of the end depths at every Froude number, for comparison.
+    pub upwind_area: bool,
     /// Least weight of the new flow in each structure's volume transfer over a step: 1/2 is
     /// trapezoidal (EPA SWMM averages old and new flows), 1 fully implicit. Each structure
     /// raises it to `1 − 1/z` when stiff (spec 6.1).
@@ -1337,6 +1341,7 @@ impl Default for StepOptions {
             experimental_theta: false,
             momentum: Momentum::Full,
             conduit_damping: false,
+            upwind_area: true,
             conduit_advection: ConduitAdvection::Upwind,
             structure_theta: 0.5,
             g: STANDARD_GRAVITY,
@@ -1665,17 +1670,14 @@ pub fn step(
 /// Whether any conduit's pressure area at `levels` differs from the one its step was solved
 /// with (`used`, `None` for conduits without a pressure term) by more than `PRESSURE_TOL` of
 /// its full area (spec 4.2).
-fn pressure_areas_moved(net: &Network, used: &[Option<f64>], levels: &[f64]) -> bool {
+fn pressure_areas_moved(net: &Network, used: &[Option<(f64, AreaWeight)>], levels: &[f64]) -> bool {
     let at = |e: End| match e {
         End::Volume(i) => levels[i],
         End::Head(h) => h,
     };
     net.conduits.iter().zip(used).any(|(k, &old)| {
-        old.is_some_and(|old| {
-            let new = k.section.mean_area(
-                (at(k.from) - k.z_from).max(0.0),
-                (at(k.to) - k.z_to).max(0.0),
-            );
+        old.is_some_and(|(old, weight)| {
+            let new = weight.pressure_area(k, at(k.from) - k.z_from, at(k.to) - k.z_to);
             (new - old).abs() > PRESSURE_TOL * k.section.area(k.section.depth())
         })
     })
@@ -1695,7 +1697,7 @@ fn step_once(
     guess: Option<&[f64]>,
     time_n: &mut TimeN,
     culverts: &mut CulvertPasses,
-) -> Result<(StepReport, Vec<Option<f64>>), SolveError> {
+) -> Result<(StepReport, PressureAreas), SolveError> {
     let nv = net.volumes.len();
     let nc = net.conduits.len();
     let nl = net.links();
@@ -1738,7 +1740,7 @@ fn step_once(
     let mut c = vec![0.0; nl];
     let mut q_old: Vec<f64> = vec![0.0; nl];
     // Each conduit's pressure area; `None` when dry at time `n` (default momentum only).
-    let mut pressure_area: Vec<Option<f64>> = vec![None; nc];
+    let mut pressure_area: PressureAreas = vec![None; nc];
     // Implicitness per link: θ for conduits, 1 for structures (spec 6.1).
     let mut th = vec![theta; nl];
     let ends: Vec<(End, End)> = net
@@ -1831,7 +1833,7 @@ fn step_once(
                 continue;
             }
             q_old[j] = q;
-            let h = 0.5 * (h_from.max(0.0) + h_to.max(0.0));
+            let (h, rho) = conduit_depth(k, q, h_from, h_to, g, opts.upwind_area);
             let area = k.section.area(h);
             let r = area / k.section.perimeter(h);
             let u = q / area;
@@ -1860,8 +1862,12 @@ fn step_once(
                 }
                 None => (h_from, h_to),
             };
-            let area_p = k.section.mean_area(p_from.max(0.0), p_to.max(0.0));
-            pressure_area[j] = Some(area_p);
+            let weight = AreaWeight {
+                rho,
+                forward: q >= 0.0,
+            };
+            let area_p = weight.pressure_area(k, p_from, p_to);
+            pressure_area[j] = Some((area_p, weight));
             c[j] = g * area_p / (k.length * denom);
             let mut adv = 0.0;
             if opts.momentum == Momentum::Full {
@@ -3055,6 +3061,59 @@ fn inertial_damping(u: f64, area: f64, top_width: f64, g: f64) -> f64 {
     }
 }
 
+/// A conduit's depth for its flow area, friction and advection, and the weight `ρ` on the mean
+/// (spec 3.1): the mean of its end depths, moved towards its upstream end's as the Froude number
+/// of the water entering it rises from 1/2 to 1 (`ρ` from 1 to 0), when `upwind` is set.
+/// Supercritical flow is governed from upstream; the centred mean made a steep chain's junction
+/// depths saw-tooth without end (`docs/results/steep-conduits.md`). The Froude number is the
+/// upstream end's, not the mean's: across a jump the mean of two unlike ends is no state of the
+/// flow, and on a pressurization front it called the bore's toe supercritical.
+fn conduit_depth(k: &Conduit, q: f64, h_from: f64, h_to: f64, g: f64, upwind: bool) -> (f64, f64) {
+    let (hf, ht) = (h_from.max(0.0), h_to.max(0.0));
+    let h = 0.5 * (hf + ht);
+    if !upwind || q == 0.0 {
+        return (h, 1.0);
+    }
+    let up = if q >= 0.0 { hf } else { ht };
+    // A full upstream end is pressurized: it has no free surface, and no Froude number
+    // governs it (as in EPA SWMM 5, `dwflow.c`, which weights only conduits not full).
+    if up >= k.section.depth() {
+        return (h, 1.0);
+    }
+    let a_up = k.section.area(up);
+    if a_up <= 0.0 {
+        return (h, 1.0);
+    }
+    let rho = inertial_damping(q / a_up, a_up, k.section.top_width(up), g);
+    (up + (h - up) * rho, rho)
+}
+
+/// Each conduit's pressure area in a pass and how it was weighted, `None` for a conduit without
+/// a pressure term.
+type PressureAreas = Vec<Option<(f64, AreaWeight)>>;
+
+/// How a conduit's pressure area is weighted over a step: `rho` on the mean of its end areas and
+/// `1 − rho` on its upstream end's, upstream by the direction of its time-`n` flow (spec 3.1).
+/// Fixed from time `n`, so every pass of a step weights the same way.
+#[derive(Clone, Copy, Debug)]
+struct AreaWeight {
+    rho: f64,
+    forward: bool,
+}
+
+impl AreaWeight {
+    /// The pressure area at end depths `h_from` and `h_to` (negative depths count as dry).
+    fn pressure_area(self, k: &Conduit, h_from: f64, h_to: f64) -> f64 {
+        let (hf, ht) = (h_from.max(0.0), h_to.max(0.0));
+        let mean = k.section.mean_area(hf, ht);
+        if self.rho >= 1.0 {
+            return mean;
+        }
+        let up = k.section.area(if self.forward { hf } else { ht });
+        up + (mean - up) * self.rho
+    }
+}
+
 /// The largest step that keeps every wet link's advective Courant number `|u| Δt / L` at most
 /// `courant`, from the state at time `n` (spec 4.4). Infinite for the local-inertial model or
 /// when nothing flows.
@@ -3086,7 +3145,7 @@ pub fn stable_dt(net: &Network, state: &State, opts: &StepOptions, courant: f64)
     }
     for (j, k) in net.conduits.iter().enumerate() {
         let (h_from, h_to) = (level(k.from) - k.z_from, level(k.to) - k.z_to);
-        let h = 0.5 * (h_from.max(0.0) + h_to.max(0.0));
+        let (h, _) = conduit_depth(k, state.q[j], h_from, h_to, opts.g, opts.upwind_area);
         let area = k.section.area(h);
         // As in `step`: a film carries no advection and sets no limit (spec 4.4).
         if h >= SD_FILM_DEPTH && area > 0.0 && state.q[j] != 0.0 {

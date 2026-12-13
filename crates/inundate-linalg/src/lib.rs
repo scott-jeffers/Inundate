@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 pub mod amg;
+pub mod ldl;
 
 /// Coupled rows from which [`pcg`] preconditions by smoothed-aggregation multigrid instead of
 /// Jacobi (spec 5.1).
@@ -510,6 +511,46 @@ pub fn pcg(a: &SymmetricCsr, b: &[f64], x: &mut [f64], opts: CgOptions) -> CgSta
         residual,
         converged: residual <= target.max(f64::MIN_POSITIVE),
     }
+}
+
+/// Solves `a x = b` (spec 5.1): directly by a sparse `L D Lᵀ` factorization ([`ldl`]) where
+/// the coupled rows form a sparse network, else, or if the direct solve fails its residual
+/// test, by [`pcg`] from where it stands. A direct solve reports no iterations.
+pub fn solve(a: &SymmetricCsr, b: &[f64], x: &mut [f64], opts: CgOptions) -> CgStats {
+    let n = a.dim();
+    assert!(b.len() == n && x.len() == n, "dimension mismatch");
+    let (diag, active) = a.diagonal_and_coupled_rows();
+    let saved = x.to_vec();
+    if ldl::solve_rows(a, b, x, &active) {
+        // Rows that are their own equation, as in `pcg`.
+        let mut coupled = vec![false; n];
+        for &i in &active {
+            coupled[i] = true;
+        }
+        for i in 0..n {
+            if !coupled[i] && diag[i] != 0.0 {
+                x[i] = b[i] / diag[i];
+            }
+        }
+        let mut r = vec![0.0; n];
+        a.mul_vec(x, &mut r);
+        let residual = b
+            .iter()
+            .zip(&r)
+            .map(|(b, ax)| (b - ax) * (b - ax))
+            .sum::<f64>()
+            .sqrt();
+        let target = opts.rtol * norm(b) + opts.atol;
+        if residual <= target.max(f64::MIN_POSITIVE) {
+            return CgStats {
+                iterations: 0,
+                residual,
+                converged: true,
+            };
+        }
+    }
+    x.copy_from_slice(&saved);
+    pcg(a, b, x, opts)
 }
 
 /// Dense Cholesky solve of `A x = b` for symmetric positive definite `A`. Returns `None` if a

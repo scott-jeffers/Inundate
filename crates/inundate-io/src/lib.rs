@@ -10,6 +10,7 @@
 
 pub mod controls;
 pub mod coupled;
+pub mod hydrology;
 pub mod inp;
 pub mod mathexpr;
 pub mod raster;

@@ -1,0 +1,554 @@
+//! The hydrology sections of a SWMM 5 `.inp` file (spec 8): `[RAINGAGES]`,
+//! `[SUBCATCHMENTS]`, `[SUBAREAS]`, `[INFILTRATION]`, `[LID_CONTROLS]` and `[LID_USAGE]`,
+//! read as EPA SWMM 5.2.4 reads them (`gage.c`, `subcatch.c`, `infil.c`, `lid.c`,
+//! `table.c`; public domain) into [`inundate_hydrology`]'s runoff model.
+
+use inundate_hydrology::datetime::{DateTime, decode_time, get_double, str_to_date, str_to_time};
+use inundate_hydrology::gage::{Gage, RainType, Series};
+use inundate_hydrology::infil::{Infil, Method};
+use inundate_hydrology::lid::{DrainTo, LidProc, LidType, LidUnit};
+use inundate_hydrology::{Input, Outlet, RouteTo, Runoff, RunoffRecord, Subcatch, Units};
+use std::collections::HashMap;
+
+/// What the runoff model gave: subcatchment ids and its record.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RunoffReport {
+    /// Subcatchment ids, in file order.
+    pub subcatch_ids: Vec<String>,
+    /// The record: node inflows, report rows and totals.
+    pub record: RunoffRecord,
+    /// `UCF(LANDAREA)`-style factors of the file, for reporting volumes.
+    pub units: Units,
+}
+
+/// A section's rows.
+pub(crate) type Rows = Vec<Vec<String>>;
+
+/// Whether `s` begins with keyword `k`, ignoring case (EPA SWMM's `match`).
+fn kw(s: &str, k: &str) -> bool {
+    s.to_ascii_uppercase().starts_with(k)
+}
+
+/// C's `atoi`: the leading integer of `s`, 0 if none.
+fn atoi(s: &str) -> i64 {
+    let t = s.trim_start();
+    let b = t.as_bytes();
+    let mut k = usize::from(b.first().is_some_and(|c| *c == b'+' || *c == b'-'));
+    while k < b.len() && b[k].is_ascii_digit() {
+        k += 1;
+    }
+    t[..k].parse().unwrap_or(0)
+}
+
+/// Sections and options the runoff model needs.
+pub(crate) struct Sections<'a> {
+    pub gages: Rows,
+    pub subcatchments: Rows,
+    pub subareas: Rows,
+    pub infiltration: Rows,
+    pub lid_controls: Rows,
+    pub lid_usage: Rows,
+    pub timeseries: Rows,
+    pub opt: &'a dyn Fn(&str) -> Option<String>,
+}
+
+/// Reads the hydrology sections and runs the runoff model over the period. `nodes` are the
+/// file's node ids (any order); the record's node indices refer to it.
+///
+/// # Errors
+///
+/// A message naming the line or object for anything EPA SWMM would refuse, or that Inundate
+/// does not read yet.
+#[allow(clippy::too_many_lines)]
+pub(crate) fn run(
+    s: &Sections<'_>,
+    us_units: bool,
+    nodes: &[String],
+    report_step_s: f64,
+) -> Result<RunoffReport, String> {
+    let units = Units {
+        si: !us_units,
+        qcf: if us_units { 1.0 } else { 0.02832 },
+    };
+    let opt = |k: &str| (s.opt)(k);
+    let date = |d: &str, t: &str| -> Result<DateTime, String> {
+        let day = str_to_date(&opt(d).ok_or_else(|| format!("{d} missing"))?)
+            .ok_or_else(|| format!("{d}: not a date"))?;
+        let time = opt(t)
+            .map_or(Some(0.0), |v| str_to_time(&v))
+            .ok_or_else(|| format!("{t}: not a time"))?;
+        Ok(day + time)
+    };
+    let start = date("START_DATE", "START_TIME")?;
+    let end = date("END_DATE", "END_TIME")?;
+    let step_secs = |k: &str, default: i64| -> Result<i64, String> {
+        // project.c, project_readOption: H:MM:SS (or decimal hours) as whole seconds.
+        opt(k).map_or(Ok(default), |v| {
+            let t = str_to_time(&v).ok_or_else(|| format!("{k}: not a time"))?;
+            let (h, m, sec) = decode_time(t);
+            #[allow(clippy::cast_possible_truncation)]
+            let secs = sec + 60 * m + 3600 * (h + 24 * (t as i64));
+            if secs <= 0 {
+                return Err(format!("{k} must be positive"));
+            }
+            Ok(secs)
+        })
+    };
+    let wet_step = step_secs("WET_STEP", 300)?;
+    let dry_step = step_secs("DRY_STEP", 3600)?;
+    let dry_days = opt("DRY_DAYS").map_or(Ok(0.0), |v| {
+        get_double(&v)
+            .filter(|d| *d >= 0.0)
+            .ok_or_else(|| format!("DRY_DAYS {v}"))
+    })?;
+    let default_method = opt("INFILTRATION").map_or(Ok(Method::Horton), |v| {
+        Method::from_keyword(&v).ok_or_else(|| format!("INFILTRATION {v} is not a method"))
+    })?;
+
+    // Time series as EPA SWMM stores them (table_readTimeseries): each series' current day
+    // starts at the simulation start date and time (input.c).
+    let mut series_ix: HashMap<String, usize> = HashMap::new();
+    let mut series: Vec<Series> = Vec::new();
+    let mut last_date: Vec<DateTime> = Vec::new();
+    for r in &s.timeseries {
+        if r.len() < 3 || kw(&r[1], "FILE") {
+            continue;
+        }
+        let j = *series_ix.entry(r[0].clone()).or_insert_with(|| {
+            series.push(Series::default());
+            last_date.push(start);
+            series.len() - 1
+        });
+        let mut k = 1;
+        while k < r.len() {
+            if let Some(d) = str_to_date(&r[k]) {
+                last_date[j] = d;
+                k += 1;
+            }
+            let t = r
+                .get(k)
+                .ok_or_else(|| format!("time series {}: a date needs a time", r[0]))?;
+            let t = get_double(t)
+                .map(|h| h / 24.0)
+                .or_else(|| str_to_time(t))
+                .ok_or_else(|| format!("time series {}: time {t}", r[0]))?;
+            let x = last_date[j] + t;
+            let y = r
+                .get(k + 1)
+                .and_then(|v| get_double(v))
+                .ok_or_else(|| format!("time series {}: a time needs a value", r[0]))?;
+            series[j].x.push(x);
+            series[j].y.push(y);
+            k += 2;
+        }
+    }
+
+    // [RAINGAGES]: Name Format Interval SCF TIMESERIES Series.
+    let mut gage_ix = HashMap::new();
+    let mut gages = Vec::new();
+    for r in &s.gages {
+        if r.len() < 5 {
+            return Err(format!("[RAINGAGES] line needs 5 fields: {}", r.join(" ")));
+        }
+        if kw(&r[4], "FILE") {
+            return Err(format!("rain gage {}: rain files are not read yet", r[0]));
+        }
+        if !kw(&r[4], "TIMESERIES") || r.len() < 6 {
+            return Err(format!(
+                "rain gage {}: expected TIMESERIES and a name",
+                r[0]
+            ));
+        }
+        let rain_type = RainType::from_keyword(&r[1])
+            .ok_or_else(|| format!("rain gage {}: rain type {}", r[0], r[1]))?;
+        let interval = if let Some(h) = get_double(&r[2]) {
+            (h * 3600.0 + 0.5).floor()
+        } else {
+            let t = str_to_time(&r[2]).ok_or_else(|| format!("rain gage {}: interval", r[0]))?;
+            (t * 86_400.0 + 0.5).floor()
+        };
+        if interval <= 0.0 {
+            return Err(format!("rain gage {}: interval must be positive", r[0]));
+        }
+        let scf = get_double(&r[3]).ok_or_else(|| format!("rain gage {}: SCF", r[0]))?;
+        let ts = *series_ix
+            .get(&r[5])
+            .ok_or_else(|| format!("rain gage {} names unknown time series {}", r[0], r[5]))?;
+        gage_ix.insert(r[0].clone(), gages.len());
+        #[allow(clippy::cast_possible_truncation)]
+        gages.push(Gage::new(ts, rain_type, interval as i64, scf));
+    }
+    // EPA SWMM requires strictly increasing times (table_validate).
+    for (name, &j) in &series_ix {
+        if series[j].x.windows(2).any(|w| w[1] <= w[0]) {
+            return Err(format!("time series {name}: times must increase"));
+        }
+    }
+
+    let node_ix: HashMap<&str, usize> = nodes
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (n.as_str(), i))
+        .collect();
+    let sc_ix: HashMap<String, usize> = s
+        .subcatchments
+        .iter()
+        .enumerate()
+        .map(|(i, r)| (r[0].clone(), i))
+        .collect();
+
+    // [SUBCATCHMENTS]: Name Gage Outlet Area %Imperv Width %Slope CurbLen [SnowPack].
+    let mut subcatch = Vec::new();
+    for r in &s.subcatchments {
+        if r.len() < 8 {
+            return Err(format!(
+                "[SUBCATCHMENTS] line needs 8 fields: {}",
+                r.join(" ")
+            ));
+        }
+        if r.len() > 8 {
+            return Err(format!(
+                "subcatchment {}: snow packs are not read yet",
+                r[0]
+            ));
+        }
+        let gage = *gage_ix
+            .get(&r[1])
+            .ok_or_else(|| format!("subcatchment {} names unknown rain gage {}", r[0], r[1]))?;
+        let outlet = match (node_ix.get(r[2].as_str()), sc_ix.get(&r[2])) {
+            (Some(_), Some(_)) => {
+                return Err(format!(
+                    "subcatchment {}: outlet {} is both a node and a subcatchment",
+                    r[0], r[2]
+                ));
+            }
+            (Some(&n), None) => Outlet::Node(n),
+            (None, Some(&k)) => Outlet::Subcatch(k),
+            (None, None) => {
+                return Err(format!(
+                    "subcatchment {} names unknown outlet {}",
+                    r[0], r[2]
+                ));
+            }
+        };
+        let mut x = [0.0; 5];
+        for i in 0..5 {
+            x[i] = get_double(&r[3 + i])
+                .filter(|v| *v >= 0.0)
+                .ok_or_else(|| format!("subcatchment {}: field {}", r[0], r[3 + i]))?;
+        }
+        subcatch.push(Subcatch::new(
+            &r[0],
+            Some(gage),
+            outlet,
+            x[0],
+            x[1],
+            x[2],
+            x[3],
+            &units,
+        ));
+    }
+    let find_sc = |name: &str| -> Result<usize, String> {
+        sc_ix
+            .get(name)
+            .copied()
+            .ok_or_else(|| format!("unknown subcatchment {name}"))
+    };
+
+    // [SUBAREAS]: Subcatch N-Imperv N-Perv S-Imperv S-Perv PctZero RouteTo [PctRouted].
+    for r in &s.subareas {
+        if r.len() < 7 {
+            return Err(format!("[SUBAREAS] line needs 7 fields: {}", r.join(" ")));
+        }
+        let j = find_sc(&r[0])?;
+        let mut x = [0.0; 5];
+        for i in 0..5 {
+            x[i] = get_double(&r[1 + i])
+                .filter(|v| *v >= 0.0)
+                .ok_or_else(|| format!("subareas of {}: field {}", r[0], r[1 + i]))?;
+        }
+        let route = if kw(&r[6], "OUTLET") {
+            RouteTo::Outlet
+        } else if kw(&r[6], "IMPERV") {
+            RouteTo::Imperv
+        } else if kw(&r[6], "PERV") {
+            RouteTo::Perv
+        } else {
+            return Err(format!("subareas of {}: routing {}", r[0], r[6]));
+        };
+        let routed = match r.get(7) {
+            Some(v) => Some(
+                get_double(v)
+                    .filter(|p| (0.0..=100.0).contains(p))
+                    .ok_or_else(|| format!("subareas of {}: percent routed {v}", r[0]))?,
+            ),
+            None => None,
+        };
+        subcatch[j].set_subareas(x[0], x[1], x[2], x[3], x[4], route, routed, &units);
+    }
+
+    // [INFILTRATION]: Subcatch p1 p2 ... [Method].
+    for r in &s.infiltration {
+        let j = find_sc(&r[0])?;
+        let mut ntoks = r.len();
+        let mut m = default_method;
+        if let Some(k) = Method::from_keyword(&r[ntoks - 1]) {
+            m = k;
+            ntoks -= 1;
+        }
+        let n = match m {
+            Method::Horton | Method::ModHorton => 5,
+            _ => 4,
+        };
+        if ntoks < n {
+            return Err(format!(
+                "[INFILTRATION] line needs {n} fields: {}",
+                r.join(" ")
+            ));
+        }
+        let mut x = [0.0; 5];
+        for i in 1..n {
+            x[i - 1] = get_double(&r[i])
+                .ok_or_else(|| format!("infiltration of {}: field {}", r[0], r[i]))?;
+        }
+        if matches!(m, Method::Horton | Method::ModHorton) && ntoks > n {
+            x[n - 1] = get_double(&r[n])
+                .ok_or_else(|| format!("infiltration of {}: field {}", r[0], r[n]))?;
+        }
+        subcatch[j].infil = Some(
+            Infil::new(m, x, units.rainfall(), units.raindepth())
+                .ok_or_else(|| format!("infiltration of {}: invalid parameters", r[0]))?,
+        );
+    }
+
+    // [LID_CONTROLS], line by line in file order as EPA SWMM reads them.
+    let mut lid_ix: HashMap<String, usize> = HashMap::new();
+    let mut lid_procs: Vec<LidProc> = Vec::new();
+    for r in &s.lid_controls {
+        lid_ix.entry(r[0].clone()).or_insert_with(|| {
+            lid_procs.push(LidProc::new(&r[0]));
+            lid_procs.len() - 1
+        });
+    }
+    for r in &s.lid_controls {
+        if r.len() < 2 {
+            return Err(format!(
+                "[LID_CONTROLS] line needs 2 fields: {}",
+                r.join(" ")
+            ));
+        }
+        let p = &mut lid_procs[lid_ix[&r[0]]];
+        if let Some(t) = LidType::from_keyword(&r[1]) {
+            p.lid_type = Some(t);
+            continue;
+        }
+        let nums = |from: usize, to: usize| -> Result<Vec<f64>, String> {
+            if r.len() < to {
+                return Err(format!(
+                    "[LID_CONTROLS] line needs {to} fields: {}",
+                    r.join(" ")
+                ));
+            }
+            (from..to)
+                .map(|i| {
+                    get_double(&r[i])
+                        .filter(|v| *v >= 0.0)
+                        .ok_or_else(|| format!("LID control {}: field {}", r[0], r[i]))
+                })
+                .collect()
+        };
+        let (rd, rf) = (units.raindepth(), units.rainfall());
+        let layer = r[1].to_ascii_uppercase();
+        if layer.starts_with("SURFACE") {
+            let mut x = nums(2, 7)?;
+            if x[1] >= 1.0 {
+                return Err(format!("LID control {}: vegetation volume fraction", r[0]));
+            }
+            if x[0] == 0.0 {
+                x[1] = 0.0;
+            }
+            p.surface.thickness = x[0] / rd;
+            p.surface.void_frac = 1.0 - x[1];
+            p.surface.roughness = x[2];
+            p.surface.surf_slope = x[3] / 100.0;
+            p.surface.side_slope = x[4];
+        } else if layer.starts_with("SOIL") {
+            let x = nums(2, 9)?;
+            p.soil.thickness = x[0] / rd;
+            p.soil.porosity = x[1];
+            p.soil.field_cap = x[2];
+            p.soil.wilt_point = x[3];
+            p.soil.k_sat = x[4] / rf;
+            p.soil.k_slope = x[5];
+            p.soil.suction = x[6] / rd;
+        } else if layer.starts_with("STORAGE") {
+            let mut x = nums(2, 6)?;
+            let covered = r.get(6).is_some_and(|v| kw(v, "YES"));
+            x[1] /= x[1] + 1.0;
+            p.storage.thickness = x[0] / rd;
+            p.storage.void_frac = x[1];
+            p.storage.k_sat = x[2] / rf;
+            p.storage.clog_factor = x[3];
+            p.storage.covered = covered;
+        } else if layer.starts_with("PAVEMENT") {
+            let mut x = nums(2, 7)?;
+            let regen_days = match r.get(7) {
+                Some(v) => get_double(v)
+                    .filter(|d| *d >= 0.0)
+                    .ok_or_else(|| format!("LID control {}: field {v}", r[0]))?,
+                None => 0.0,
+            };
+            let regen_degree = match r.get(8) {
+                Some(v) => get_double(v)
+                    .filter(|d| (0.0..=1.0).contains(d))
+                    .ok_or_else(|| format!("LID control {}: field {v}", r[0]))?,
+                None => 0.0,
+            };
+            x[1] /= x[1] + 1.0;
+            p.pavement.thickness = x[0] / rd;
+            p.pavement.void_frac = x[1];
+            p.pavement.imperv_frac = x[2];
+            p.pavement.k_sat = x[3] / rf;
+            p.pavement.clog_factor = x[4];
+            p.pavement.regen_days = regen_days;
+            p.pavement.regen_degree = regen_degree;
+        } else if layer.starts_with("DRAINMAT") {
+            if r.len() < 5 {
+                return Err(format!(
+                    "[LID_CONTROLS] line needs 5 fields: {}",
+                    r.join(" ")
+                ));
+            }
+            if p.lid_type == Some(LidType::GreenRoof) {
+                let x = nums(2, 5)?;
+                p.drain_mat.thickness = x[0] / rd;
+                p.drain_mat.void_frac = x[1];
+                p.drain_mat.roughness = x[2];
+            }
+        } else if layer.starts_with("DRAIN") {
+            if r.len() < 6 {
+                return Err(format!(
+                    "[LID_CONTROLS] line needs 6 fields: {}",
+                    r.join(" ")
+                ));
+            }
+            if r.len() >= 9 {
+                return Err(format!(
+                    "LID control {}: underdrain control curves are not read yet",
+                    r[0]
+                ));
+            }
+            let mut x = [0.0; 6];
+            for i in 2..8 {
+                if r.len() > i {
+                    x[i - 2] = get_double(&r[i])
+                        .filter(|v| *v >= 0.0)
+                        .ok_or_else(|| format!("LID control {}: field {}", r[0], r[i]))?;
+                }
+            }
+            p.drain.coeff = x[0];
+            p.drain.expon = x[1];
+            p.drain.offset = x[2] / rd;
+            p.drain.delay = x[3] * 3600.0;
+            p.drain.h_open = x[4] / rd;
+            p.drain.h_close = x[5] / rd;
+        } else if layer.starts_with("REMOVALS") {
+            return Err(format!(
+                "LID control {}: pollutant removals are not read (no water quality)",
+                r[0]
+            ));
+        } else {
+            return Err(format!("LID control {}: unknown layer {}", r[0], r[1]));
+        }
+    }
+
+    // [LID_USAGE]: Subcatch LID Number Area Width InitSat FromImp ToPerv
+    // [RptFile DrainTo FromPerv]. EPA SWMM puts each new unit at the head of its
+    // subcatchment's list.
+    let len = units.length();
+    for r in &s.lid_usage {
+        if r.len() < 8 {
+            return Err(format!("[LID_USAGE] line needs 8 fields: {}", r.join(" ")));
+        }
+        let j = find_sc(&r[0])?;
+        let k = *lid_ix
+            .get(&r[1])
+            .ok_or_else(|| format!("LID usage in {} names unknown LID {}", r[0], r[1]))?;
+        let n = atoi(&r[2]);
+        if n < 0 {
+            return Err(format!("LID usage in {}: number {}", r[0], r[2]));
+        }
+        if n == 0 {
+            continue;
+        }
+        let mut x = [0.0; 6];
+        for i in 3..=7 {
+            x[i - 3] = get_double(&r[i])
+                .filter(|v| *v >= 0.0)
+                .ok_or_else(|| format!("LID usage in {}: field {}", r[0], r[i]))?;
+        }
+        if x[2] > 100.0 || x[3] > 100.0 {
+            return Err(format!("LID usage in {}: a percentage over 100", r[0]));
+        }
+        if r.len() >= 9 && r[8] != "*" {
+            return Err(format!(
+                "LID usage in {}: detailed LID report files are not written yet",
+                r[0]
+            ));
+        }
+        let mut drain_to = DrainTo::Outlet;
+        if r.len() >= 10 && r[9] != "*" {
+            drain_to = if let Some(&s) = sc_ix.get(&r[9]) {
+                DrainTo::Subcatch(s)
+            } else if let Some(&n) = node_ix.get(r[9].as_str()) {
+                DrainTo::Node(n)
+            } else {
+                return Err(format!("LID usage in {} drains to unknown {}", r[0], r[9]));
+            };
+        }
+        if let Some(v) = r.get(10) {
+            x[5] = get_double(v)
+                .filter(|p| (0.0..=100.0).contains(p))
+                .ok_or_else(|| format!("LID usage in {}: field {v}", r[0]))?;
+        }
+        let unit = LidUnit::new(
+            k,
+            n,
+            x[0] / (len * len),
+            x[1] / len,
+            x[2] / 100.0,
+            x[3] / 100.0,
+            x[4] > 0.0,
+            x[5] / 100.0,
+            drain_to,
+        );
+        subcatch[j].lids.insert(0, unit);
+    }
+
+    let evap_rate = 0.0;
+    let runoff = Runoff::new(Input {
+        units,
+        start,
+        end,
+        wet_step,
+        dry_step,
+        dry_days,
+        evap_rate,
+        evap_dry_only: false,
+        series,
+        gages,
+        subcatch,
+        lid_procs,
+    })?;
+    let subcatch_ids = runoff
+        .subcatchments()
+        .iter()
+        .map(|s| s.id.clone())
+        .collect();
+    let record = runoff.run(nodes.len(), report_step_s)?;
+    Ok(RunoffReport {
+        subcatch_ids,
+        record,
+        units,
+    })
+}

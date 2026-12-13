@@ -1540,6 +1540,9 @@ fn friction_rate(g: f64, n: f64, u: f64, r: f64) -> f64 {
 struct TimeN {
     a_crit: Vec<Option<f64>>,
     node_flux: Option<Vec<Option<NodeFlux>>>,
+    /// Each volume's water at time n, `V_i(η_i^n)`: the limiter, the right-hand side, the
+    /// mass account and the face cross-sections all read it, in every pass and re-solve.
+    volume: Vec<f64>,
 }
 
 /// What a step's pressure passes hand on to the next (spec 6.1): each culvert's regime at the
@@ -1764,6 +1767,12 @@ fn step_once(
             },
         );
     }
+    if time_n.volume.len() != nv {
+        time_n.volume = (0..nv)
+            .map(|i| net.volumes[i].volume(state.eta[i]))
+            .collect();
+    }
+    let vol_n = &time_n.volume[..];
     let node_flux = time_n.node_flux.as_deref().unwrap_or_default();
     let a_crit_cache = &mut time_n.a_crit;
     for (j, k) in net.conduits.iter().enumerate() {
@@ -1953,7 +1962,7 @@ fn step_once(
     // the face's length (the distance between cell centres). A fixed head has none of its
     // own; the face's area stands in.
     let cross_section = |e: End, length: f64, area: f64| match e {
-        End::Volume(i) => net.volumes[i].volume(state.eta[i]) / length,
+        End::Volume(i) => vol_n[i] / length,
         End::Head(_) => area,
     };
     let mut new_face_area = vec![0.0; net.faces.len()];
@@ -2084,7 +2093,7 @@ fn step_once(
 
     // Structures: tangent linearization at time n with the non-oscillatory weight (spec 6.1),
     // a linearly implicit trapezoidal scheme. One pass: there is no structure iteration.
-    let v_old: f64 = (0..nv).map(|i| net.volumes[i].volume(state.eta[i])).sum();
+    let v_old: f64 = vol_n.iter().sum();
     let ts = opts.structure_theta;
     let lev = |e: End| match e {
         End::Volume(i) => state.eta[i],
@@ -2137,6 +2146,7 @@ fn step_once(
         &q_old,
         guess,
         culverts,
+        vol_n,
     )?;
     let v_new: f64 = (0..nv).map(|i| net.volumes[i].volume(sol.eta[i])).sum();
     let mass_error = v_new - v_old - dt * sources.iter().sum::<f64>() - sol.boundary_inflow;
@@ -2196,6 +2206,7 @@ fn solve_links(
     q_old: &[f64],
     guess: Option<&[f64]>,
     culverts: &mut CulvertPasses,
+    vol_n: &[f64],
 ) -> Result<Solved, SolveError> {
     // One-way links (outlets and pumps, spec 6.1) whose new flow comes out negative are closed
     // and the step is solved again. Structures between two volumes whose regime changes within
@@ -2481,7 +2492,7 @@ fn solve_links(
         }
         let factor: Vec<f64> = (0..nv)
             .map(|i| {
-                let avail = net.volumes[i].volume(state.eta[i]) + dt * sources[i].max(0.0);
+                let avail = vol_n[i] + dt * sources[i].max(0.0);
                 if out[i] > avail { avail / out[i] } else { 1.0 }
             })
             .collect();
@@ -2505,9 +2516,7 @@ fn solve_links(
         }
 
         // The water-level system V(η) + T η = b.
-        let mut b: Vec<f64> = (0..nv)
-            .map(|i| net.volumes[i].volume(state.eta[i]) + dt * sources[i])
-            .collect();
+        let mut b: Vec<f64> = (0..nv).map(|i| vol_n[i] + dt * sources[i]).collect();
         for &(j, moved, _) in transfers.iter().flatten() {
             let (f, t) = vol_ends(j).expect("free");
             let from_up = transfer_from_up(regime[j], j).expect("transfers are free links");
@@ -2808,7 +2817,7 @@ fn solve_links(
             }
             for (j, moved, _) in &mut t {
                 let u = upstream(*j);
-                let avail = net.volumes[u].volume(state.eta[u]) + dt * sources[u].max(0.0);
+                let avail = vol_n[u] + dt * sources[u].max(0.0);
                 let n_opts = &opts.newton;
                 let tol = n_opts.atol_level * (net.volumes[u].full_area() + slope[u])
                     + n_opts.rtol * (avail + sent[u] + carried[u])

@@ -3,7 +3,7 @@
 //! pressurized pipes, isolated volumes and error reporting.
 
 use inundate_geom::{Circular, Pixels, Prismatic, VolumeFn};
-use inundate_hydraulics::newton::{Edge, NewtonOptions, SolveError, solve};
+use inundate_hydraulics::newton::{Edge, NewtonOptions, SolveError, solve, solve_with_beds};
 use inundate_testkit::Rng;
 
 fn manhole(rng: &mut Rng) -> VolumeFn {
@@ -607,5 +607,108 @@ fn isolated_volumes_solve_the_same_whatever_the_threads() {
             Err(SolveError::Infeasible { index, .. }) => assert_eq!(index, bad, "{threads}"),
             other => panic!("{threads} threads: {other:?}"),
         }
+    }
+}
+
+/// Leaving out still volumes (dry, untouched by a conducting link, nothing to hold) changes
+/// nothing: levels, statistics and errors are those of the whole solve, bit for bit (spec
+/// 5.2.1, step 4). Covered: one network alone among still cells (the reduced system is then a
+/// single group), several networks with wet isolated cells, no network at all, dead links to
+/// still cells, an anchor, beds below the true bed, and an infeasible volume.
+#[test]
+fn still_volumes_leave_the_solve_bit_for_bit() {
+    let mut rng = Rng::new(94);
+    let kinds: [fn(&mut Rng) -> VolumeFn; 3] = [manhole, pipe, cell];
+    for case in 0..12 {
+        let networks = case % 4; // 0: no network; 1: one; 2, 3: several
+        let wet_isolated = case % 3 != 0;
+        let (mut v, mut e, mut b, mut start) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        for _ in 0..networks {
+            let (nv, ne) = network(&mut rng, 20, &kinds);
+            let off = v.len();
+            let truth: Vec<f64> = nv
+                .iter()
+                .map(|f| f.bottom() + rng.range(0.01, 3.0))
+                .collect();
+            b.extend(rhs_for(&nv, &ne, &truth));
+            start.extend(nv.iter().map(|f| f.bottom() + rng.range(0.0, 2.0)));
+            e.extend(ne.iter().map(|x| Edge {
+                a: x.a + off,
+                b: x.b + off,
+                w: x.w,
+            }));
+            v.extend(nv);
+        }
+        for _ in 0..600 {
+            let c = cell(&mut rng);
+            let kind = rng.index(if wet_isolated { 4 } else { 2 });
+            // 0, 1: still (at or below the bed); 2: dry but above the bed; 3: holds water.
+            start.push(match kind {
+                0 => c.bottom(),
+                1 => c.bottom() - rng.range(0.0, 0.5),
+                _ => c.bottom() + rng.range(0.0, 1.0),
+            });
+            b.push(if kind == 3 { rng.range(0.0, 50.0) } else { 0.0 });
+            v.push(c);
+        }
+        let n = v.len();
+        // Dead links, some touching still cells, which must not wake them.
+        for _ in 0..200 {
+            let (a, c) = (rng.index(n), rng.index(n));
+            if a != c {
+                e.push(Edge { a, b: c, w: 0.0 });
+            }
+        }
+        let anchors = if networks > 0 {
+            vec![(1, 5.0, 0.3), (7, 0.0, 9.0)]
+        } else {
+            vec![]
+        };
+        // Beds: the true bed, or a bound below it.
+        let beds: Vec<f64> = v
+            .iter()
+            .map(|f| {
+                f.bottom()
+                    - if rng.index(3) == 0 {
+                        rng.range(0.0, 0.2)
+                    } else {
+                        0.0
+                    }
+            })
+            .collect();
+        for threads in [1, 4] {
+            let opts = NewtonOptions {
+                threads,
+                ..NewtonOptions::default()
+            };
+            let (mut whole, mut part) = (start.clone(), start.clone());
+            let r0 = solve(&v, &e, &anchors, &b, &mut whole, &opts);
+            let r1 = solve_with_beds(&v, &beds, &e, &anchors, &b, &mut part, &opts);
+            assert_eq!(r0, r1, "case {case}, {threads} threads");
+            for (k, (x, y)) in whole.iter().zip(&part).enumerate() {
+                assert_eq!(
+                    x.to_bits(),
+                    y.to_bits(),
+                    "case {case}, {threads} threads, volume {k}"
+                );
+            }
+        }
+        // An infeasible volume among the last cells: reported by its index in the whole.
+        let bad = n - 3;
+        let mut bb = b.clone();
+        bb[bad] = -1.0;
+        let opts = NewtonOptions::default();
+        let (mut whole, mut part) = (start.clone(), start.clone());
+        let r0 = solve(&v, &e, &anchors, &bb, &mut whole, &opts);
+        let r1 = solve_with_beds(&v, &beds, &e, &anchors, &bb, &mut part, &opts);
+        assert!(
+            matches!(r0, Err(SolveError::Infeasible { index, .. }) if index == bad),
+            "{r0:?}"
+        );
+        assert_eq!(r0, r1, "case {case}");
+        assert_eq!(
+            whole.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+            part.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+        );
     }
 }

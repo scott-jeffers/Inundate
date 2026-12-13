@@ -178,6 +178,111 @@ const SLOPE_PROBE: f64 = 1e-12;
 /// Relative slack when judging monotonicity, to ignore round-off.
 const MONO_SLACK: f64 = 1e-9;
 
+/// [`solve`], leaving out the still volumes first. A volume is still when no conducting link
+/// or anchor touches it (`w > 0`), `b_i = 0`, and its starting level is finite and at or below
+/// `beds[i]`, a lower bound on its bed (`VolumeFn::bottom`). [`solve`] would hold such a volume
+/// to its scalar solve, which for `b_i = 0` keeps a level at or below the bed (spec 5.2.1,
+/// step 4), so its level is left as it is and the rest are solved without it.
+///
+/// The levels, statistics and errors are those of [`solve`] on the whole system, bit for bit.
+/// The volumes left are taken in their order, with their conducting links and anchors in
+/// theirs, so the connected groups, the order in which they are numbered and the system each
+/// group is solved as are unchanged; an isolated volume's scalar solve depends on that volume
+/// alone. An infeasible volume is reported by its index in the whole system. On a mostly dry
+/// surface most volumes are still, and touching each one's geometry on every solve cost more
+/// than the solve of the wet ones (`docs/results/still-volumes.md`).
+///
+/// # Errors
+///
+/// As [`solve`].
+pub fn solve_with_beds<V: std::borrow::Borrow<VolumeFn>>(
+    volumes: &[V],
+    beds: &[f64],
+    edges: &[Edge],
+    anchors: &[(usize, f64, f64)],
+    b: &[f64],
+    eta: &mut [f64],
+    opts: &NewtonOptions,
+) -> Result<NewtonStats, SolveError> {
+    let n = volumes.len();
+    if b.len() != n || eta.len() != n || beds.len() != n {
+        return Err(SolveError::BadInput(
+            "volumes, beds, b and eta must have equal length".into(),
+        ));
+    }
+    // The same checks as `solve`, in the same order, so that bad input is reported alike.
+    let mut live = vec![false; n];
+    for &(i, w, head) in anchors {
+        if i >= n || !(w.is_finite() && w >= 0.0) || !head.is_finite() {
+            return Err(SolveError::BadInput(format!(
+                "invalid anchor ({i}, {w}, {head})"
+            )));
+        }
+        if w > 0.0 {
+            live[i] = true;
+        }
+    }
+    for e in edges {
+        if e.a >= n || e.b >= n || e.a == e.b || !(e.w.is_finite() && e.w >= 0.0) {
+            return Err(SolveError::BadInput(format!("invalid edge {e:?}")));
+        }
+        if e.w > 0.0 {
+            live[e.a] = true;
+            live[e.b] = true;
+        }
+    }
+    // A still volume's scalar solve keeps its level only if its tolerance is not negative.
+    let tolerance_ok = opts.atol_level >= 0.0 && opts.rtol >= 0.0;
+    let keep: Vec<usize> = (0..n)
+        .filter(|&i| {
+            let still = !live[i] && b[i] == 0.0 && eta[i].is_finite() && eta[i] <= beds[i];
+            !(still && tolerance_ok)
+        })
+        .collect();
+    if keep.len() == n {
+        return solve(volumes, edges, anchors, b, eta, opts);
+    }
+    let mut local = vec![usize::MAX; n];
+    for (k, &i) in keep.iter().enumerate() {
+        local[i] = k;
+    }
+    let sub_volumes: Vec<&VolumeFn> = keep.iter().map(|&i| volumes[i].borrow()).collect();
+    let sub_edges: Vec<Edge> = edges
+        .iter()
+        .filter(|e| e.w > 0.0)
+        .map(|e| Edge {
+            a: local[e.a],
+            b: local[e.b],
+            w: e.w,
+        })
+        .collect();
+    let sub_anchors: Vec<(usize, f64, f64)> = anchors
+        .iter()
+        .filter(|a| a.1 > 0.0)
+        .map(|&(i, w, head)| (local[i], w, head))
+        .collect();
+    let sub_b: Vec<f64> = keep.iter().map(|&i| b[i]).collect();
+    let mut sub_eta: Vec<f64> = keep.iter().map(|&i| eta[i]).collect();
+    let r = solve(
+        &sub_volumes,
+        &sub_edges,
+        &sub_anchors,
+        &sub_b,
+        &mut sub_eta,
+        opts,
+    );
+    for (k, &i) in keep.iter().enumerate() {
+        eta[i] = sub_eta[k];
+    }
+    r.map_err(|e| match e {
+        SolveError::Infeasible { index, target } => SolveError::Infeasible {
+            index: keep[index],
+            target,
+        },
+        e => e,
+    })
+}
+
 /// Solves `V(η) + T η = b`. On entry `eta` holds the starting levels (normally the previous
 /// time level); on success it holds the solution.
 ///

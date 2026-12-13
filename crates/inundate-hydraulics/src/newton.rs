@@ -632,6 +632,8 @@ fn solve_known_beds<V: std::borrow::Borrow<VolumeFn>>(
         connected[i] = false; // solved; excluded from the iteration below
     }
 
+    // Per group: whether every slope in it is zero (see the inner iteration).
+    let mut flat = vec![false; n];
     let start: Vec<f64> = eta.to_vec();
     let all_convex = volumes.iter().all(|v| v.borrow().is_convex());
     // Step 2: the outer iteration starts from each volume's lowest point, where q = 0.
@@ -831,6 +833,19 @@ fn solve_known_beds<V: std::borrow::Borrow<VolumeFn>>(
                 } else {
                     1.0 // decoupled identity row; its residual is zero
                 };
+            }
+            // A group with no boundary whose every volume has a zero slope, all at or below
+            // their beds, has T alone for its matrix, which is singular (spec 5.2.1, flat
+            // groups). Each such volume takes its slope just above its bed instead.
+            flat.fill(true);
+            for i in (0..n).filter(|&i| connected[i]) {
+                flat[group[i]] &= d[i] <= 0.0;
+            }
+            for i in (0..n).filter(|&i| connected[i]) {
+                if flat[group[i]] && !grp_anchored[group[i]] && x[i] <= bottom(i) {
+                    let at = bottom(i);
+                    d[i] = (p_slope(i, at + SLOPE_PROBE * (1.0 + at.abs())) - qm[i]).max(0.0);
+                }
             }
             m.set_diagonal(&t, &diag_pos, &d);
             for (h, v) in rhs.iter_mut().zip(&r) {

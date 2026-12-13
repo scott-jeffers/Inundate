@@ -238,7 +238,30 @@ fn pumped_wet_well_settles_on_the_curve() {
 
 #[test]
 fn random_networks_with_structures_conserve_mass() {
-    let mut rng = Rng::new(52);
+    let total_work = random_structure_networks(52);
+    // The causes checked below occur: reversed pumps, outlets changing regime, and pass B.
+    assert!(
+        total_work.reversal_resolves > 0
+            && total_work.regime_resolves > 0
+            && total_work.pass_b_resolves > 0,
+        "{total_work:?}"
+    );
+}
+
+/// Seeds on which a group with no boundary went dry inside the nested Newton: every slope zero,
+/// a singular matrix, and a failed step (spec 5.2.1, flat groups). Each failed before the fix.
+#[test]
+fn random_structure_networks_whose_groups_go_flat_converge() {
+    for seed in [1, 7, 9, 10, 11, 14, 15, 22, 37] {
+        random_structure_networks(seed);
+    }
+}
+
+/// 100 random networks of prismatic volumes joined by outlets and pumps, each run for 200
+/// steps: every step converges, counts its causes, conserves mass and keeps volumes
+/// non-negative. Returns the summed work.
+fn random_structure_networks(seed: u64) -> SolverWork {
+    let mut rng = Rng::new(seed);
     let mut total_work = SolverWork::default();
     for case in 0..100 {
         let n = 2 + rng.index(12);
@@ -293,7 +316,7 @@ fn random_networks_with_structures_conserve_mass() {
                 rng.range(1.0, 300.0),
                 &StepOptions::default(),
             )
-            .unwrap_or_else(|e| panic!("case {case}: {e}"));
+            .unwrap_or_else(|e| panic!("seed {seed}, case {case}: {e}"));
             // Every solve after the step's first has one counted cause.
             assert_eq!(
                 r.work.solves,
@@ -327,13 +350,7 @@ fn random_networks_with_structures_conserve_mass() {
             );
         }
     }
-    // The causes checked above occur: reversed pumps, outlets changing regime, and pass B.
-    assert!(
-        total_work.reversal_resolves > 0
-            && total_work.regime_resolves > 0
-            && total_work.pass_b_resolves > 0,
-        "{total_work:?}"
-    );
+    total_work
 }
 
 fn exchange(crest: f64) -> StructureKind {

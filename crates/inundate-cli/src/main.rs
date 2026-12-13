@@ -300,6 +300,8 @@ fn run_inp(a: &Args) -> Result<(), String> {
         im.options.normal_flow_limit = im.swmm_normal_flow;
         im.options.swmm_momentum = true;
         im.options.conduit_damping = im.swmm_damping;
+        // EPA SWMM's own terms: areas at the mean of the end depths (spec 3.1, 8).
+        im.options.upwind_area = false;
     } else {
         if im.swmm_normal_flow.is_some() {
             im.notes.push(

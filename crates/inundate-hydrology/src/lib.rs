@@ -1,13 +1,15 @@
 //! Hydrology for Inundate (design spec Section 8): EPA SWMM 5.2.4's rain gages, subcatchment
-//! runoff, infiltration and LID controls, ported from its public-domain source (`runoff.c`,
-//! `subcatch.c`, `gage.c`, `infil.c`, `lid.c`, `lidproc.c`, `odesolve.c`, `datetime.c`).
+//! runoff, infiltration, LID controls, climate and groundwater, ported from its public-domain
+//! source (`runoff.c`, `subcatch.c`, `gage.c`, `infil.c`, `lid.c`, `lidproc.c`, `odesolve.c`,
+//! `datetime.c`, `climate.c`, `table.c`, `rain.c`, `gwater.c`, `mathexpr.c`).
 //!
 //! The port keeps EPA SWMM's internal units (feet, seconds, ft/s, cfs), its unit conversion
 //! factors, its calendar arithmetic and its order of operations, so that its arithmetic is
 //! EPA SWMM's own: the aim is EPA SWMM's runoff to round-off (spec 8).
 //!
-//! Runoff here depends on nothing the pipes do: EPA SWMM's only paths back from the drainage
-//! system to the surface (runon from outfalls, groundwater, ponding) are not read. So the whole
+//! Runoff here depends on nothing the pipes do: EPA SWMM's paths back from the drainage
+//! system to the surface (runon from outfalls, ponding, groundwater that reads a node's state)
+//! are not read. So the whole
 //! runoff record is computed first ([`Runoff::run`]), and the pipes take each node's inflow
 //! from it, interpolated linearly between runoff times as EPA SWMM's routing does
 //! (`routing.c`, `addWetWeatherInflows`; `subcatch_getWtdOutflow`).
@@ -18,8 +20,10 @@ pub mod climate;
 mod cscan;
 pub mod datetime;
 pub mod gage;
+pub mod gwater;
 pub mod infil;
 pub mod lid;
+pub mod mathexpr;
 mod odesolve;
 pub mod rain;
 pub mod table;
@@ -27,6 +31,7 @@ pub mod table;
 use climate::{Climate, ClimateInput};
 use datetime::{DateTime, add_seconds, month_of_year, time_diff};
 use gage::{Gage, Series};
+use gwater::{Aquifer, Groundwater, GwTotals};
 use infil::{Factors, Infil};
 use lid::{Context, DrainTo, LidProc, LidUnit};
 
@@ -65,6 +70,11 @@ impl Units {
     #[must_use]
     pub fn landarea(&self) -> f64 {
         if self.si { 0.92903e-5 } else { 2.2956e-5 }
+    }
+    /// `UCF(GWFLOW)`: cfs per acre or m³/s per hectare, per ft/s.
+    #[must_use]
+    pub fn gwflow(&self) -> f64 {
+        if self.si { 3048.0 } else { 43_560.0 }
     }
     /// `UCF(FLOW)`.
     #[must_use]
@@ -153,6 +163,8 @@ pub struct Subcatch {
     pub dstore_pattern: Option<[f64; 12]>,
     /// Monthly pervious roughness factors (`[ADJUSTMENTS] N-PERV`).
     pub nperv_pattern: Option<[f64; 12]>,
+    /// Groundwater (`[GROUNDWATER]`).
+    pub groundwater: Option<Groundwater>,
 }
 
 impl Subcatch {
@@ -195,6 +207,7 @@ impl Subcatch {
             infil_pattern: None,
             dstore_pattern: None,
             nperv_pattern: None,
+            groundwater: None,
         }
     }
 
@@ -245,6 +258,16 @@ impl Subcatch {
         }
     }
 
+    /// `subcatch_getFracPerv`: the pervious fraction of the area, LIDs included.
+    fn frac_perv(&self) -> f64 {
+        let mut f = 1.0 - self.frac_imperv;
+        if self.lid_area > 0.0 {
+            f = (f * (self.area - self.lid_area) + self.lid_perv_area) / self.area;
+            f = f.min(1.0);
+        }
+        f
+    }
+
     /// `subcatch_getDepth`.
     fn depth(&self) -> f64 {
         let mut d = 0.0;
@@ -293,6 +316,8 @@ pub struct Totals {
     pub drains: f64,
     pub init_storage: f64,
     pub final_storage: f64,
+    /// Groundwater totals.
+    pub gw: GwTotals,
 }
 
 impl Totals {
@@ -338,6 +363,10 @@ pub struct Input {
     pub subcatch: Vec<Subcatch>,
     /// LID controls.
     pub lid_procs: Vec<LidProc>,
+    /// Aquifers.
+    pub aquifers: Vec<Aquifer>,
+    /// `IGNORE_GROUNDWATER`.
+    pub ignore_groundwater: bool,
 }
 
 /// Per-step volumes of one subcatchment (`subcatch.c`'s shared `V*` variables), ft³.
@@ -371,6 +400,15 @@ pub struct SubcatchResult {
     /// one ends there: EPA SWMM reports the rates of the step its routing has reached, which
     /// is that one unless a routing step ends exactly at the report time.
     pub losses_next: (f32, f32),
+    /// Groundwater flow to the node, user flow units.
+    pub gw_flow: f32,
+    /// Water table elevation, ft or m.
+    pub gw_elev: f32,
+    /// Upper zone moisture content.
+    pub soil_moist: f32,
+    /// The water table elevation and moisture after the runoff step that starts at the report
+    /// time, when one ends there (as `losses_next`).
+    pub gw_next: (f32, f32),
 }
 
 /// The runoff model (`runoff.c`) and its state.
@@ -390,6 +428,8 @@ pub struct Runoff {
     climate: Climate,
     /// `InfilFactor` and `Evap.recoveryFactor` as last set.
     factors: Factors,
+    /// `gwater.c`'s shared variables.
+    gw_shared: gwater::Shared,
     /// Volume totals so far.
     pub totals: Totals,
 }
@@ -486,8 +526,17 @@ impl Runoff {
             }
             sc.lid_area = total;
         }
-        // subcatch_validate: overland flow coefficients and used gages.
+        if input.aquifers.is_empty() {
+            input.ignore_groundwater = true;
+        }
+        for a in &input.aquifers {
+            a.validate()?;
+        }
+        // subcatch_validate: groundwater, overland flow coefficients and used gages.
         for sc in &mut input.subcatch {
+            if let Some(gw) = &mut sc.groundwater {
+                gw.validate(&input.aquifers[gw.aquifer], &sc.id)?;
+            }
             let non_lid = sc.area - sc.lid_area;
             for i in 0..3 {
                 let area = if i == PERV {
@@ -551,6 +600,7 @@ impl Runoff {
             has_wet_lids: false,
             climate,
             factors: Factors::default(),
+            gw_shared: gwater::Shared::default(),
             totals: Totals::default(),
         };
         r.init();
@@ -633,7 +683,14 @@ impl Runoff {
                 a.runoff = 0.0;
             }
         }
+        for sc in &mut self.input.subcatch {
+            let fp = sc.frac_perv();
+            if let Some(gw) = &mut sc.groundwater {
+                gw.init(&self.input.aquifers[gw.aquifer], fp);
+            }
+        }
         self.totals.init_storage = self.input.subcatch.iter().map(Subcatch::storage).sum();
+        self.totals.gw.init_storage = self.gw_storage();
     }
 
     /// The subcatchments, with their current state.
@@ -744,7 +801,7 @@ impl Runoff {
             if self.input.subcatch[j].area == 0.0 {
                 continue;
             }
-            if self.get_runoff(j, runoff_step) > 0.0 {
+            if self.get_runoff(j, runoff_step)? > 0.0 {
                 self.has_runoff = true;
             }
         }
@@ -818,8 +875,56 @@ impl Runoff {
         }
     }
 
+    /// `gwater_getGroundwater` for subcatchment `j`.
+    fn groundwater(&mut self, j: usize, evap: f64, infil: f64, tstep: f64) -> Result<(), String> {
+        let u = self.input.units;
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let month = month_of_year(self.date_of(self.new_time)) as usize;
+        let evap_rate = self.climate.evap_rate;
+        let sc = &mut self.input.subcatch[j];
+        let (area, fp) = (sc.area, sc.frac_perv());
+        let Some(gw) = &mut sc.groundwater else {
+            return Ok(());
+        };
+        let a = &self.input.aquifers[gw.aquifer];
+        let v = gwater::step(
+            gw,
+            a,
+            &mut self.gw_shared,
+            u,
+            area,
+            fp,
+            evap,
+            infil,
+            evap_rate,
+            month,
+            tstep,
+        )
+        .map_err(|e| format!("subcatchment {}: {e}", sc.id))?;
+        if let Some(v) = v {
+            let t = &mut self.totals.gw;
+            t.infil += v.infil;
+            t.upper_evap += v.upper_evap;
+            t.lower_evap += v.lower_evap;
+            t.lower_perc += v.lower_perc;
+            t.gwater += v.gwater;
+        }
+        Ok(())
+    }
+
+    /// Groundwater storage of all subcatchments, ft³ (`massbal.c`).
+    fn gw_storage(&self) -> f64 {
+        let mut v = 0.0;
+        for sc in &self.input.subcatch {
+            if let Some(gw) = &sc.groundwater {
+                v += gw.volume(&self.input.aquifers[gw.aquifer]) * sc.area;
+            }
+        }
+        v
+    }
+
     /// `subcatch_getRunoff`: returns the runoff generated, ft/s.
-    fn get_runoff(&mut self, j: usize, tstep: f64) -> f64 {
+    fn get_runoff(&mut self, j: usize, tstep: f64) -> Result<f64, String> {
         let u = self.input.units;
         let mut v = Vols::default();
         let rainfall = self.input.subcatch[j]
@@ -838,6 +943,11 @@ impl Runoff {
             recovery: self.climate.recovery_factor,
         };
         self.factors = factors;
+        // The aquifer's room for infiltration (subcatch.c, getPervInfil).
+        let max_infil = match &sc.groundwater {
+            Some(gw) if !self.input.ignore_groundwater => Some(gw.max_infil_vol / tstep),
+            _ => None,
+        };
         let non_lid = sc.area - sc.lid_area;
         let v_runon = sc.runon * tstep * non_lid;
         v.inflow = v_runon + sc.depth() * non_lid;
@@ -854,7 +964,7 @@ impl Runoff {
             for i in 0..3 {
                 let area = non_lid * sc.sub_area[i].f_area;
                 let r = subarea_runoff(
-                    sc, i, area, net_precip, evap_rate, tstep, factors, month, &mut v,
+                    sc, i, area, net_precip, evap_rate, tstep, factors, month, max_infil, &mut v,
                 );
                 sc.sub_area[i].runoff = r;
                 runoff += r * area;
@@ -862,6 +972,9 @@ impl Runoff {
         }
         if sc.lid_area > 0.0 {
             self.lid_runoff(j, tstep, &mut v);
+        }
+        if !self.input.ignore_groundwater {
+            self.groundwater(j, v.pevap, v.infil + v.lid_infil, tstep)?;
         }
         let sc = &mut self.input.subcatch[j];
         let area = sc.area;
@@ -878,7 +991,7 @@ impl Runoff {
         self.totals.infil += v.infil + v.lid_infil;
         self.totals.runoff += v_outflow;
         self.totals.drains += v.lid_drain_to_node();
-        runoff / area
+        Ok(runoff / area)
     }
 
     /// `lid_getRunoff`.
@@ -926,7 +1039,10 @@ impl Runoff {
         let ctx = Context {
             evap: evap_rate,
             infil: native_infil,
-            max_infil: 1.0e10,
+            max_infil: match &sc.groundwater {
+                Some(gw) if !self.input.ignore_groundwater => gw.max_infil_vol / tstep,
+                _ => 1.0e10,
+            },
             tstep,
             ucf_rainfall: u.rainfall(),
             ucf_raindepth: u.raindepth(),
@@ -1014,8 +1130,19 @@ impl Runoff {
         if runoff < MIN_RUNOFF * sc.area {
             runoff = 0.0;
         }
+        let (gw_flow, gw_elev, soil_moist) = match &sc.groundwater {
+            Some(gw) => {
+                let z = (f1 * gw.old_flow + f * gw.new_flow) * sc.area * u.flow();
+                (z, gw.water_table_now() * u.length(), gw.theta)
+            }
+            None => (0.0, 0.0, 0.0),
+        };
         #[allow(clippy::cast_possible_truncation)]
         SubcatchResult {
+            gw_flow: gw_flow as f32,
+            gw_elev: gw_elev as f32,
+            soil_moist: soil_moist as f32,
+            gw_next: (gw_elev as f32, soil_moist as f32),
             rainfall,
             evap: (sc.evap_loss * u.evaprate()) as f32,
             infil: (sc.infil_loss * u.rainfall()) as f32,
@@ -1045,6 +1172,12 @@ impl Runoff {
                 }
             }
         }
+        // addGroundwaterInflows
+        for sc in &self.input.subcatch {
+            if let Some(gw) = &sc.groundwater {
+                out[gw.node] += gw.new_flow * sc.area;
+            }
+        }
     }
 
     /// Runs the whole period: every runoff step, each node's inflow at every runoff time, and
@@ -1066,6 +1199,9 @@ impl Runoff {
                 if let Some(n) = u.drain_node {
                     receives[n] = true;
                 }
+            }
+            if let Some(gw) = &sc.groundwater {
+                receives[gw.node] = true;
             }
         }
         let nodes: Vec<usize> = (0..n_nodes).filter(|&n| receives[n]).collect();
@@ -1116,6 +1252,7 @@ impl Runoff {
             }
         }
         self.totals.final_storage = self.input.subcatch.iter().map(Subcatch::storage).sum();
+        self.totals.gw.final_storage = self.gw_storage();
         Ok(RunoffRecord {
             nodes: nodes.into_iter().zip(series).collect(),
             reports,
@@ -1137,6 +1274,9 @@ impl Runoff {
                         (sc.evap_loss * u.evaprate()) as f32,
                         (sc.infil_loss * u.rainfall()) as f32,
                     );
+                    if let Some(gw) = &sc.groundwater {
+                        r.gw_next = ((gw.water_table_now() * u.length()) as f32, gw.theta as f32);
+                    }
                 }
             }
         }
@@ -1174,6 +1314,7 @@ fn subarea_runoff(
     tstep: f64,
     factors: Factors,
     month: usize,
+    max_infil: Option<f64>,
     v: &mut Vols,
 ) -> f64 {
     if area == 0.0 {
@@ -1190,6 +1331,9 @@ fn subarea_runoff(
             .infil
             .as_mut()
             .map_or(0.0, |o| o.infil(factors, tstep, precip, inflow, depth));
+        if let Some(m) = max_infil {
+            infil = infil.min(m);
+        }
     }
     let (dstore_pattern, nperv_pattern) = (sc.dstore_pattern, sc.nperv_pattern);
     let a = &mut sc.sub_area[i];

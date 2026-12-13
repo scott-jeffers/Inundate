@@ -1,6 +1,6 @@
-//! EPA SWMM's math expressions for control rules (`EXPRESSION`, spec 6.2), ported from EPA
-//! SWMM 5.2.4 `mathexpr.c` (L. Rossman, US EPA; F. Shang, University of Cincinnati). EPA
-//! SWMM 5 is in the public domain.
+//! EPA SWMM's math expressions for control rules (`EXPRESSION`, spec 6.2) and groundwater
+//! flow (`[GWF]`, spec 8), ported from EPA SWMM 5.2.4 `mathexpr.c` (L. Rossman, US EPA;
+//! F. Shang, University of Cincinnati). EPA SWMM 5 is in the public domain.
 //!
 //! The parser keeps `mathexpr.c`'s grammar exactly, quirks included:
 //! - a `-` directly before a digit is part of the number after an operator, `(`, `)` or at
@@ -306,6 +306,17 @@ impl Expr {
     pub fn eval(&self, var: &dyn Fn(usize) -> f64) -> f64 {
         let r = self.value(var);
         if r.is_nan() { 0.0 } else { r }
+    }
+
+    /// Whether the expression reads named variable `i`.
+    #[must_use]
+    pub fn uses_var(&self, i: usize) -> bool {
+        match self {
+            Self::Number(_) => false,
+            Self::Var(k) => *k == i,
+            Self::Neg(x) | Self::Func(_, x) => x.uses_var(i),
+            Self::Binary(_, a, b) => a.uses_var(i) || b.uses_var(i),
+        }
     }
 
     fn value(&self, var: &dyn Fn(usize) -> f64) -> f64 {

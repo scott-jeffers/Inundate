@@ -6,8 +6,9 @@
 
 use inundate_io::inp::parse_inp_in;
 
-/// A reference row: report time (s), subcatchment, and its rainfall, evap, infil and runoff.
-type Row = (f64, String, [f32; 4]);
+/// A reference row: report time (s), subcatchment, and its rainfall, evap, infil and runoff,
+/// then (in groundwater references) its groundwater flow, water table and soil moisture.
+type Row = (f64, String, Vec<f32>);
 
 /// EPA SWMM's rows `t, subcatchment, rainfall, evap, infil, runoff`, and its continuity totals.
 fn reference(csv: &str) -> (Vec<Row>, Vec<(String, f64)>) {
@@ -24,7 +25,7 @@ fn reference(csv: &str) -> (Vec<Row>, Vec<(String, f64)>) {
         rows.push((
             f[0].parse().expect("t"),
             f[1].to_string(),
-            [v(2), v(3), v(4), v(5)],
+            (2..f.len()).map(v).collect(),
         ));
     }
     (rows, totals)
@@ -74,11 +75,47 @@ fn compare(deck: &str, csv: &str, tol: f64) -> (f64, usize, usize) {
             if r.runoff == v[3] {
                 exact += 1;
             }
+            if v.len() > 4 {
+                // Groundwater: flow, and the water table and moisture of the step ending at
+                // the report time or the next one (as the losses).
+                let peak_gw = rows.iter().fold(0.0_f32, |m, r| m.max(r.2[4].abs()));
+                let d = f64::from((r.gw_flow - v[4]).abs()) / f64::from(peak_gw.max(1e-30));
+                assert!(
+                    d <= tol,
+                    "groundwater flow of {id} at {t} s: Inundate {} EPA SWMM {}",
+                    r.gw_flow,
+                    v[4]
+                );
+                let off = |a: (f32, f32)| {
+                    f64::from((a.0 - v[5]).abs()) / f64::from(v[5].abs().max(1.0))
+                        + f64::from((a.1 - v[6]).abs())
+                };
+                let g = off((r.gw_elev, r.soil_moist)).min(off(r.gw_next));
+                assert!(
+                    g <= tol,
+                    "water table and moisture of {id} at {t} s: Inundate {:?} or {:?}, EPA SWMM {:?}",
+                    (r.gw_elev, r.soil_moist),
+                    r.gw_next,
+                    (v[5], v[6])
+                );
+            }
         }
     }
     assert_eq!(k, rows.len(), "report count");
     let t = &rep.record.totals;
-    let acft = |v: f64| v / 43_560.0;
+    // EPA SWMM reports volumes with UCF(LENGTH) * UCF(LANDAREA).
+    let acft = |v: f64| v * 2.2956e-5;
+    let g = &t.gw;
+    eprintln!(
+        "groundwater (acre-ft): init {:.3} infil {:.3} upper ET {:.3} lower ET {:.3} deep {:.3} flow {:.3} final {:.3}",
+        acft(g.init_storage),
+        acft(g.infil),
+        acft(g.upper_evap),
+        acft(g.lower_evap),
+        acft(g.lower_perc),
+        acft(g.gwater),
+        acft(g.final_storage)
+    );
     eprintln!(
         "totals (acre-ft): rain {:.3} infil {:.3} runoff {:.3} drains {:.3} init {:.3} final {:.3}; EPA SWMM {totals:?}",
         acft(t.rainfall),
@@ -200,4 +237,48 @@ fn rain_files_are_epa_swmm() {
 #[test]
 fn rain_files_in_si_are_epa_swmm() {
     identical("rain_files_si");
+}
+
+/// Groundwater: three aquifers (one with a monthly upper zone evaporation pattern), EPA
+/// SWMM's flow equation with and without a fixed surface water depth and its surface water
+/// and interaction terms, custom lateral and deep flow expressions reading every variable, an
+/// LID over an aquifer, a water table near the surface limiting infiltration, overridden
+/// bottom, threshold and water table elevations, and flow to an outfall.
+#[test]
+fn groundwater_is_epa_swmm() {
+    identical("gw");
+}
+
+/// The groundwater deck in SI units.
+#[test]
+fn groundwater_si_is_epa_swmm() {
+    identical("gw_si");
+}
+
+/// The groundwater deck with `IGNORE_GROUNDWATER YES`: aquifers keep their initial state.
+#[test]
+fn ignored_groundwater_is_epa_swmm() {
+    identical("gw_ignored");
+}
+
+/// Groundwater whose flow depends on the drainage system is refused: a flow equation reading
+/// the node's depth (no fixed surface water depth), and a flow from the node into the aquifer.
+#[test]
+fn groundwater_reading_the_network_is_refused() {
+    let dir = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/swmm"));
+    let deck = std::fs::read_to_string(dir.join("gw.inp")).expect("deck");
+    for (from, to, why) in [
+        ("1e-05 4 86", "1e-05 0 86", "node's water depth"),
+        (
+            "S1   A1      J1   100 0.0008 1.8 0     0",
+            "S1   A1      J1   100 0.0008 1.8 5     0",
+            "into its aquifer",
+        ),
+        ("HGW-HCB)^1.5", "HSW-HCB)^1.5", "node's water depth"),
+    ] {
+        assert!(deck.contains(from), "{from}");
+        let text = deck.replace(from, to);
+        let err = parse_inp_in(&text, None, Some(dir)).expect_err(to);
+        assert!(err.to_string().contains(why), "{to}: {err}");
+    }
 }

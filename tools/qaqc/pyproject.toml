@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "inundate-qaqc"
+version = "0.1.0"
+description = "QA/QC dashboard: run EPA SWMM 5, OpenSWMM 6 and Inundate on one model, map and compare the results"
+requires-python = ">=3.11"
+license = "MIT OR Apache-2.0"
+dependencies = [
+  "numpy>=1.26",
+  "fastapi>=0.110",
+  "uvicorn>=0.29",
+]
+
+[project.optional-dependencies]
+# The reference engines. Pinned: results change with engine versions.
+engines = ["swmm-toolkit==0.17.0", "openswmm==6.0.0a4.dev3"]
+test = ["pytest>=8", "httpx>=0.27"]
+
+[project.scripts]
+inundate-qaqc = "qaqc.__main__:main"
+
+[tool.setuptools]
+packages = ["qaqc"]
+
+[tool.setuptools.package-data]
+qaqc = ["static/*"]

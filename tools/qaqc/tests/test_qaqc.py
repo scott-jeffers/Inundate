@@ -1,0 +1,173 @@
+"""Tests of the QA/QC dashboard's readers, comparison and API. Engine runs are skipped where
+the engine is not installed."""
+
+import importlib.util
+import math
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from qaqc import compare, engines, inp, results, swmmout
+from qaqc.workspace import Workspace, spec_for
+
+DATA = Path(__file__).resolve().parent / "data"
+HAS_SWMM = importlib.util.find_spec("swmm") is not None
+HAS_OPENSWMM = importlib.util.find_spec("openswmm") is not None
+INUNDATE = engines.find_inundate()
+
+
+def test_inp_geometry_and_offsets():
+    net = inp.parse(DATA / "tiny.inp")
+    assert net.flow_units == "CMS" and net.length_unit == "m"
+    assert set(net.nodes) == {"J1", "J2", "O1", "S1"}
+    assert net.nodes["S1"].kind == "storage" and net.nodes["S1"].max_depth == 4.0
+    assert net.nodes["J1"].x == 0 and net.nodes["S1"].y == 50
+    c1, c2 = net.links["C1"], net.links["C2"]
+    assert c1.vertices == [(50.0, 5.0)] and c1.geom1 == 1.0 and c1.shape == "CIRCULAR"
+    # LINK_OFFSETS ELEVATION: offsets are levels; "*" is the node's invert.
+    assert net.link_inverts(c1) == (10.2, 9.0)
+    assert net.link_inverts(c2) == (9.0, 8.0)
+    assert net.links["W1"].kind == "weir"
+    assert net.start().hour == 6
+    j = net.to_json()
+    assert len(j["links"]) == 3 and j["polygons"][0]["id"] == "SC1"
+
+
+def test_inp_depth_offsets():
+    net = inp.parse(DATA / "extran1.inp")
+    assert not net.offsets_are_elevations
+    assert len(net.nodes) == 10 and len(net.links) == 9
+    lk = net.links["1030"]
+    up, dn = net.link_inverts(lk)
+    assert up == net.nodes[lk.from_node].invert + float(lk.in_offset)
+
+
+def _synthetic(shift=0.0, scale=1.0):
+    t = np.arange(0, 3600 + 1, 60.0)
+    d = np.stack([np.sin(t / 3600 * math.pi) * scale, np.full_like(t, 0.5)], axis=1)
+    q = np.stack([np.sin((t - shift) / 3600 * math.pi) * 2.0], axis=1)
+    return results.Results(t, ["N1", "N2"], ["L1"], {"depth": d}, {"flow": q})
+
+
+def test_compare_identical_and_shifted():
+    a = _synthetic()
+    same = compare.compare(a, _synthetic(), "node", "depth")
+    row = {r["id"]: r for r in same["rows"]}
+    assert row["N1"]["max_abs_diff"] == 0 and row["N1"]["nse"] == 1.0
+    assert row["N2"]["nse"] is None  # A is flat: NSE undefined
+    late = compare.compare(a, _synthetic(shift=300), "link", "flow")
+    r = late["rows"][0]
+    assert r["d_t_peak"] == pytest.approx(300, abs=60)
+    assert r["max_abs_diff"] > 0.1 and r["nse"] < 1
+
+
+def test_compare_resamples_other_report_times():
+    a = _synthetic()
+    b = _synthetic()
+    keep = np.arange(0, len(b.times), 2)  # B reports every 120 s
+    b = results.Results(b.times[keep], b.node_ids, b.link_ids, {"depth": b.node["depth"][keep]}, {"flow": b.link["flow"][keep]})
+    r = compare.compare(a, b, "node", "depth")["rows"][0]
+    assert r["max_abs_diff"] < 2e-3  # linear interpolation of a sine at 120 s
+
+
+def test_results_roundtrip_and_interpolation(tmp_path):
+    a = _synthetic()
+    a.save(tmp_path / "r.npz")
+    b = results.Results.load(tmp_path / "r.npz")
+    assert b.node_ids == a.node_ids and np.allclose(b.node["depth"], a.node["depth"], atol=1e-6)
+    v = b.at("node", "depth", 90.0)
+    assert v[1] == pytest.approx(0.5)
+    assert np.isnan(b.at("node", "depth", 1e6)).all()
+    assert b.envelope("link", "flow", "absmax")[0] == pytest.approx(2.0, abs=1e-3)
+
+
+def test_inundate_csv(tmp_path):
+    net = inp.parse(DATA / "tiny.inp")
+    f = tmp_path / "r.csv"
+    f.write_text("t,element_id,element_type,h,Q\n60,J1,node,0.5,\n60,C1,link,,1.5\n120,J1,node,0.7,\n120,C1,link,,1.8\n")
+    r = results.from_inundate_csv(f, net)
+    assert list(r.times) == [60, 120]
+    assert r.series("node", "J1", "head").tolist() == [10.5, 10.7]
+    assert r.series("link", "C1", "flow").tolist() == [1.5, 1.8]
+
+
+def test_inundate_summary_and_rpt_parsing(tmp_path):
+    s = engines.parse_inundate_summary(
+        "inundate: 28800 s in 2880 steps (0 Courant-limited); total |mass error| 2.0e-6 m³; inflow 40000.0 m³, outflow (outfalls and flooding) 39000.0 m³"
+    )
+    assert s["steps"] == 2880 and s["mass_error_pct"] == pytest.approx(5e-9)
+    rpt = tmp_path / "m.rpt"
+    rpt.write_text("  Flow Routing Continuity        acre-feet\n  Flooding Loss ............         2.636\n  Continuity Error (%) .....         0.011\n")
+    c = engines.parse_rpt_continuity(rpt)
+    assert c["routing_continuity_pct"] == 0.011 and c["flooding_volume"] == 2.636
+
+
+@pytest.mark.skipif(not HAS_SWMM, reason="swmm-toolkit not installed")
+def test_swmmout_matches_swmm_toolkit(tmp_path):
+    from swmm.toolkit import output, shared_enum, solver
+
+    solver.swmm_run(str(DATA / "extran1.inp"), str(tmp_path / "m.rpt"), str(tmp_path / "m.out"))
+    o = swmmout.read(tmp_path / "m.out")
+    h = output.init()
+    output.open(h, str(tmp_path / "m.out"))
+    try:
+        n = len(o.dates)
+        for i in range(len(o.node_ids)):
+            ref = np.array(output.get_node_series(h, i, shared_enum.NodeAttribute.INVERT_DEPTH, 0, n - 1))
+            assert np.array_equal(ref.astype(np.float32), o.node["depth"][:, i].astype(np.float32))
+        for i in range(len(o.link_ids)):
+            ref = np.array(output.get_link_series(h, i, shared_enum.LinkAttribute.FLOW_RATE, 0, n - 1))
+            assert np.array_equal(ref.astype(np.float32), o.link["flow"][:, i].astype(np.float32))
+    finally:
+        output.close(h)
+    r = results.from_swmm_out(tmp_path / "m.out", inp.parse(DATA / "extran1.inp").start())
+    assert r.times[0] == pytest.approx(30.0) and r.times[-1] == pytest.approx(28800.0)
+
+
+@pytest.mark.skipif(not (HAS_SWMM and HAS_OPENSWMM and INUNDATE), reason="needs all three engines")
+def test_all_engines_through_workspace(tmp_path):
+    ws = Workspace(tmp_path / "ws")
+    key = ws.add_model(DATA / "extran1.inp")
+    jid = ws.submit(key, [spec_for("swmm5"), spec_for("openswmm"), spec_for("inundate", "--swmm5")])
+    import time
+
+    for _ in range(600):
+        if ws.jobs[jid]["status"] == "done":
+            break
+        time.sleep(0.1)
+    done = ws.jobs[jid]["done"]
+    assert [d["status"] for d in done] == ["ok", "ok", "ok"], done
+    runs = {m["engine"]: m["id"] for m in ws.runs(key)}
+    a, b = ws.results(key, runs["swmm5"]), ws.results(key, runs["inundate-swmm5"])
+    c = compare.compare(a, b, "node", "depth")
+    assert c["summary"]["common"] == 10
+    assert c["summary"]["median_nse"] > 0.9  # B-EXTRAN-001: close but not equal (STATUS.md)
+
+
+@pytest.mark.skipif(not HAS_SWMM, reason="swmm-toolkit not installed")
+def test_api(tmp_path):
+    from fastapi.testclient import TestClient
+
+    from qaqc.server import create_app
+
+    ws = Workspace(tmp_path / "ws")
+    c = TestClient(create_app(ws))
+    assert c.get("/api/status").json()["engines"]["swmm5"]["ok"]
+    key = c.post("/api/models", json={"path": str(DATA / "extran1.inp")}).json()["key"]
+    assert len(c.get(f"/api/models/{key}/network").json()["nodes"]) == 10
+    jid = c.post(f"/api/models/{key}/run", json={"engines": ["swmm5"]}).json()["job"]
+    import time
+
+    for _ in range(300):
+        if c.get(f"/api/jobs/{jid}").json()["status"] == "done":
+            break
+        time.sleep(0.1)
+    run = c.get(f"/api/models/{key}/runs").json()[0]
+    assert run["status"] == "ok", run
+    f = c.get("/api/frame", params={"model": key, "run": run["id"], "kind": "node", "var": "depth", "t": 3600}).json()
+    assert len(f["ids"]) == 10 and all(v is not None for v in f["values"])
+    s = c.get("/api/series", params={"model": key, "kind": "link", "id": "1030", "var": "flow", "runs": run["id"]}).json()
+    assert len(s["series"][0]["values"]) == 960
+    assert c.get("/").status_code == 200
+    assert c.post("/api/models", json={"path": str(tmp_path / "nope.inp")}).status_code == 400

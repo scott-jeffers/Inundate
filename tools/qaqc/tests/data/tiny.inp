@@ -1,0 +1,46 @@
+[TITLE]
+Tiny network for the dashboard's parser tests
+
+[OPTIONS]
+FLOW_UNITS           CMS
+LINK_OFFSETS         ELEVATION
+START_DATE           06/01/2020
+START_TIME           06:00:00
+
+[JUNCTIONS]
+;;Name  Elev  MaxDepth
+J1      10.0  3.0
+J2       9.0  2.5
+
+[OUTFALLS]
+O1       8.0  FREE  NO
+
+[STORAGE]
+S1       9.5  4.0  0  FUNCTIONAL 100 0 0 0 0
+
+[CONDUITS]
+;;Name From To Length N InOff OutOff
+C1      J1   J2  100   0.013  10.2  *
+C2      J2   O1  50    0.013  9.0   8.0
+
+[WEIRS]
+W1      S1   J2  TRANSVERSE  10.5  1.84
+
+[XSECTIONS]
+C1  CIRCULAR  1.0  0 0 0 1
+C2  RECT_CLOSED 1.2 2.0 0 0 1
+W1  RECT_OPEN   1.0 2.0 0 0
+
+[COORDINATES]
+J1  0    0
+J2  100  0
+O1  150  0
+S1  100  50
+
+[VERTICES]
+C1  50  5
+
+[POLYGONS]
+SC1  0 0
+SC1  10 0
+SC1  10 10

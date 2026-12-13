@@ -27,7 +27,7 @@
     <section>
       <h2>Model</h2>
       <div class="row">
-        <input id="add-path" placeholder="Path to a .inp file on this computer">
+        <input id="add-path" placeholder="Path to a .inp (or Inundate coupling .json) on this computer">
         <button id="add-btn">Add</button>
       </div>
       <div class="row">
@@ -38,6 +38,13 @@
         <label for="epsg" class="small">Map CRS (EPSG)</label>
         <input id="epsg" placeholder="e.g. 2272" size="7">
         <button id="epsg-btn" class="ghost">Apply</button>
+      </div>
+      <div id="cpl-row" style="display:none">
+        <p class="small muted">Coupling file: where the surface frame sits on the map. Map x = x / (m per unit) + origin x. For a model from <code>scripts/openswmm2d.py</code>: 0.3048 and the lidar's south-west corner.</p>
+        <div class="row small">
+          <input id="org-x" placeholder="origin x" size="8"><input id="org-y" placeholder="origin y" size="8"><input id="mpu" placeholder="m per unit" size="6">
+          <button id="cpl-btn" class="ghost">Save</button>
+        </div>
       </div>
       <p class="small muted">With an EPSG code the network is drawn over OpenStreetMap; without one, in the model's own coordinates.</p>
     </section>
@@ -77,6 +84,12 @@
         <div class="row">
           <label class="small">Nodes <select id="node-var"></select></label>
           <label class="small">Links <select id="link-var"></select></label>
+        </div>
+        <div class="row">
+          <label class="small">2D surface <select id="surf-field">
+            <option value="none">off</option><option value="depth" selected>Depth</option><option value="head">Water level</option><option value="speed">Speed</option>
+          </select></label>
+          <label class="small" title="Depths below this are not drawn">dry &lt; <input id="surf-dry" type="number" value="0.01" step="0.01" min="0" style="width:60px"> m</label>
         </div>
       </div>
       <div id="legend" class="panel"></div>

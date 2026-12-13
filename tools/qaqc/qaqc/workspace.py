@@ -19,9 +19,10 @@ import uuid
 from collections import OrderedDict
 from pathlib import Path
 
-from . import engines
+from . import coupling, engines
 from .inp import Network, parse
 from .results import Results
+from .surface import Surface
 
 
 def _slug(s: str) -> str:
@@ -56,14 +57,18 @@ class Workspace:
 
     def add_model(self, path: str | Path, name: str | None = None) -> str:
         p = Path(path).expanduser().resolve()
-        if not p.is_file() or p.suffix.lower() != ".inp":
-            raise ValueError(f"not an .inp file: {p}")
-        parse(p)  # fail now if it cannot be read
+        if not p.is_file() or p.suffix.lower() not in (".inp", ".json"):
+            raise ValueError(f"not an .inp or coupling .json file: {p}")
+        # Fail now if it cannot be read.
+        net = coupling.parse(p).network if coupling.is_coupling(p) else parse(p)
         key = f"{_slug(p.stem)}-{hashlib.sha1(str(p).encode()).hexdigest()[:6]}"
         with self._lock:
             m = self.models()
             entry = m.get(key, {})
             entry.update(path=str(p), name=name or entry.get("name") or p.stem)
+            entry["kind"] = "coupling" if coupling.is_coupling(p) else "inp"
+            if "epsg" not in entry and net.crs:
+                entry["epsg"] = net.crs.split(":")[1]
             entry.setdefault("added", time.strftime("%Y-%m-%d %H:%M:%S"))
             m[key] = entry
             self._save_models(m)
@@ -84,7 +89,8 @@ class Workspace:
             m = self.models()
             if key not in m:
                 raise KeyError(key)
-            m[key].update({k: v for k, v in fields.items() if k in ("name", "epsg")})
+            m[key].update({k: v for k, v in fields.items() if k in ("name", "epsg", "origin_x", "origin_y", "metres_per_unit")})
+            self._nets.pop(key, None)
             self._save_models(m)
             return m[key]
 
@@ -102,15 +108,30 @@ class Workspace:
             raise KeyError(key)
         return Path(m[key]["path"])
 
+    def settings(self, key: str) -> dict:
+        """A model's map transform for coupled surfaces (see :mod:`qaqc.coupling`)."""
+        m = self.models().get(key, {})
+        f = lambda k, d: float(m.get(k) if m.get(k) not in (None, "") else d)  # noqa: E731
+        return {"origin_x": f("origin_x", 0.0), "origin_y": f("origin_y", 0.0), "metres_per_unit": f("metres_per_unit", 1.0) or 1.0}
+
     def network(self, key: str) -> Network:
+        return self.model_json(key, raw=True)
+
+    def model_json(self, key: str, raw: bool = False):
         p = self.model_path(key)
         mt = p.stat().st_mtime
         hit = self._nets.get(key)
-        if hit and hit[0] == mt:
+        if not (hit and hit[0] == mt):
+            if coupling.is_coupling(p):
+                c = coupling.parse(p, **self.settings(key))
+                net, extra = c.network, {"kind": "coupling", "surface_extent": c.extent, "cell_size": c.cell_size}
+            else:
+                net, extra = parse(p), {"kind": "inp"}
+            hit = (mt, net, extra)
+            self._nets[key] = hit
+        if raw:
             return hit[1]
-        net = parse(p)
-        self._nets[key] = (mt, net)
-        return net
+        return {**hit[1].to_json(), **hit[2]}
 
     # ---- runs -----------------------------------------------------------------------------
     def run_dir(self, key: str, run: str) -> Path:
@@ -138,6 +159,7 @@ class Workspace:
     def delete_run(self, key: str, run: str) -> None:
         d = self.run_dir(key, run)
         self._cache.pop(d, None)
+        self._cache.pop(d / "surface.npz", None)
         shutil.rmtree(d)
 
     def results(self, key: str, run: str) -> Results:
@@ -153,6 +175,22 @@ class Workspace:
             while len(self._cache) > 12:
                 self._cache.popitem(last=False)
         return r
+
+    def surface(self, key: str, run: str) -> Surface:
+        d = self.run_dir(key, run)
+        ck = d / "surface.npz"
+        with self._lock:
+            if ck in self._cache:
+                self._cache.move_to_end(ck)
+                return self._cache[ck]
+        if not ck.is_file():
+            raise KeyError(f"{run} has no 2D surface")
+        s = Surface.load(ck)
+        with self._lock:
+            self._cache[ck] = s
+            while len(self._cache) > 12:
+                self._cache.popitem(last=False)
+        return s
 
     # ---- queue ----------------------------------------------------------------------------
     def submit(self, key: str, specs: list[engines.EngineSpec]) -> str:
@@ -197,7 +235,7 @@ class Workspace:
                 while d.exists():
                     n += 1
                     d = self.root / "runs" / job["model"] / f"{run_id}-{n}"
-                meta = engines.run(spec, model, d, self.inundate_bin)
+                meta = engines.run(spec, model, d, self.inundate_bin, self.settings(job["model"]))
                 job["done"].append({"run": d.name, "label": spec.label, "status": meta["status"], "message": meta.get("message")})
             job["current"] = None
             job["status"] = "done"

@@ -23,7 +23,9 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
+from . import coupling
 from . import inp as inp_mod
+from . import surface as surf
 from .results import Results, from_inundate_csv, from_swmm_out
 
 REPO = Path(__file__).resolve().parents[3]  # the Inundate checkout this tool lives in
@@ -115,14 +117,49 @@ def parse_inundate_summary(log: str) -> dict:
         out.update(steps=steps, mass_error_m3=err, inflow_m3=qin, outflow_m3=qout)
         if qin > 0:
             out["mass_error_pct"] = 100.0 * err / qin
+        return out
+    # `inundate couple`: "... in N steps (...), W s wall; total |mass error| E m³; in A m³, out B m³, stored C m³ ..."
+    m = re.search(r"in (\d+) steps .*?total \|mass error\| ([-\d.eE+]+) m³; in ([-\d.eE+]+) m³, out ([-\d.eE+]+) m³", log)
+    if m:
+        steps, err, qin, qout = int(m.group(1)), float(m.group(2)), float(m.group(3)), float(m.group(4))
+        out.update(steps=steps, mass_error_m3=err, inflow_m3=qin, outflow_m3=qout)
+        if qin > 0:
+            out["mass_error_pct"] = 100.0 * err / qin
     return out
 
 
-def run(spec: EngineSpec, model: Path, run_dir: Path, inundate_bin: str | None, timeout: float | None = None) -> dict:
-    """Run ``spec`` on ``model``; write ``results.npz``, ``log.txt`` and ``meta.json`` into
-    ``run_dir`` and return the metadata."""
+def _openswmm_surface(model: Path, run_dir: Path, start_wall: float, net) -> surf.Surface | None:
+    """OpenSWMM writes ``<model>.2d.h5`` beside the ``.inp``; move this run's into the run
+    folder and read it."""
+    named = net.options_2d.get("OUTPUT_FILE")
+    cands = [model.parent / named.strip('"')] if named else []
+    cands.append(model.with_suffix(".2d.h5"))
+    cands += sorted(model.parent.glob("*.h5"), key=lambda q: -q.stat().st_mtime)
+    fresh = [c for c in cands if c.is_file() and c.stat().st_mtime >= start_wall - 1]
+    if not fresh:
+        return None
+    h5 = fresh[0]
+    dest = run_dir / "model.2d.h5"
+    shutil.move(str(h5), dest)
+    return surf.from_openswmm_h5(dest, net.start())
+
+
+def run(
+    spec: EngineSpec,
+    model: Path,
+    run_dir: Path,
+    inundate_bin: str | None,
+    settings: dict | None = None,
+    timeout: float | None = None,
+) -> dict:
+    """Run ``spec`` on ``model``; write ``results.npz`` (and ``surface.npz`` for a 2D run),
+    ``log.txt`` and ``meta.json`` into ``run_dir`` and return the metadata."""
     run_dir.mkdir(parents=True, exist_ok=True)
-    net = inp_mod.parse(model)
+    settings = settings or {}
+    coupled = coupling.is_coupling(model)
+    cpl = coupling.parse(model, **settings) if coupled else None
+    net = cpl.network if cpl else inp_mod.parse(model)
+    sfc = None
     meta: dict = {
         "engine": spec.key,
         "label": spec.label,
@@ -134,8 +171,11 @@ def run(spec: EngineSpec, model: Path, run_dir: Path, inundate_bin: str | None, 
     }
     (run_dir / "meta.json").write_text(json.dumps(meta, indent=1))
     t0 = time.perf_counter()
+    wall0 = time.time()
     log = ""
     try:
+        if coupled and spec.kind != "inundate":
+            raise RuntimeError(f"{spec.label} runs EPA SWMM .inp models; this is an Inundate coupling file")
         if spec.kind in ("swmm5", "openswmm"):
             rpt, out = run_dir / "model.rpt", run_dir / "model.out"
             cmd = [sys.executable, "-m", "qaqc._worker", spec.kind, str(model), str(rpt), str(out)]
@@ -151,11 +191,13 @@ def run(spec: EngineSpec, model: Path, run_dir: Path, inundate_bin: str | None, 
                 raise RuntimeError(f"{spec.label} failed (exit {p.returncode}); see the log and report")
             res = from_swmm_out(out, net.start())
             out.unlink()  # results.npz keeps what the dashboard needs
+            if spec.kind == "openswmm":
+                sfc = _openswmm_surface(model, run_dir, wall0, net)
         else:
             if not inundate_bin:
                 raise RuntimeError("Inundate binary not found: build it with cargo build --release -p inundate-cli")
             csv_path = run_dir / "results.csv"
-            cmd = [inundate_bin, "run", str(model), *spec.args, "--out", str(csv_path)]
+            cmd = [inundate_bin, "couple" if coupled else "run", str(model), *spec.args, "--out", str(csv_path)]
             meta["command"] = " ".join(shlex.quote(c) for c in cmd)
             p = subprocess.run(cmd, cwd=model.parent, capture_output=True, text=True, timeout=timeout)
             log = p.stdout + p.stderr
@@ -166,8 +208,15 @@ def run(spec: EngineSpec, model: Path, run_dir: Path, inundate_bin: str | None, 
             if p.returncode != 0 or not csv_path.is_file():
                 raise RuntimeError(f"Inundate failed (exit {p.returncode}); see the log")
             res = from_inundate_csv(csv_path, net)
+            if cpl:
+                sfc = surf.from_inundate_cells(csv_path, cpl.cell_size)
+                if sfc is not None:
+                    sfc = surf.transform(sfc, **settings)
             csv_path.unlink()
         res.save(run_dir / "results.npz")
+        if sfc is not None:
+            sfc.save(run_dir / "surface.npz")
+            meta["surface"] = {"faces": sfc.n_faces, "fields": sorted(sfc.fields), "n_times": len(sfc.times)}
         meta.update(
             status="ok",
             n_times=len(res.times),
@@ -179,7 +228,8 @@ def run(spec: EngineSpec, model: Path, run_dir: Path, inundate_bin: str | None, 
     except subprocess.TimeoutExpired:
         meta.update(status="error", message=f"timed out after {timeout} s", wall_s=time.perf_counter() - t0)
     except Exception as e:  # noqa: BLE001 - every failure is reported in the run's metadata
-        meta.update(status="error", message=str(e))
+        why = meta.get("errors", [])[:1] or [ln.strip() for ln in log.strip().splitlines()[-1:] if ln.strip()]
+        meta.update(status="error", message=str(e) + (f": {why[0]}" if why else ""))
         meta.setdefault("wall_s", time.perf_counter() - t0)
     (run_dir / "log.txt").write_text(log)
     (run_dir / "meta.json").write_text(json.dumps(meta, indent=1))

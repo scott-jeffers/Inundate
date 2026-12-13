@@ -12,7 +12,9 @@ What it does:
 
 Run B is interpolated in time onto run A's report times, so engines that report at different times can be compared. Inundate reports node depth (and head, from the `.inp` inverts) and link flow; EPA SWMM and OpenSWMM also report flooding, inflow, volume, velocity and capacity, which the map and plots show for their runs.
 
-The first version covers 1D networks. The 2D surface (Inundate's `couple` results and OpenSWMM's `.2d.h5`) is the next step.
+**2D surfaces.** OpenSWMM 6 models with `[2D_*]` sections (an inline mesh or a `[2D_MESH_FILE]`) write a `.2d.h5` file. The dashboard moves it into the run's folder and draws its depth, water level or speed on the map, at a time or at the peak, with B − A where two runs share a mesh. Click a cell to see its time series. Inundate coupled models (a Benchmark1D2D `coupling.json`, run with `inundate couple`) can be added like a `.inp`, and their cells are drawn the same way. A coupling file's surface is in its own frame in metres. For a model converted by `scripts/openswmm2d.py`, set the model's origin to the lidar's south-west corner and its metres per unit to 0.3048, so the surface lines up with the `.inp` network.
+
+When an OpenSWMM `.inp` names its CRS (`CRS EPSG:nnnn` in `[OPTIONS]`, or a `;; SOURCE_CRS:` header), the map uses it for the OpenStreetMap background without being asked.
 
 ## Set up (Windows, PowerShell)
 
@@ -27,7 +29,7 @@ pip install -e "tools/qaqc[engines]"
 inundate-qaqc serve
 ```
 
-The dashboard opens at http://127.0.0.1:8765/. Add a model by pasting its path (for example `C:\Models\Exton\Exton_2D.inp`), tick the engines, and press **Run selected engines**. Adding by path is better than uploading: the engines then run in the model's own folder and find the rainfall and time-series files it names.
+The dashboard opens at http://127.0.0.1:8765/. Add a model by pasting its path (for example `C:\Models\Exton\Exton_2D.inp`, or an Inundate `coupling.json`), tick the engines, and press **Run selected engines**. Adding by path is better than uploading: the engines then run in the model's own folder and find the rainfall and time-series files it names.
 
 On Linux or macOS the steps are the same, with `source .venv/bin/activate`.
 

@@ -11,6 +11,8 @@ const NULL_COLOR = "#b8bec6";
 
 const NODE_VARS = { depth: "Depth", head: "Head (HGL)", flooding: "Flooding", total_inflow: "Total inflow", volume: "Volume" };
 const LINK_VARS = { flow: "Flow", velocity: "Velocity", depth: "Depth", capacity: "Capacity (d/D)" };
+const SURF_FIELDS = { depth: "Depth", head: "Water level", speed: "Speed" };
+const SURF_UNITS = { depth: "m", head: "m", speed: "m/s" };
 
 const S = {
   status: null, models: [], model: null, net: null, runs: [],
@@ -21,6 +23,7 @@ const S = {
   proj: null, map: null, layers: { nodes: {}, links: {} }, group: null,
   scale: { node: null, link: null }, frameBusy: false, frameAgain: false,
   profile: null, job: null,
+  surf: { field: "depth", dry: 0.01, layer: null, mesh: null, meshRun: null, values: null, scale: null, label: "" },
 };
 
 // ---------------------------------------------------------------- helpers
@@ -97,6 +100,15 @@ async function openModel(key) {
   localStorage.setItem("qaqc.model", key);
   const m = S.models.find((x) => x.key === key);
   $("#epsg").value = m.epsg || "";
+  $("#cpl-row").style.display = m.kind === "coupling" ? "" : "none";
+  $("#org-x").value = m.origin_x ?? ""; $("#org-y").value = m.origin_y ?? ""; $("#mpu").value = m.metres_per_unit ?? "";
+  for (const box of document.querySelectorAll("#engine-boxes input")) {
+    const kind = S.status.presets.find((p) => p.key === box.value).kind;
+    const usable = S.status.engines[kind].ok && (m.kind !== "coupling" || box.value === "inundate");
+    box.disabled = !usable;
+    if (!usable) box.checked = false;
+    else if (!box.dataset.touched) box.checked = true;
+  }
   S.net = await api(`/api/models/${key}/network`);
   $("#model-info").textContent = `${S.net.nodes.length} nodes · ${S.net.links.length} links · ${S.net.flow_units}` + (S.net.title ? ` · ${S.net.title}` : "");
   const dl = $("#find-list"), nl = $("#node-list");
@@ -106,6 +118,9 @@ async function openModel(key) {
   S.sel = null; S.profile = null; S.cmp = { node: null, link: null };
   await setupProjection(m.epsg);
   drawNetwork();
+  S.surf.layer = new SurfaceLayer().addTo(S.map);
+  S.surf.mesh = null; S.surf.meshRun = null;
+  S.map.on("click", pickCell);
   await loadRuns(true);
 }
 
@@ -158,7 +173,7 @@ function drawNetwork() {
     const pts = [[a.x, a.y], ...lk.vertices, [b.x, b.y]].map(([x, y]) => ll(x, y));
     L.polyline(pts, { renderer, color: "#5b6670", weight: lk.kind === "conduit" ? 5 : 4, opacity: 0.55, interactive: false }).addTo(S.group);
     const line = L.polyline(pts, { renderer, color: NULL_COLOR, weight: lk.kind === "conduit" ? 3 : 2.5, dashArray: lk.kind === "conduit" ? null : "4 3" });
-    line.on("click", () => select("link", lk.id));
+    line.on("click", (e) => { L.DomEvent.stopPropagation(e); select("link", lk.id); });
     line.bindTooltip(() => tipText("link", lk.id), { sticky: true });
     line.addTo(S.group);
     S.layers.links[lk.id] = line;
@@ -170,12 +185,17 @@ function drawNetwork() {
       renderer, radius: (big ? 6 : 4) * (S.net.nodes.length > 500 ? 0.6 : 1), weight: n.kind === "outfall" ? 2 : 1, color: n.kind === "outfall" ? "#191919" : "#4a5560",
       fillColor: NULL_COLOR, fillOpacity: 1,
     });
-    c.on("click", (e) => (e.originalEvent.shiftKey ? profilePick(n.id) : select("node", n.id)));
+    c.on("click", (e) => { L.DomEvent.stopPropagation(e); e.originalEvent.shiftKey ? profilePick(n.id) : select("node", n.id); });
     c.bindTooltip(() => tipText("node", n.id), { sticky: true });
     c.addTo(S.group);
     S.layers.nodes[n.id] = c;
   }
   const b = S.group.getBounds();
+  if (S.net.surface_extent) {
+    const [x0, y0, x1, y1] = S.net.surface_extent;
+    b.extend(L.latLng(ll(x0, y0))); b.extend(L.latLng(ll(x1, y1)));
+    L.rectangle([ll(x0, y0), ll(x1, y1)], { renderer, color: "#8a939c", weight: 1, dashArray: "4 4", fill: false, interactive: false }).addTo(S.group);
+  }
   S.map.invalidateSize();
   if (b.isValid()) S.map.fitBounds(b, { paddingTopLeft: [30, 90], paddingBottomRight: [220, 70] });
   else toast("This model has no [COORDINATES]: the map is empty, but plots and tables still work.");
@@ -207,6 +227,7 @@ function percentile(arr, p) {
 
 // Colour scales are fixed per (run, variable, mode) so colours mean the same thing at every time.
 async function computeScales() {
+  await computeSurfaceScale();
   S.scale = { node: null, link: null };
   const pair = S.show === "diff";
   if ((pair && (!S.A || !S.B)) || (!pair && !S[S.show])) return;
@@ -259,6 +280,7 @@ async function paintFrame() {
     l.setStyle({ color: colorFor(S.frame.link.get(id), S.scale.link), weight: isSel ? 7 : (l.options.dashArray ? 2.5 : 3) });
   }
   if (S.sel && S.sel.kind === "node" && S.layers.nodes[S.sel.id]) S.layers.nodes[S.sel.id].setStyle({ color: "#ec4647", weight: 3 });
+  await paintSurface();
   drawLegend();
 }
 
@@ -274,6 +296,14 @@ function drawLegend() {
     const ramp = sc.div ? DIV : SEQ;
     const lo = sc.div ? -sc.max : sc.min, hi = sc.max;
     parts.push(`<div>${label} <span class="muted">${unitOf(kind, v)}</span></div><div class="bar" style="background:linear-gradient(to right,${ramp.join(",")})"></div><div class="ends small"><span>${fmt(lo, 3)}</span>${sc.div ? "<span>0</span>" : ""}<span>≥ ${fmt(hi, 3)}</span></div>`);
+  }
+  if (S.surf.field !== "none") {
+    const sc = S.surf.scale, f = S.surf.field;
+    if (!sc) parts.push(`<div>Surface: ${SURF_FIELDS[f]} <span class="muted">${S.surf.label || "no 2D results in this run"}</span></div>`);
+    else {
+      const ramp = sc.div ? DIV : SEQ;
+      parts.push(`<div>Surface: ${S.when === "peak" ? "peak " : ""}${SURF_FIELDS[f]} <span class="muted">${SURF_UNITS[f]}${f === "depth" && !sc.div ? `, hidden below ${S.surf.dry} m` : ""}</span></div><div class="bar" style="background:linear-gradient(to right,${ramp.join(",")})"></div><div class="ends small"><span>${fmt(sc.div ? -sc.max : sc.min, 3)}</span>${sc.div ? "<span>0</span>" : ""}<span>≥ ${fmt(sc.max, 3)}</span></div>`);
+    }
   }
   $("#legend").innerHTML = parts.join("");
 }
@@ -414,6 +444,11 @@ function select(kind, id, zoom) {
     S.layers.nodes[S.sel.id].setStyle({ color: n && n.kind === "outfall" ? "#191919" : "#4a5560", weight: n && n.kind === "outfall" ? 2 : 1 });
   }
   S.sel = { kind, id };
+  if (kind === "cell") {
+    $("#sel-label").textContent = `2D cell ${id}` + (S.surf.label ? ` · mesh of ${S.surf.label}` : "");
+    S.surf.layer && S.surf.layer.redraw();
+    activateTab("ts"); drawSeries(); return;
+  }
   const info = kind === "node" ? S.net.nodes.find((n) => n.id === id) : S.net.links.find((l) => l.id === id);
   $("#sel-label").textContent = `${kind} ${id}` + (info ? ` · ${info.kind}` + (kind === "node" ? ` · invert ${fmt(info.invert)}${info.max_depth ? ` · rim ${fmt(info.invert + info.max_depth)}` : ""}` : ` · ${info.from} → ${info.to}${info.length ? ` · ${fmt(info.length)} ${S.net.length_unit}` : ""}${info.shape ? ` · ${info.shape} ${fmt(info.height)}` : ""}`) : "");
   const layer = kind === "node" ? S.layers.nodes[id] : S.layers.links[id];
@@ -434,6 +469,7 @@ async function drawSeries() {
     Plotly.react(el, [], { annotations: [{ text: "Click a node or link on the map, or a row in the A vs B table", showarrow: false, xref: "paper", yref: "paper", x: 0.5, y: 0.5, font: { color: "#666" } }], xaxis: { visible: false }, yaxis: { visible: false }, margin: { t: 10 } }, { responsive: true });
     return;
   }
+  if (S.sel.kind === "cell") return drawCellSeries();
   const { kind, id } = S.sel;
   const v = kind === "node" ? S.nodeVar : S.linkVar;
   const ids = [...new Set([...S.plot, S.A, S.B].filter(Boolean))];
@@ -640,6 +676,15 @@ function wire() {
   segment("#show-seg", async (v) => { S.show = v; await computeScales(); refreshMap(); });
   segment("#when-seg", (v) => { S.when = v; refreshMap(); });
   segment("#tbl-kind", (v) => { S.tblKind = v; renderTable(); });
+  $("#surf-field").addEventListener("change", async (e) => { S.surf.field = e.target.value; await computeSurfaceScale(); refreshMap(); });
+  $("#surf-dry").addEventListener("change", (e) => { S.surf.dry = Math.max(0, +e.target.value || 0); S.surf.layer && S.surf.layer.redraw(); drawLegend(); });
+  $("#engine-boxes").addEventListener("change", (e) => { if (e.target.dataset) e.target.dataset.touched = "1"; });
+  $("#cpl-btn").addEventListener("click", async () => {
+    await api(`/api/models/${S.model}`, { method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify({ origin_x: $("#org-x").value.trim(), origin_y: $("#org-y").value.trim(), metres_per_unit: $("#mpu").value.trim() }) });
+    S.models = await api("/api/models");
+    toast("Saved. New Inundate runs use this transform for the surface.");
+    await openModel(S.model);
+  });
   $("#node-var").addEventListener("change", async (e) => { S.nodeVar = e.target.value; await loadCompare(); await computeScales(); refreshMap(); drawSeries(); });
   $("#link-var").addEventListener("change", async (e) => { S.linkVar = e.target.value; await loadCompare(); await computeScales(); refreshMap(); drawSeries(); });
   $("#time").addEventListener("input", (e) => { S.ti = +e.target.value; updateTimeLabel(); refreshMap(); throttledPlots(); });
@@ -684,3 +729,171 @@ function throttledPlots() {
 }
 
 init().catch((e) => toast("Failed to start: " + e.message, 10000));
+
+
+// ---------------------------------------------------------------- 2D surface
+// A canvas layer that fills each mesh face by its value. Faces are batched by colour so a
+// 30,000-cell mesh redraws in a few milliseconds.
+const SurfaceLayer = L.Layer.extend({
+  onAdd(map) {
+    this._map = map;
+    if (!map.getPane("surface")) { const p = map.createPane("surface"); p.style.zIndex = 350; p.style.pointerEvents = "none"; }
+    this._c = L.DomUtil.create("canvas", "surface-canvas", map.getPane("surface"));
+    map.on("moveend zoomend resize", this.redraw, this);
+    map.on("zoomstart", this._hide, this);
+    this.redraw();
+  },
+  onRemove(map) { map.off("moveend zoomend resize", this.redraw, this); map.off("zoomstart", this._hide, this); this._c.remove(); },
+  _hide() { this._c.style.display = "none"; },
+  redraw() {
+    const map = this._map; if (!map) return;
+    const c = this._c, size = map.getSize(), dpr = window.devicePixelRatio || 1;
+    c.style.display = "";
+    L.DomUtil.setPosition(c, map.containerPointToLayerPoint([0, 0]));
+    c.width = size.x * dpr; c.height = size.y * dpr; c.style.width = size.x + "px"; c.style.height = size.y + "px";
+    const ctx = c.getContext("2d"); ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.clearRect(0, 0, size.x, size.y);
+    const m = S.surf.mesh, v = S.surf.values, sc = S.surf.scale;
+    this.px = null;
+    if (!m || !v || !sc || S.surf.field === "none") return;
+    const n = m.nNodes, px = new Float32Array(n), py = new Float32Array(n);
+    for (let i = 0; i < n; i++) { const p = map.latLngToContainerPoint(m.ll[i]); px[i] = p.x; py[i] = p.y; }
+    this.px = px; this.py = py;
+    const ramp = sc.div ? DIV : SEQ, buckets = ramp.map(() => []);
+    const dry = S.surf.field === "depth" && !sc.div ? S.surf.dry : -Infinity;
+    for (let f = 0; f < m.nFaces; f++) {
+      const val = v[f];
+      if (!Number.isFinite(val) || (sc.div ? Math.abs(val) < 1e-4 : val < dry)) continue;
+      const k = colorIndex(val, sc, ramp.length);
+      buckets[k].push(f);
+    }
+    ctx.globalAlpha = 0.72;
+    for (let k = 0; k < ramp.length; k++) {
+      if (!buckets[k].length) continue;
+      ctx.fillStyle = ramp[k]; ctx.beginPath();
+      for (const f of buckets[k]) {
+        const b = f * 4; ctx.moveTo(px[m.faces[b]], py[m.faces[b]]);
+        for (let j = 1; j < 4; j++) { const q = m.faces[b + j]; if (q >= 0) ctx.lineTo(px[q], py[q]); }
+        ctx.closePath();
+      }
+      ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+    if (S.sel && S.sel.kind === "cell" && S.sel.id < m.nFaces) {
+      const b = S.sel.id * 4; ctx.strokeStyle = "#ec4647"; ctx.lineWidth = 2.5; ctx.beginPath();
+      ctx.moveTo(px[m.faces[b]], py[m.faces[b]]);
+      for (let j = 1; j < 4; j++) { const q = m.faces[b + j]; if (q >= 0) ctx.lineTo(px[q], py[q]); }
+      ctx.closePath(); ctx.stroke();
+    }
+  },
+});
+
+function colorIndex(v, sc, n) {
+  let f = sc.div ? (sc.max > 0 ? (v / sc.max + 1) / 2 : 0.5) : (sc.max > sc.min ? (v - sc.min) / (sc.max - sc.min) : 0);
+  f = Math.max(0, Math.min(1, f));
+  return Math.min(n - 1, Math.floor(f * n));
+}
+
+// Which run's surface the map shows: the shown run, or B with A as reference for B - A.
+function surfaceRuns() {
+  const has = (id) => { const r = runById(id); return r && r.surface ? r : null; };
+  if (S.show === "diff") {
+    const a = has(S.A), b = has(S.B);
+    if (a && b && a.surface.faces === b.surface.faces) return { run: S.B, ref: S.A };
+    return null;
+  }
+  return has(S[S.show]) ? { run: S[S.show], ref: null } : null;
+}
+
+async function loadMesh(run) {
+  if (S.surf.meshRun === run && S.surf.mesh) return S.surf.mesh;
+  const buf = await (await fetch("/api/surface/mesh?" + qs({ model: S.model, run }))).arrayBuffer();
+  const bytes = new Uint8Array(buf);
+  const nl = bytes.indexOf(10);
+  const head = JSON.parse(new TextDecoder().decode(bytes.subarray(0, nl)));
+  let o = nl + 1;
+  const nx = new Float64Array(buf, o, head.n_nodes); o += 8 * head.n_nodes;
+  const ny = new Float64Array(buf, o, head.n_nodes); o += 8 * head.n_nodes;
+  const faces = new Int32Array(buf, o, head.n_faces * 4);
+  const ll2 = new Array(head.n_nodes);
+  for (let i = 0; i < head.n_nodes; i++) ll2[i] = L.latLng(ll(nx[i], ny[i]));
+  S.surf.mesh = { nNodes: head.n_nodes, nFaces: head.n_faces, nx, ny, faces, ll: ll2, times: head.times, fields: head.fields };
+  S.surf.meshRun = run;
+  return S.surf.mesh;
+}
+
+async function surfaceValues(run, ref, how, t) {
+  const r = await fetch("/api/surface/frame?" + qs({ model: S.model, run, ref, field: S.surf.field, how, t }));
+  if (!r.ok) return null;
+  return new Float32Array(await r.arrayBuffer());
+}
+
+async function computeSurfaceScale() {
+  S.surf.scale = null;
+  const sr = surfaceRuns();
+  S.surf.label = sr ? (sr.ref ? `${runName(runById(sr.run))} − ${runName(runById(sr.ref))}` : runName(runById(sr.run))) : "";
+  if (S.surf.field === "none" || !sr) return;
+  try {
+    await loadMesh(sr.run);
+    const peak = await surfaceValues(sr.run, sr.ref, "max", null);
+    if (!peak) return;
+    const vals = [];
+    for (const x of peak) if (Number.isFinite(x) && (sr.ref || S.surf.field !== "depth" || x >= S.surf.dry)) vals.push(x);
+    if (sr.ref) S.surf.scale = { div: true, max: percentile(vals, 0.98) || 1e-6 };
+    else {
+      const lo = S.surf.field === "head" ? Math.min(...vals.slice(0, 200000)) : 0;
+      S.surf.scale = { div: false, min: Number.isFinite(lo) ? lo : 0, max: percentile(vals, 0.98) || 1e-6 };
+    }
+  } catch (e) { S.surf.scale = null; }
+}
+
+async function paintSurface() {
+  if (!S.surf.layer) return;
+  const sr = surfaceRuns();
+  if (S.surf.field === "none" || !sr) { S.surf.values = null; S.surf.layer.redraw(); return; }
+  if (S.surf.meshRun !== sr.run) await computeSurfaceScale();
+  const how = S.when === "peak" ? "max" : "value";
+  S.surf.values = await surfaceValues(sr.run, sr.ref, how, how === "value" ? S.times[S.ti] : null);
+  S.surf.layer.redraw();
+}
+
+function pickCell(e) {
+  const lay = S.surf.layer, m = S.surf.mesh;
+  if (!lay || !lay.px || !m || S.surf.field === "none") return;
+  const p = S.map.latLngToContainerPoint(e.latlng);
+  // The face whose centroid (on screen) is nearest the click, within 40 px.
+  let best = -1, bd = 1600;
+  for (let f = 0; f < m.nFaces; f++) {
+    let sx = 0, sy = 0, k = 0;
+    for (let j = 0; j < 4; j++) { const q = m.faces[f * 4 + j]; if (q >= 0) { sx += lay.px[q]; sy += lay.py[q]; k++; } }
+    const dx = sx / k - p.x, dy = sy / k - p.y, d = dx * dx + dy * dy;
+    if (d < bd) { bd = d; best = f; }
+  }
+  if (best >= 0) select("cell", best);
+}
+
+async function drawCellSeries() {
+  const el = $("#ts-plot");
+  const face = S.sel.id, field = S.surf.field === "none" ? "depth" : S.surf.field;
+  const nf = S.surf.mesh ? S.surf.mesh.nFaces : null;
+  const ids = [...new Set([...S.plot, S.A, S.B].filter(Boolean))].filter((id) => { const r = runById(id); return r && r.surface && r.surface.faces === nf; });
+  const traces = [];
+  const by = {};
+  for (const id of ids) {
+    try {
+      const r = await api("/api/surface/series?" + qs({ model: S.model, run: id, face, field }));
+      by[id] = r;
+      if (!S.plot.has(id)) continue;
+      const run = runById(id);
+      traces.push({ x: r.times.map((t) => t / 3600), y: r.values, name: runName(run) + (id === S.A ? " (A)" : id === S.B ? " (B)" : ""), mode: "lines+markers", marker: { size: 4 }, line: { color: runColor(run), width: 2 }, hovertemplate: "%{y:.4g}<extra>%{fullData.name}</extra>" });
+    } catch (e) { /* run without that field */ }
+  }
+  const t = S.times[S.ti];
+  const layout = {
+    margin: { l: 60, r: 10, t: 24, b: 36 }, showlegend: true, legend: { orientation: "h", y: 1.12 }, hovermode: "x unified",
+    shapes: t !== undefined ? [{ type: "line", x0: t / 3600, x1: t / 3600, yref: "paper", y0: 0, y1: 1, line: { color: "#999", width: 1, dash: "dot" } }] : [],
+    xaxis: { title: { text: "hours after start", font: { size: 11 } }, anchor: "y" },
+    yaxis: { title: { text: `2D cell ${face}: ${SURF_FIELDS[field]} (${SURF_UNITS[field]})`, font: { size: 11 } } },
+  };
+  if (!traces.length) layout.annotations = [{ text: "No ticked run has this mesh", showarrow: false, xref: "paper", yref: "paper", x: 0.5, y: 0.5 }];
+  Plotly.react(el, traces, layout, { responsive: true, displaylogo: false });
+}

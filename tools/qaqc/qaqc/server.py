@@ -9,7 +9,7 @@ from pathlib import Path
 
 import numpy as np
 from fastapi import Body, FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, PlainTextResponse
+from fastapi.responses import FileResponse, PlainTextResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from . import compare as cmp
@@ -78,8 +78,7 @@ def create_app(ws: Workspace) -> FastAPI:
 
     @app.get("/api/models/{key}/network")
     def network(key: str):
-        net = _nf(ws.network, key)
-        return net.to_json()
+        return _nf(ws.model_json, key)
 
     @app.get("/api/models/{key}/inp", response_class=PlainTextResponse)
     def inp_text(key: str):
@@ -162,6 +161,55 @@ def create_app(ws: Workspace) -> FastAPI:
         ra = _nf(ws.results, model, a)
         rb = _nf(ws.results, model, b)
         return cmp.compare(ra, rb, kind, var)
+
+    # ---- 2D surface -----------------------------------------------------------------------
+    @app.get("/api/surface/mesh")
+    def surface_mesh(model: str, run: str):
+        """The mesh as little-endian binary: a JSON header line, then node x and y (float64)
+        and face vertex indices (int32, 4 per face, -1 for a triangle's fourth)."""
+        s = _nf(ws.surface, model, run)
+        import json as _json
+
+        head = _json.dumps(
+            {"n_nodes": len(s.node_x), "n_faces": s.n_faces, "fields": sorted(s.fields), "times": s.times.tolist()}
+        ).encode()
+        body = (
+            np.ascontiguousarray(s.node_x, dtype="<f8").tobytes()
+            + np.ascontiguousarray(s.node_y, dtype="<f8").tobytes()
+            + np.ascontiguousarray(s.faces, dtype="<i4").tobytes()
+        )
+        pad = (-(len(head) + 1)) % 8  # keep the arrays 8-byte aligned
+        return Response(content=head + b" " * pad + b"\n" + body, media_type="application/octet-stream")
+
+    @app.get("/api/surface/frame")
+    def surface_frame(model: str, run: str, field: str = "depth", t: float | None = None, how: str = "value", ref: str | None = None):
+        """Every face's value as little-endian float32 (NaN for none); with ``ref``, run - ref
+        (the two runs must share the mesh)."""
+        s = _nf(ws.surface, model, run)
+
+        def pick(x):
+            return x.peak(field) if how != "value" else x.at(field, t if t is not None else float(x.times[-1]))
+
+        v = pick(s)
+        if v is None:
+            raise HTTPException(404, f"no field {field}")
+        if ref:
+            r = _nf(ws.surface, model, ref)
+            if r.n_faces != s.n_faces:
+                raise HTTPException(400, "the two runs' surfaces have different meshes")
+            w = pick(r)
+            if w is None:
+                raise HTTPException(404, f"no field {field} in the reference run")
+            v = v - w
+        return Response(content=np.ascontiguousarray(v, dtype="<f4").tobytes(), media_type="application/octet-stream")
+
+    @app.get("/api/surface/series")
+    def surface_series(model: str, run: str, face: int, field: str = "depth"):
+        s = _nf(ws.surface, model, run)
+        a = s.fields.get(field)
+        if a is None or not 0 <= face < s.n_faces:
+            raise HTTPException(404, "no such face or field")
+        return {"times": _clean(s.times), "values": _clean(a[:, face])}
 
     @app.get("/")
     def index():

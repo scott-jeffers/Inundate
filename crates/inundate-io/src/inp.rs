@@ -1516,6 +1516,8 @@ ratings are supported",
             snowpacks: rows("SNOWPACKS", 1)?,
             hydrographs: rows("HYDROGRAPHS", 1)?,
             rdii: rows("RDII", 1)?,
+            curves: &curves,
+            title: swmm_title(text),
             opt: &opt_fn,
             read_file: &read_file,
         };
@@ -1696,7 +1698,7 @@ conduits in the file, {} segments; --max-segment none keeps one link per conduit
 }
 
 /// Curves by name: type and `(x, y)` points.
-type Curves = HashMap<String, (String, Vec<(f64, f64)>)>;
+pub(crate) type Curves = HashMap<String, (String, Vec<(f64, f64)>)>;
 
 /// The `[TRANSECTS]` section (EPA SWMM 5.2.4 `transect.c`, `transect_readParams`), in the
 /// HEC-2 layout: `NC nLeft nRight nChannel` sets the Manning's n (a zero keeps the value
@@ -1797,6 +1799,39 @@ fn read_transects(rows: &[Vec<String>], len: f64) -> Result<HashMap<String, Shap
         close(o, &mut out)?;
     }
     Ok(out)
+}
+
+/// `Title[0]` as EPA SWMM 5.2.4 keeps it (`input.c`, `readData` and `readTitle`): the first
+/// line of `[TITLE]` that is neither blank nor a comment, as read, with its line feed turned
+/// into a space, and at most 1023 bytes.
+fn swmm_title(text: &str) -> String {
+    let mut in_title = false;
+    for line in text.split_inclusive('\n') {
+        let Some(tok) = line.split([' ', '\t', '\n', '\r']).find(|t| !t.is_empty()) else {
+            continue;
+        };
+        if tok.starts_with(';') {
+            continue;
+        }
+        if tok.starts_with('[') {
+            in_title = tok.to_ascii_uppercase().starts_with("[TITLE");
+            continue;
+        }
+        if in_title {
+            let mut t = line
+                .strip_suffix('\n')
+                .map_or(line.to_string(), |l| format!("{l} "));
+            if t.len() > 1023 {
+                let mut n = 1023;
+                while !t.is_char_boundary(n) {
+                    n -= 1;
+                }
+                t.truncate(n);
+            }
+            return t;
+        }
+    }
+    String::new()
 }
 
 /// The `[CURVES]` section: each curve's type and `(x, y)` points (EPA SWMM 5.2.4 `table.c`,

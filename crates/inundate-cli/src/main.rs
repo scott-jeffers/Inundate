@@ -306,6 +306,20 @@ fn run_inp(a: &Args) -> Result<(), String> {
     let max_segment = if a.swmm5 { None } else { a.max_segment };
     let dir = std::path::Path::new(&a.network).parent();
     let mut im = parse_inp_in(&text, max_segment, dir).map_err(|e| e.to_string())?;
+    // LID units' detailed report files, written as EPA SWMM writes them (spec 8), relative to
+    // the deck's folder.
+    if let Some(r) = &im.runoff {
+        for (name, body) in &r.record.lid_reports {
+            let p = std::path::Path::new(name);
+            let path = match dir {
+                Some(d) if p.is_relative() => d.join(p),
+                _ => p.to_path_buf(),
+            };
+            std::fs::write(&path, body).map_err(|e| format!("{}: {e}", path.display()))?;
+            im.notes
+                .push(format!("LID report file written: {}", path.display()));
+        }
+    }
     if a.swmm5 {
         im.options.normal_flow_limit = im.swmm_normal_flow;
         im.options.swmm_momentum = true;

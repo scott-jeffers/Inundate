@@ -491,6 +491,8 @@ pub struct RunoffRecord {
     pub totals: Totals,
     /// The RDII record.
     pub rdii: RdiiRecord,
+    /// Each LID unit's detailed report file: its path, as the deck names it, and its text.
+    pub lid_reports: Vec<(String, String)>,
 }
 
 impl Runoff {
@@ -1167,6 +1169,8 @@ impl Runoff {
         let u = self.input.units;
         let factors = self.factors;
         let old_time = self.old_time;
+        let new_time = self.new_time;
+        let new_date = self.date_of(new_time);
         let sc = &mut self.input.subcatch[j];
         if sc.lids.is_empty() {
             return;
@@ -1215,6 +1219,8 @@ impl Runoff {
             ucf_rainfall: u.rainfall(),
             ucf_raindepth: u.raindepth(),
             old_runoff_time_ms: old_time,
+            new_runoff_time_ms: new_time,
+            new_date,
             factors,
         };
         let (mut q_runoff, mut q_drain, mut q_return) = (0.0, 0.0, 0.0);
@@ -1431,6 +1437,13 @@ impl Runoff {
             steps,
             totals: self.totals,
             rdii: self.rdii,
+            lid_reports: self
+                .input
+                .subcatch
+                .iter_mut()
+                .flat_map(|sc| sc.lids.iter_mut().filter_map(|u| u.rpt.take()))
+                .map(|r| (r.path, r.text))
+                .collect(),
         })
     }
 }

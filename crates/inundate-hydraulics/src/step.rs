@@ -1203,6 +1203,9 @@ pub struct StepOptions {
     /// EPA SWMM 5's dynamic-wave momentum terms for conduits, in the SWMM 5 compatibility
     /// mode only (spec 8). `false`: Inundate's conservative advection (the default engine).
     pub swmm_momentum: bool,
+    /// A conduit carries no more than critical flow for its upstream node's energy (spec 4.2,
+    /// entrance capacity). On by default; off for comparison, and under `swmm_momentum`.
+    pub entrance_capacity: bool,
 }
 
 /// The advection scheme of conduits (spec 4.3).
@@ -1344,6 +1347,7 @@ impl Default for StepOptions {
             wave_courant: None,
             normal_flow_limit: None,
             swmm_momentum: false,
+            entrance_capacity: true,
             newton: NewtonOptions::default(),
         }
     }
@@ -1779,6 +1783,46 @@ fn step_once(
     let vol_n = &time_n.volume[..];
     let bed = &time_n.bed[..];
     let node_flux = time_n.node_flux.as_deref().unwrap_or_default();
+    // Each node's approach speed at time n for the entrance capacity (spec 4.2): the mean speed
+    // of the conduits that feed it, weighted by flow, each over its own flow area (at the mean
+    // of its end depths, as its momentum update takes it).
+    let approach: Vec<f64> = if opts.entrance_capacity && !opts.swmm_momentum {
+        let (mut q_in, mut qu_in) = (vec![0.0; nv], vec![0.0; nv]);
+        for (j, k) in net.conduits.iter().enumerate() {
+            let q = state.q[j];
+            let down = if q > 0.0 {
+                k.to
+            } else if q < 0.0 {
+                k.from
+            } else {
+                continue;
+            };
+            if let End::Volume(i) = down {
+                let depth = |e: End, z: f64| match e {
+                    End::Volume(v) => (state.eta[v] - z).max(0.0),
+                    End::Head(hh) => (hh - z).max(0.0),
+                };
+                let a = k
+                    .section
+                    .area(0.5 * (depth(k.from, k.z_from) + depth(k.to, k.z_to)));
+                if a > 0.0 {
+                    q_in[i] += q.abs();
+                    qu_in[i] += q * q / a;
+                }
+            }
+        }
+        (0..nv)
+            .map(|i| {
+                if q_in[i] > 0.0 {
+                    qu_in[i] / q_in[i]
+                } else {
+                    0.0
+                }
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     let a_crit_cache = &mut time_n.a_crit;
     for (j, k) in net.conduits.iter().enumerate() {
         let (eta_f, eta_t) = (level(k.from), level(k.to));
@@ -1912,6 +1956,60 @@ fn step_once(
             }
             big_g[j] =
                 (q - adv - g * dt * (1.0 - theta) * area_p / k.length * (eta_t - eta_f)) / denom;
+        }
+        if opts.entrance_capacity && !opts.swmm_momentum && k.inlet_control.is_none() && c[j] > 0.0
+        {
+            // Entrance capacity (spec 4.2): no more than critical flow for the upstream node's
+            // energy, as the tangent of `Q_c` at the upstream level, in the symmetric form.
+            let q_dyn = big_g[j] - theta * dt * c[j] * (eta_t - eta_f);
+            let (up, h_up) = if q_dyn > 0.0 {
+                (k.from, h_from)
+            } else {
+                (k.to, h_to)
+            };
+            let u = match up {
+                End::Volume(i) => approach[i],
+                End::Head(_) => 0.0,
+            };
+            let e = h_up + u * u / (2.0 * g);
+            // A steep conduit (slope above critical for this flow) is governed from upstream:
+            // uniform flow carries no more than normal flow at the upstream depth.
+            let s0 = if q_dyn > 0.0 {
+                k.z_from - k.z_to
+            } else {
+                k.z_to - k.z_from
+            } / k.length;
+            let normal = (s0 > 0.0 && h_up > 0.0 && h_up < k.section.depth())
+                .then(|| {
+                    let yc = crate::section::critical_depth(&k.section, q_dyn.abs(), g);
+                    let ac = k.section.area(yc);
+                    let s_c = (k.n * q_dyn.abs()
+                        / (ac * (ac / k.section.perimeter(yc)).powf(2.0 / 3.0)))
+                    .powi(2);
+                    (s0 > s_c).then(|| {
+                        let qn = |h: f64| crate::section::manning_flow(&k.section, k.n, s0, h);
+                        let dh = 1e-7 * k.section.depth();
+                        (
+                            qn(h_up),
+                            (qn(h_up + dh) - qn((h_up - dh).max(0.0)))
+                                / (h_up + dh - (h_up - dh).max(0.0)),
+                        )
+                    })
+                })
+                .flatten();
+            let cap = match (crate::section::entrance_capacity(&k.section, e, g), normal) {
+                (Some(a), Some(b)) => Some(if b.0 < a.0 { b } else { a }),
+                (a, b) => a.or(b),
+            };
+            if q_dyn != 0.0
+                && h_up > 0.0
+                && let Some((q_c, dq)) = cap
+                && q_dyn.abs() > q_c
+            {
+                th[j] = 1.0;
+                big_g[j] = q_c.copysign(q_dyn) - dq * (eta_f - eta_t);
+                c[j] = dq / dt;
+            }
         }
         if let (Some(rule), true, None) =
             (opts.normal_flow_limit, swmm_subcritical, &k.inlet_control)

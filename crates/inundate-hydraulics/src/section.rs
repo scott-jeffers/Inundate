@@ -106,6 +106,59 @@ pub fn critical_depth(section: &Section, q: f64, g: f64) -> f64 {
     brent_root(excess, u_lo, u_hi, f_lo, f_hi, 5e-14).exp()
 }
 
+/// The most a section can pass at specific energy `e` above its invert, and its slope:
+/// `Q_c(e) = max_y A(y) √(2 g (e − y))`, reached at critical depth, and `dQ_c/de = g A_c / u_c`
+/// (spec 4.2, entrance capacity). `None` when `e ≤ 0`, or when `e` reaches the section's full
+/// depth, where a closed conduit's entrance runs full. The maximum is found by a scan of 64
+/// depths and a golden-section search around the best, so a compound section's larger peak is
+/// found.
+#[must_use]
+pub fn entrance_capacity(section: &Section, e: f64, g: f64) -> Option<(f64, f64)> {
+    let d = section.depth();
+    if !(e > 0.0 && e < d) {
+        return None;
+    }
+    // A² (e − y) is maximal where Q is.
+    let f = |y: f64| {
+        let a = section.area(y);
+        a * a * (e - y)
+    };
+    const SCAN: usize = 64;
+    let step = e / SCAN as f64;
+    let mut best = 1;
+    let mut f_best = f(step);
+    for i in 2..SCAN {
+        let fy = f(step * i as f64);
+        if fy > f_best {
+            (best, f_best) = (i, fy);
+        }
+    }
+    let (mut lo, mut hi) = (step * (best - 1) as f64, step * (best + 1) as f64);
+    let r = 0.5 * (5f64.sqrt() - 1.0);
+    let (mut x1, mut x2) = (hi - r * (hi - lo), lo + r * (hi - lo));
+    let (mut f1, mut f2) = (f(x1), f(x2));
+    for _ in 0..80 {
+        if f1 < f2 {
+            lo = x1;
+            (x1, f1) = (x2, f2);
+            x2 = lo + r * (hi - lo);
+            f2 = f(x2);
+        } else {
+            hi = x2;
+            (x2, f2) = (x1, f1);
+            x1 = hi - r * (hi - lo);
+            f1 = f(x1);
+        }
+    }
+    let y = 0.5 * (lo + hi);
+    let a = section.area(y);
+    let u = (2.0 * g * (e - y)).sqrt();
+    if a <= 0.0 || u <= 0.0 {
+        return None;
+    }
+    Some((a * u, g * a / u))
+}
+
 /// A root of `f` in `[a, b]`, where `f(a)` and `f(b)` have opposite signs, to within `tol`
 /// (plus rounding), by Brent's method: inverse quadratic interpolation or the secant where they
 /// step well inside the bracket, bisection otherwise, so it never takes more steps than about

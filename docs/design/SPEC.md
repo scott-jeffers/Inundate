@@ -163,6 +163,24 @@ Every explicit part of a link's flux, `θ Δt G_j + (1 − θ) Δt Q_j^n`, is ch
 
 A structure on its tangent (Section 6.1) is the exception. Its `G = Q^n − k (η_l^n − η_r^n)` is not a flow: for a law convex in its head it can be several times the flow and of the other sign. A reversed head rating with `b = 1.66` had `G = +31.8 m³/s` against a flow of −2.2 m³/s. Scaling that `G` scaled the wrong volume and the wrong amount, and the step moved 32.6 m³ where the law allowed 16.2. So a tangent structure's explicit outflow is its flow, `Δt Q^n`. The limiter scales that and keeps the restoring part `k Δ(η_l − η_r)` whole.
 
+#### Entrance capacity (critical flow at a conduit's upstream end)
+
+No open-channel flow can pass a section faster than critical flow for its specific energy. A conduit fed by a node therefore cannot carry, forwards, more than `Q_c(E)`. Here `E` is the node's energy head above the conduit's invert at that end, and `Q_c(E) = max_y A(y) √(2 g (E − y))` is reached at critical depth. The node's energy is `E = h + u²/(2g)`:
+- `h` is the node level above the conduit's invert;
+- `u` is the mean speed of the conduits that feed the node, weighted by flow, `u = Σ Q_k u_k / Σ Q_k`;
+- `u_k = Q_k / A_k(h_k)` is each feeder's speed at its depth at the node, without the critical-depth floor of Section 4.3;
+- a node with no feeding conduit has `u = 0`.
+
+With `u` included, a supercritical chain passes its junctions shallower than critical depth without the cap binding, because each junction's flow already has the energy it carries.
+
+- **Why (measured, `docs/results/entrance-capacity.md`).** The momentum update takes a conduit's flow area at the mean of its end depths (Section 3.1). On a steep reach whose top end is nearly dry and whose bottom end is deep, that area far exceeds what the top end can feed. On Exton_2D, at the top of a 6 % reach (T35-009, below a 0.8 % reach, above a culvert's backwater 1.2 m deep), the reach drained its upper node in one step. The dry-end rule then stopped it for a step, and the node cycled with period 3 between 0.04 m deep and empty, its outflow at 0, 2.5 and 1.7 m³/s against a steady 1.3 m³/s inflow. None of the scheme options (`θ = 1`, damped or end-area advection, local inertia) removed it.
+- **How.** It is decided at time `n`, as EPA SWMM's normal-flow limit is under `--swmm5` (Section 8). The dynamic flow at the time-`n` levels, `G − θ Δt c (η_to − η_from)`, is compared with `Q_c(E^n)`. A conduit above it carries the tangent of `Q_c` at the upstream level, fully implicit: `Q = Q_c + k ((η_from − η_from^n) − (η_to − η_to^n))`, with `k = dQ_c/dE = g A_c / u_c`. This is the symmetric form of structures (Section 6.1), so `T` stays symmetric. Flow towards `from` is treated alike, with `to` upstream.
+- **Where.** Every conduit in the default engine, except:
+  - a culvert, whose inlet control (Section 6.1) is the same kind of entrance law;
+  - an upstream end that is dry, which the dry-end rule already stops;
+  - an upstream end at or above the conduit's full depth, where a closed conduit's entrance runs full and has no free-surface critical flow.
+  - Under `--swmm5`, EPA SWMM's rules apply instead.
+
 ### 4.3 Advection and the model hierarchy
 
 `G_j^n` is explicit. There are three options, all in the same framework:

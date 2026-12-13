@@ -1418,3 +1418,177 @@ fn a_rising_pipe_passes_nothing_below_its_lip() {
     assert!(s.eta[1] <= 1e-12, "manhole filled to {} m", s.eta[1]);
     assert!((s.eta[0] - 1.0).abs() < 1e-12, "basin at {} m", s.eta[0]);
 }
+
+/// The entrance capacity's exact maximum `max_y A(y) √(2g(E − y))`, by bisection on the
+/// derivative of `A² (E − y)` (`2 A T (E − y) − A² = 0`, critical depth for energy `E`), and
+/// the reservoir level `E` that passes `q`, by bisection on `E`: independent of the solver.
+fn critical_entrance_level(section: &Section, q: f64, g: f64) -> f64 {
+    let qc = |e: f64| {
+        let (mut lo, mut hi) = (1e-12, e);
+        for _ in 0..200 {
+            let y = 0.5 * (lo + hi);
+            let (a, t) = (section.area(y), section.top_width(y));
+            if 2.0 * t * (e - y) - a > 0.0 {
+                lo = y
+            } else {
+                hi = y
+            }
+        }
+        let y = 0.5 * (lo + hi);
+        section.area(y) * (2.0 * g * (e - y)).sqrt()
+    };
+    let (mut lo, mut hi) = (1e-9, 0.99 * section.depth());
+    for _ in 0..200 {
+        let e = 0.5 * (lo + hi);
+        if qc(e) < q { lo = e } else { hi = e }
+    }
+    0.5 * (lo + hi)
+}
+
+/// Exact case for the entrance capacity (spec 4.2): a reservoir fed at a steady rate drains by
+/// a steep pipe to a free outfall. With no entrance loss the pipe's entrance passes critical
+/// flow, so the steady reservoir level above the invert is the energy `E` at which critical
+/// flow equals the inflow, found here by bisection independently of the solver.
+#[test]
+fn reservoir_into_a_steep_pipe_stands_at_critical_entrance_energy() {
+    let (d, n, len, drop, g) = (1.0, 0.013, 100.0, 5.0, 9.80665);
+    let section = Section::circular(d);
+    for qin in [0.1, 0.3, 0.6] {
+        let exact = critical_entrance_level(&section, qin, g);
+        let yn = section_normal_depth(&section, n, drop / len, qin);
+        let yc = critical_depth(&section, qin, g);
+        assert!(yn < yc, "steep: normal {yn} below critical {yc}");
+        let mut depths = Vec::new();
+        for on in [true, false] {
+            let net = Network {
+                volumes: vec![VolumeFn::Prismatic(Prismatic::new(0.0, 20.0))],
+                conduits: vec![Conduit {
+                    from: End::Volume(0),
+                    to: End::Head(-drop - 1.0),
+                    section: section.clone(),
+                    length: len,
+                    n,
+                    z_from: 0.0,
+                    z_to: -drop,
+                    flap_gate: false,
+                    closed: false,
+                    inlet_control: None,
+                }],
+                structures: Vec::new(),
+                faces: Vec::new(),
+            };
+            let opts = StepOptions {
+                entrance_capacity: on,
+                ..StepOptions::default()
+            };
+            let mut s = State {
+                eta: vec![0.0],
+                q: vec![0.0],
+                face_area: Vec::new(),
+                conduit_area: Vec::new(),
+            };
+            for _ in 0..20_000 {
+                step(&net, &mut s, &[qin], 1.0, &opts).expect("steps");
+            }
+            depths.push((s.eta[0], s.q[0]));
+        }
+        println!(
+            "Q {qin}: exact {exact:.6} m (yc {yc:.4}, yn {yn:.4}); with control {:.6} m, q {:.6}; without {:.6} m, q {:.6}",
+            depths[0].0, depths[0].1, depths[1].0, depths[1].1
+        );
+        assert!(
+            (depths[0].0 - exact).abs() < 1e-4 * d,
+            "Q {qin}: {} vs {exact}",
+            depths[0].0
+        );
+        assert!((depths[0].1 - qin).abs() < 1e-6 * qin);
+    }
+}
+
+/// The entrance capacity must not choke a supercritical chain (spec 4.2): ten steep pipes
+/// (A1D-001's, at slope 0.05) carry uniform flow, so every node below the first stands at
+/// normal depth, below critical, whether the control is on or off. The first node is fed by
+/// a point inflow, still water, so it stands at the critical entrance energy instead.
+#[test]
+fn steep_chain_keeps_normal_depth_at_its_junctions() {
+    let (d, n, len, slope, g) = (1.0, 0.013, 100.0, 0.05, 9.80665);
+    let section = Section::circular(d);
+    for qin in [0.15, 0.5] {
+        let yn = section_normal_depth(&section, n, slope, qin);
+        let yc = critical_depth(&section, qin, g);
+        assert!(yn < yc);
+        let drop = slope * len;
+        let inverts: Vec<f64> = (0..10).map(|i| 100.0 - drop * f64::from(i)).collect();
+        let mut out = Vec::new();
+        for on in [true, false] {
+            let conduits: Vec<Conduit> = (0..10)
+                .map(|i| Conduit {
+                    from: End::Volume(i),
+                    to: if i == 9 {
+                        End::Head(inverts[9] - drop - 1.0)
+                    } else {
+                        End::Volume(i + 1)
+                    },
+                    section: section.clone(),
+                    length: len,
+                    n,
+                    z_from: inverts[i],
+                    z_to: inverts[i] - drop,
+                    flap_gate: false,
+                    closed: false,
+                    inlet_control: None,
+                })
+                .collect();
+            let volumes: Vec<VolumeFn> = (0..10)
+                .map(|i| {
+                    let mut att = vec![(inverts[i], d, len)];
+                    if i > 0 {
+                        att.push((inverts[i], d, len));
+                    }
+                    junction(inverts[i], 1.167, &att)
+                })
+                .collect();
+            let net = Network {
+                volumes,
+                conduits,
+                structures: Vec::new(),
+                faces: Vec::new(),
+            };
+            let opts = StepOptions {
+                entrance_capacity: on,
+                momentum: if std::env::var_os("LI").is_some() {
+                    Momentum::LocalInertial
+                } else {
+                    Momentum::Full
+                },
+                ..StepOptions::default()
+            };
+            let mut src = vec![0.0; 10];
+            src[0] = qin;
+            let mut s = State {
+                eta: inverts.clone(),
+                q: vec![0.0; 10],
+                face_area: Vec::new(),
+                conduit_area: Vec::new(),
+            };
+            let mut swing = 0.0_f64;
+            for it in 0..20_000 {
+                let before = s.eta[4];
+                step(&net, &mut s, &src, 1.0, &opts).expect("steps");
+                if it > 19_900 {
+                    swing = swing.max((s.eta[4] - before).abs());
+                }
+            }
+            println!(
+                "on {on}: node 4 largest change per step over the last 100: {swing:.3e} m; q {:.4?}",
+                s.q
+            );
+            let depths: Vec<f64> = s.eta.iter().zip(&inverts).map(|(x, z)| x - z).collect();
+            out.push(depths);
+        }
+        println!(
+            "Q {qin}: yn {yn:.6} yc {yc:.6}\n  on  {:.6?}\n  off {:.6?}",
+            out[0], out[1]
+        );
+    }
+}

@@ -1,0 +1,62 @@
+# QA/QC dashboard
+
+A local web app for checking Inundate against EPA SWMM 5.2.4 and OpenSWMM 6 on any EPA SWMM 5 `.inp` model: run the engines from the browser, see the network on a map coloured by any result, and compare runs element by element.
+
+What it does:
+
+- **Runs** EPA SWMM 5.2.4 (swmm-toolkit 0.17.0), OpenSWMM 6 (`openswmm` 6.0.0a4.dev3) and Inundate (`inundate run`, plain, with `--swmm5`, or with any extra flags) on the same `.inp`, each in its own process, from the model's own folder. Each run keeps its log, its SWMM report, its wall time and its continuity error.
+- **Map.** Nodes and links coloured by a result at a chosen time or by its peak, for run A, run B, or the difference B − A. Model coordinates are drawn as they are; with an EPSG code (for example 2272, Pennsylvania South, US ft) the network sits on OpenStreetMap. Press ▶ to animate.
+- **Time series.** Click a node or link: every ticked run's series, with B − A underneath.
+- **Profile.** Shift-click two nodes: ground, crown and invert along the shortest path, with each run's hydraulic grade line at the chosen time and its peak.
+- **A vs B table.** For every element: peaks, peak difference, peak timing, largest |B − A|, RMSE and Nash–Sutcliffe efficiency of B against A. Sort by any column; click a row to find the element on the map.
+
+Run B is interpolated in time onto run A's report times, so engines that report at different times can be compared. Inundate reports node depth (and head, from the `.inp` inverts) and link flow; EPA SWMM and OpenSWMM also report flooding, inflow, volume, velocity and capacity, which the map and plots show for their runs.
+
+The first version covers 1D networks. The 2D surface (Inundate's `couple` results and OpenSWMM's `.2d.h5`) is the next step.
+
+## Set up (Windows, PowerShell)
+
+Needs Python 3.11 to 3.13 and a Rust toolchain for Inundate.
+
+```powershell
+cd path\to\Inundate
+cargo build --release -p inundate-cli          # builds target\release\inundate.exe
+py -3.13 -m venv .venv
+.venv\Scripts\Activate.ps1
+pip install -e "tools/qaqc[engines]"
+inundate-qaqc serve
+```
+
+The dashboard opens at http://127.0.0.1:8765/. Add a model by pasting its path (for example `C:\Models\Exton\Exton_2D.inp`), tick the engines, and press **Run selected engines**. Adding by path is better than uploading: the engines then run in the model's own folder and find the rainfall and time-series files it names.
+
+On Linux or macOS the steps are the same, with `source .venv/bin/activate`.
+
+Options:
+
+- `--workspace DIR` keeps models and runs somewhere other than `~/inundate-qaqc`.
+- `--inundate PATH` (or `INUNDATE_BIN`) uses another Inundate binary; by default the dashboard uses this checkout's `target/release` build. Rebuild Inundate and run again to compare two versions.
+- `--port`, `--host`, `--no-browser`, `--model PATH` (register a model at start).
+
+Without the browser:
+
+```powershell
+inundate-qaqc run C:\Models\model.inp --engines swmm5,openswmm,inundate,inundate-swmm5
+inundate-qaqc compare C:\Models\model.inp RUN_A RUN_B --kind link --var flow
+```
+
+## Notes
+
+- The workspace holds each run as `runs/<model>/<run>/` with `meta.json`, `results.npz` (every report time of every node and link), `log.txt` and the engine's `model.rpt`. Delete a run from the dashboard or the folder.
+- Continuity column: for EPA SWMM and OpenSWMM it is the report's flow-routing continuity error; for Inundate it is the summed absolute mass error over the inflow, from its summary line. They are different measures.
+- Units are the model's own (`FLOW_UNITS`): feet and the flow unit for US models, metres for SI.
+- The `.out` reader (`qaqc/swmmout.py`) is numpy only and follows EPA SWMM 5.2.4 `output.c`; OpenSWMM 6 writes the same layout. Its test checks it against swmm-toolkit's reader.
+- The map and plots load Leaflet, Plotly and proj4js from public CDNs, so the browser needs internet access; the EPSG definition comes from epsg.io once and is cached.
+
+## Tests
+
+```bash
+pip install -e "tools/qaqc[engines,test]"
+pytest tools/qaqc/tests
+```
+
+Tests that need an engine are skipped when it is not installed; the end-to-end test also needs `target/release/inundate`.

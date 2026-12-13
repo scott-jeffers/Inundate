@@ -41,6 +41,8 @@ cargo run --release -p inundate-cli -- couple path/to/coupling.json --out result
 scripts/score_benchmark1d2d.sh /path/to/benchmark1d2d   # score with Benchmark1D2D's scorer
 ```
 
+To run EPA SWMM 5, OpenSWMM 6 and Inundate on the same model and compare them on a map, use the QA/QC dashboard in [`tools/qaqc`](tools/qaqc/README.md).
+
 ## Licence
 
 Dual-licensed under either of [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option. Unless you state otherwise, any contribution you submit is dual-licensed the same way.

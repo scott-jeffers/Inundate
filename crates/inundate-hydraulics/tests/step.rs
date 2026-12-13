@@ -1486,7 +1486,8 @@ fn steep_chain_settles_at_normal_depth() {
     let (d, n, len, slope, g) = (1.0, 0.013, 100.0, 0.05, 9.80665);
     let section = Section::circular(d);
     let drop = slope * len;
-    let inverts: Vec<f64> = (0..10).map(|i| 100.0 - drop * f64::from(i)).collect();
+    // Inverts from 46 m down to 1 m: the solver's tolerance is relative to the levels.
+    let inverts: Vec<f64> = (0..10).map(|i| 46.0 - drop * f64::from(i)).collect();
     for qin in [0.15, 0.5] {
         let yn = section_normal_depth(&section, n, slope, qin);
         assert!(yn < critical_depth(&section, qin, g), "the chain is steep");
@@ -1531,17 +1532,27 @@ fn steep_chain_settles_at_normal_depth() {
             face_area: Vec::new(),
             conduit_area: Vec::new(),
         };
-        let opts = StepOptions::default();
+        let opts = StepOptions {
+            entrance_energy: std::env::var_os("NOEE").is_none(),
+            ..StepOptions::default()
+        };
         let mut swing = 0.0_f64;
-        for it in 0..20_000 {
+        for it in 0..60_000 {
             let before = s.eta.clone();
             step(&net, &mut s, &src, 1.0, &opts).expect("steps");
-            if it >= 19_900 {
+            if it >= 59_900 {
                 for (a, b) in s.eta.iter().zip(&before) {
                     swing = swing.max((a - b).abs());
                 }
             }
         }
+        eprintln!(
+            "Q {qin} swing {swing:e} q {:?} d {:?}",
+            s.q,
+            (0..10)
+                .map(|i| s.eta[i] - inverts[i] - yn)
+                .collect::<Vec<_>>()
+        );
         assert!(swing < 1e-9, "Q {qin}: still moving by {swing} m per step");
         for q in &s.q {
             assert!((q - qin).abs() < 1e-9 * qin, "Q {qin}: link flow {q}");

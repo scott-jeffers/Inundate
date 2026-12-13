@@ -552,3 +552,60 @@ fn separate_groups_solve_alone_whatever_the_threads() {
         }
     }
 }
+
+/// Many isolated volumes holding water: their scalar solves are shared among threads, and
+/// every level is the same bit for bit at any thread count, including the error reported for
+/// the first volume that cannot hold its water (spec 5.2.1 step 4, spec 5.3).
+#[test]
+fn isolated_volumes_solve_the_same_whatever_the_threads() {
+    let mut rng = Rng::new(92);
+    let kinds: [fn(&mut Rng) -> VolumeFn; 3] = [manhole, pipe, cell];
+    let (mut v, e) = network(&mut rng, 30, &kinds);
+    let truth: Vec<f64> = v
+        .iter()
+        .map(|f| f.bottom() + rng.range(0.01, 3.0))
+        .collect();
+    let mut b = rhs_for(&v, &e, &truth);
+    let mut start: Vec<f64> = v.iter().map(|f| f.bottom() + rng.range(0.0, 2.0)).collect();
+    for _ in 0..1500 {
+        let c = cell(&mut rng);
+        start.push(c.bottom() + rng.range(-0.5, 1.0));
+        b.push(if rng.index(4) == 0 {
+            0.0
+        } else {
+            rng.range(0.0, 50.0)
+        });
+        v.push(c);
+    }
+    let mut first: Option<Vec<f64>> = None;
+    for threads in [1, 2, 4, 7] {
+        let opts = NewtonOptions {
+            threads,
+            ..NewtonOptions::default()
+        };
+        let mut eta = start.clone();
+        solve(&v, &e, &[], &b, &mut eta, &opts).unwrap_or_else(|err| panic!("{threads}: {err}"));
+        match &first {
+            None => first = Some(eta),
+            Some(f) => {
+                for (k, (x, y)) in eta.iter().zip(f).enumerate() {
+                    assert_eq!(x.to_bits(), y.to_bits(), "{threads} threads, volume {k}");
+                }
+            }
+        }
+    }
+    // A volume asked to hold negative water: the same error at any thread count.
+    let bad = 30 + 700;
+    b[bad] = -1.0;
+    for threads in [1, 4] {
+        let opts = NewtonOptions {
+            threads,
+            ..NewtonOptions::default()
+        };
+        let mut eta = start.clone();
+        match solve(&v, &e, &[], &b, &mut eta, &opts) {
+            Err(SolveError::Infeasible { index, .. }) => assert_eq!(index, bad, "{threads}"),
+            other => panic!("{threads} threads: {other:?}"),
+        }
+    }
+}

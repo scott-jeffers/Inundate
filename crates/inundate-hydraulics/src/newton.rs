@@ -24,6 +24,9 @@ pub struct Edge {
     pub w: f64,
 }
 
+/// Isolated volumes below which their scalar solves are not shared among threads.
+pub const PARALLEL_MIN_SCALARS: usize = 512;
+
 /// One group's levels and the result of its solve.
 type GroupResult = (Vec<f64>, Result<NewtonStats, SolveError>);
 
@@ -228,23 +231,46 @@ pub fn solve<V: std::borrow::Borrow<VolumeFn>>(
             "non-finite b or starting level".into(),
         ));
     }
-    // The positions repeat from step to step, so the sorted pattern is kept (bit-identical to
-    // `SymmetricCsr::from_entries`).
-    let t = CSR_BUILDER.with(|b| b.borrow_mut().build(n, &entries));
-    // Absolute tolerance of each volume: a level tolerance over its full plan area.
-    let atol: Vec<f64> = volumes
-        .iter()
-        .map(|v| opts.atol_level * v.borrow().full_area() + ATOL_FLOOR)
-        .collect();
+    // Absolute tolerance of a volume: a level tolerance over its full plan area.
+    let atol_of = |v: &VolumeFn| opts.atol_level * v.full_area() + ATOL_FLOOR;
 
-    // Step 4: isolated volumes are scalar equations.
-    for i in (0..n).filter(|&i| !connected[i]) {
-        let tol = atol[i] + opts.rtol * b[i].abs();
-        eta[i] =
-            solve_scalar(volumes[i].borrow(), b[i], eta[i], tol).ok_or(SolveError::Infeasible {
-                index: i,
-                target: b[i],
-            })?;
+    // Step 4: isolated volumes are scalar equations, each solved alone. On a wet surface
+    // whose cells do not yet conduct, most volumes are such, and each solve is a bisection, so
+    // they are shared among threads as the groups below are: in fixed contiguous blocks, and
+    // applied in order, so the levels do not depend on the number of threads.
+    let isolated: Vec<usize> = (0..n).filter(|&i| !connected[i]).collect();
+    let iso_volumes: Vec<&VolumeFn> = isolated.iter().map(|&i| volumes[i].borrow()).collect();
+    let scalar = |k: usize| {
+        let (i, v) = (isolated[k], iso_volumes[k]);
+        let tol = atol_of(v) + opts.rtol * b[i].abs();
+        solve_scalar(v, b[i], eta[i], tol)
+    };
+    let threads = opts.threads.max(1);
+    let solved: Vec<Option<f64>> = if threads == 1 || isolated.len() < PARALLEL_MIN_SCALARS {
+        (0..isolated.len()).map(scalar).collect()
+    } else {
+        let block = isolated.len().div_ceil(threads);
+        std::thread::scope(|s| {
+            let handles: Vec<_> = (0..isolated.len())
+                .step_by(block)
+                .map(|lo| {
+                    let scalar = &scalar;
+                    let hi = (lo + block).min(isolated.len());
+                    s.spawn(move || (lo..hi).map(scalar).collect::<Vec<_>>())
+                })
+                .collect();
+            handles
+                .into_iter()
+                .flat_map(|h| h.join().expect("a solver thread panicked"))
+                .collect()
+        })
+    };
+    for (k, x) in solved.into_iter().enumerate() {
+        let i = isolated[k];
+        eta[i] = x.ok_or(SolveError::Infeasible {
+            index: i,
+            target: b[i],
+        })?;
     }
 
     // Iterates are held relative to a datum (the lowest connected bottom), so that rounding
@@ -391,6 +417,10 @@ pub fn solve<V: std::borrow::Borrow<VolumeFn>>(
             Ok(total)
         };
     }
+    // The positions repeat from step to step, so the sorted pattern is kept (bit-identical to
+    // `SymmetricCsr::from_entries`).
+    let t = CSR_BUILDER.with(|b| b.borrow_mut().build(n, &entries));
+    let atol: Vec<f64> = volumes.iter().map(|v| atol_of(v.borrow())).collect();
     for x in eta.iter_mut() {
         *x -= datum;
     }

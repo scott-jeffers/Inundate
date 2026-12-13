@@ -667,6 +667,7 @@ fn solve_known_beds<V: std::borrow::Borrow<VolumeFn>>(
     // Each linear solve's matrix is T plus a diagonal: one copy of T, its diagonal reset in
     // place for each solve.
     let diag_pos = t.diagonal_positions();
+    let t_diag = t.diagonal();
     let mut m = t.clone();
     let mut f = vec![0.0; n];
     let mut mag = vec![0.0; n];
@@ -723,13 +724,20 @@ fn solve_known_beds<V: std::borrow::Borrow<VolumeFn>>(
                 break;
             }
             best = worst;
-            // V's right derivative, as in the inner iteration's slope at a kink.
+            // V's right derivative, as in the inner iteration's slope at a kink, except at a
+            // volume at or below its bed that holds too little for its outflow (`r > 0`): the
+            // step lowers it, and below the bed `V` is flat, so its slope there is the left
+            // one, zero. The plan area held such a step to a fraction of the way down, and a
+            // whole linear solve was spent on it (spec 5.2.1, step 2a). Only where the volume's
+            // links give its row a diagonal of their own, so that the row is not zero.
             for (i, di) in d.iter_mut().enumerate() {
-                *di = if connected[i] {
+                *di = if !connected[i] {
+                    1.0 // decoupled identity row; its residual is zero
+                } else if r[i] > 0.0 && x[i] <= bottom(i) && t_diag[i] > 0.0 {
+                    0.0
+                } else {
                     let y = x[i] + SLOPE_PROBE * (1.0 + x[i].abs());
                     (p_slope(i, y) - q_slope(i, y)).max(0.0)
-                } else {
-                    1.0 // decoupled identity row; its residual is zero
                 };
             }
             m.set_diagonal(&t, &diag_pos, &d);

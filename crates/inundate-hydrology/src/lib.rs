@@ -21,6 +21,7 @@ pub mod gage;
 pub mod infil;
 pub mod lid;
 mod odesolve;
+pub mod rain;
 pub mod table;
 
 use climate::{Climate, ClimateInput};
@@ -507,12 +508,13 @@ impl Runoff {
         // gage_validate.
         let mut wet_step = input.wet_step;
         for j in 0..input.gages.len() {
-            if !input.gages[j].is_used {
+            if !input.gages[j].is_used || input.gages[j].from_file {
                 continue;
             }
             let k = input.gages[j].series;
-            if let Some(i) = (0..j).find(|&i| input.gages[i].series == k && input.gages[i].is_used)
-            {
+            if let Some(i) = (0..j).find(|&i| {
+                input.gages[i].series == k && input.gages[i].is_used && !input.gages[i].from_file
+            }) {
                 if input.gages[j].rain_type != input.gages[i].rain_type {
                     return Err(format!(
                         "rain gage {j} shares a series with gage {i} but records it differently"

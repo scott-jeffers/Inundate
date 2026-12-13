@@ -245,3 +245,133 @@ pub(crate) fn sscanf<'a>(s: &'a str, specs: &[Spec]) -> Vec<Val<'a>> {
     }
     out
 }
+
+/// A value read by [`scanf`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Got<'a> {
+    /// `%d` or `%ld`.
+    Int(i64),
+    /// `%f` (single precision) or `%lf`.
+    Float(f64),
+    /// `%s`.
+    Str(&'a str),
+    /// `%c`.
+    Char(u8),
+}
+
+/// C's `sscanf(s, fmt)` for the conversions EPA SWMM's file readers use: `%[N]d`, `%[N]ld`,
+/// `%[N]s`, `%c`, `%[N]f`, `%[N]lf`, white space (any amount, none included) and literal
+/// characters. Returns the values converted before the first failure. `%f` rounds to single
+/// precision, as a `float` would hold it.
+#[must_use]
+pub(crate) fn scanf<'a>(s: &'a str, fmt: &str) -> Vec<Got<'a>> {
+    let b = s.as_bytes();
+    let f = fmt.as_bytes();
+    let mut out = Vec::new();
+    let (mut i, mut k) = (0, 0);
+    let skip_ws = |i: &mut usize| {
+        while *i < b.len() && b[*i].is_ascii_whitespace() {
+            *i += 1;
+        }
+    };
+    while k < f.len() {
+        let c = f[k];
+        if c.is_ascii_whitespace() {
+            skip_ws(&mut i);
+            k += 1;
+            continue;
+        }
+        if c != b'%' {
+            if i < b.len() && b[i] == c {
+                i += 1;
+                k += 1;
+                continue;
+            }
+            break;
+        }
+        k += 1;
+        let mut width = 0usize;
+        while k < f.len() && f[k].is_ascii_digit() {
+            width = width * 10 + usize::from(f[k] - b'0');
+            k += 1;
+        }
+        let mut long = false;
+        if k < f.len() && f[k] == b'l' {
+            long = true;
+            k += 1;
+        }
+        let Some(&conv) = f.get(k) else { break };
+        k += 1;
+        let w = if width == 0 { usize::MAX } else { width };
+        match conv {
+            b'c' => {
+                if i >= b.len() {
+                    break;
+                }
+                out.push(Got::Char(b[i]));
+                i += 1;
+            }
+            b'd' => {
+                skip_ws(&mut i);
+                let start = i;
+                let mut j = i;
+                if j < b.len() && j - start < w && (b[j] == b'+' || b[j] == b'-') {
+                    j += 1;
+                }
+                let ds = j;
+                while j < b.len() && j - start < w && b[j].is_ascii_digit() {
+                    j += 1;
+                }
+                if j == ds {
+                    break;
+                }
+                let Some(t) = s.get(start..j) else { break };
+                out.push(Got::Int(t.parse().unwrap_or(0)));
+                i = j;
+            }
+            b's' => {
+                skip_ws(&mut i);
+                let start = i;
+                while i < b.len() && i - start < w && !b[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                let Some(t) = s.get(start..i).filter(|t| !t.is_empty()) else {
+                    break;
+                };
+                out.push(Got::Str(t));
+            }
+            b'f' => {
+                skip_ws(&mut i);
+                let end = if w == usize::MAX {
+                    b.len()
+                } else {
+                    (i + w).min(b.len())
+                };
+                let n = float_prefix(&b[i..end]);
+                if n == 0 {
+                    break;
+                }
+                let Some(t) = s.get(i..i + n) else { break };
+                let t = t.trim_start();
+                // strtof rounds the decimal once, to single precision.
+                let v = if long {
+                    t.parse::<f64>().unwrap_or(0.0)
+                } else {
+                    f64::from(t.parse::<f32>().unwrap_or(0.0))
+                };
+                out.push(Got::Float(v));
+                i += n;
+            }
+            _ => break,
+        }
+    }
+    out
+}
+
+/// The integer of a [`scanf`] value.
+pub(crate) fn int(g: Option<&Got<'_>>) -> Option<i64> {
+    match g {
+        Some(Got::Int(v)) => Some(*v),
+        _ => None,
+    }
+}

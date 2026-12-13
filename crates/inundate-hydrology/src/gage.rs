@@ -1,5 +1,5 @@
-//! EPA SWMM 5.2.4's rain gages (`gage.c`, public domain), ported exactly for gages that read
-//! a time series. Rain interface files are not read.
+//! EPA SWMM 5.2.4's rain gages (`gage.c`, public domain), ported exactly, for gages that read
+//! a time series or a rain file's record ([`crate::rain`]).
 
 use crate::datetime::{DateTime, NO_DATE, ONE_SECOND, add_seconds};
 
@@ -91,6 +91,9 @@ pub struct Gage {
     pub rain_factor: f64,
     /// `unitsFactor`: converts a rain file's depth units to the project's.
     pub units_factor: f64,
+    /// Reads a rain file's record (EPA SWMM's `RAIN_FILE` data source) rather than a time
+    /// series: no co-gage, and none of `gage_validate`'s checks.
+    pub from_file: bool,
 }
 
 impl Gage {
@@ -114,6 +117,7 @@ impl Gage {
             cursor: 0,
             rain_factor: 1.0,
             units_factor: 1.0,
+            from_file: false,
         }
     }
 

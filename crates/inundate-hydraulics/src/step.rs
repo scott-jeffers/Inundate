@@ -2399,12 +2399,25 @@ fn solve_links(
     let mut transfers: Option<Vec<(usize, f64, f64)>> = None;
     // Levels of the last solve in this step: pass A, or a solve before a one-way re-solve.
     let mut last: Option<Vec<f64>> = None;
+    // Each pass's link coefficients, copied once: only live links are ever changed (regimes,
+    // closures and the limiter touch conduits, structures and live faces alone), so each pass
+    // restores just those (bit-identical to a fresh copy).
+    let (g_in, c_in, q_in, th_in, ends_in) = (big_g, c, q_old, th, ends);
+    let (mut big_g, mut c, mut q_old, mut th, mut ends_eff) = (
+        g_in.to_vec(),
+        c_in.to_vec(),
+        q_in.to_vec(),
+        th_in.to_vec(),
+        ends_in.to_vec(),
+    );
     loop {
-        let mut big_g = big_g.to_vec();
-        let mut c = c.to_vec();
-        let mut q_old = q_old.to_vec();
-        let mut th = th.to_vec();
-        let mut ends_eff = ends.to_vec();
+        for &j in &live {
+            big_g[j] = g_in[j];
+            c[j] = c_in[j];
+            q_old[j] = q_in[j];
+            th[j] = th_in[j];
+            ends_eff[j] = ends_in[j];
+        }
         for j in 0..nc + ns {
             match regime[j] {
                 Regime::Tangent => {}
@@ -2473,7 +2486,8 @@ fn solve_links(
                 false
             }
         };
-        let clipped: Vec<bool> = (0..nl)
+        // Only a structure can be clipped.
+        let clipped: Vec<bool> = (0..nc + ns)
             .map(|j| {
                 (nc..nc + ns).contains(&j)
                     && (one_way(j) || matches!(regime[j], Regime::Free { .. }))
@@ -2481,8 +2495,9 @@ fn solve_links(
                     && matches!(ends[j], (End::Volume(_), End::Head(_)))
             })
             .collect();
+        let clip = |j: usize| j < nc + ns && clipped[j];
         let explicit_of = |j: usize, g: &[f64], q: &[f64]| {
-            let implicit_part = if clipped[j] { 0.0 } else { th[j] * dt * g[j] };
+            let implicit_part = if clip(j) { 0.0 } else { th[j] * dt * g[j] };
             implicit_part + (1.0 - th[j]) * dt * q[j]
         };
         // A structure in its tangent regime is G + k (η_from − η_to) with
@@ -2490,7 +2505,7 @@ fn solve_links(
         // other sign (a law convex in its head). Its explicit outflow is Q^n, which the limiter
         // scales, keeping the restoring part k Δ(η_from − η_to) (spec 6.1).
         let tangent_structure = |j: usize| {
-            (nc..nc + ns).contains(&j) && matches!(regime[j], Regime::Tangent) && !clipped[j]
+            (nc..nc + ns).contains(&j) && matches!(regime[j], Regime::Tangent) && !clip(j)
         };
         let outflow_of = |j: usize, g: &[f64], q: &[f64]| {
             if tangent_structure(j) {
@@ -2525,7 +2540,7 @@ fn solve_links(
             if f < 1.0 {
                 if tangent_structure(j) {
                     big_g[j] -= (1.0 - f) * q_old[j];
-                } else if !clipped[j] {
+                } else if !clip(j) {
                     big_g[j] *= f;
                 }
                 q_old[j] *= f;
@@ -2556,7 +2571,7 @@ fn solve_links(
                 }
                 (End::Volume(a), End::Head(hh)) => {
                     b[a] -= explicit;
-                    if clipped[j] {
+                    if clip(j) {
                         // θ Δt max(0, G + k (η − H)) = w max(0, η − level), w = θ Δt k.
                         let k = c[j] * th[j] * dt;
                         let level = hh - big_g[j] / k;
@@ -2662,7 +2677,7 @@ fn solve_links(
                 End::Head(h) => h,
             };
             q_new[j] = big_g[j] - th[j] * dt * c[j] * (lev(to) - lev(from));
-            if clipped[j] {
+            if clip(j) {
                 q_new[j] = q_new[j].max(0.0);
             }
             if let (Some((u, inlet, curve, setting)), Regime::Exact) = (depth_pump(j), regime[j])
@@ -2684,7 +2699,7 @@ fn solve_links(
         }
 
         let reversed: Vec<usize> = (0..nc + ns)
-            .filter(|&j| one_way(j) && !closed[j] && !clipped[j] && q_new[j] < -1e-12)
+            .filter(|&j| one_way(j) && !closed[j] && !clip(j) && q_new[j] < -1e-12)
             .collect();
         if !reversed.is_empty() {
             if closings == MAX_ONE_WAY_RESOLVES {
@@ -2712,7 +2727,7 @@ fn solve_links(
                 // source fell below it, past the level where the law stops, solve again on
                 // the chord. (Other links may also drain it below; that needs no chord.)
                 if let (true, Regime::Tangent, (End::Volume(u), End::Head(hh))) =
-                    (clipped[j], regime[j], ends[j])
+                    (clip(j), regime[j], ends[j])
                 {
                     // A pump discharges above its inlet's floor, whatever the head it lifts to.
                     let control = if st.kind.lifts() {

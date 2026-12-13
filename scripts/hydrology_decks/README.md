@@ -5,5 +5,7 @@ that check Inundate's hydrology against EPA SWMM 5.2.4:
 
     python3 scripts/hydrology_decks/climate_decks.py crates/inundate-io/tests/swmm
     python3 scripts/hydrology_decks/rain_decks.py crates/inundate-io/tests/swmm
+    python3 scripts/hydrology_decks/gw_decks.py crates/inundate-io/tests/swmm
 
-Then write each deck's reference with `scripts/swmm_reference.py runoff DECK.inp DECK.runoff.csv`.
+Then write each deck's reference with `scripts/swmm_reference.py runoff DECK.inp DECK.runoff.csv`
+(add `--gw` for the groundwater decks).

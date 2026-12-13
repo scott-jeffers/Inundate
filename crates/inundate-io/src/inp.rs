@@ -325,6 +325,9 @@ pub fn parse_inp_in(
                 "TEMPERATURE",
                 "ADJUSTMENTS",
                 "PATTERNS",
+                "AQUIFERS",
+                "GROUNDWATER",
+                "GWF",
             ]
             .contains(&name.as_str());
         if !known {
@@ -455,7 +458,14 @@ pub fn parse_inp_in(
         }
         // The runoff model reads these (spec 8, hydrology).
         if has_subcatchments
-            && ["INFILTRATION", "WET_STEP", "DRY_STEP", "DRY_DAYS"].contains(&k.as_str())
+            && [
+                "INFILTRATION",
+                "WET_STEP",
+                "DRY_STEP",
+                "DRY_DAYS",
+                "IGNORE_GROUNDWATER",
+            ]
+            .contains(&k.as_str())
         {
             continue;
         }
@@ -1443,6 +1453,14 @@ ratings are supported",
         nodes.extend(storages.iter().map(|st| st.id.clone()));
         let n_volumes = nodes.len();
         nodes.extend(outfalls.iter().map(|o| o.id.clone()));
+        // Invert elevations in the file's units, as EPA SWMM reads them, for groundwater.
+        let mut user_invert: HashMap<String, f64> = HashMap::new();
+        for sec in ["JUNCTIONS", "STORAGE", "OUTFALLS"] {
+            for r in rows(sec, 2)? {
+                user_invert.insert(r[0].clone(), r[1].parse::<f64>().unwrap_or(0.0));
+            }
+        }
+        let inverts: Vec<f64> = nodes.iter().map(|n| user_invert[n]).collect();
         let opts_owned = opts.clone();
         let opt_fn = move |k: &str| opts_owned.get(k).cloned();
         let sections = crate::hydrology::Sections {
@@ -1486,11 +1504,14 @@ ratings are supported",
                 reset
             },
             patterns: rows("PATTERNS", 1)?,
+            aquifers: rows("AQUIFERS", 1)?,
+            groundwater: rows("GROUNDWATER", 1)?,
+            gwf: rows("GWF", 1)?,
             opt: &opt_fn,
             read_file: &read_file,
         };
-        let report =
-            crate::hydrology::run(&sections, us_units, &nodes, report_step_s).map_err(bad)?;
+        let report = crate::hydrology::run(&sections, us_units, &nodes, &inverts, report_step_s)
+            .map_err(bad)?;
         for (n, pts) in &report.record.nodes {
             if *n >= n_volumes {
                 // An outfall's lateral inflow leaves the system there without touching its

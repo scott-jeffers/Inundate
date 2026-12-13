@@ -6,8 +6,10 @@
 use inundate_hydrology::climate::{ClimateInput, EvapType, FileUnits, TempSource};
 use inundate_hydrology::datetime::{DateTime, decode_time, get_double, str_to_date, str_to_time};
 use inundate_hydrology::gage::{Gage, RainType, Series};
+use inundate_hydrology::gwater::{self, Aquifer, Groundwater};
 use inundate_hydrology::infil::{Infil, Method};
 use inundate_hydrology::lid::{DrainTo, LidProc, LidType, LidUnit};
+use inundate_hydrology::mathexpr::Expr;
 use inundate_hydrology::rain::{RainFileGage, RainRecord, read_rain_file};
 use inundate_hydrology::table::series_from_file;
 use inundate_hydrology::{Input, Outlet, RouteTo, Runoff, RunoffRecord, Subcatch, Units};
@@ -58,6 +60,9 @@ pub(crate) struct Sections<'a> {
     /// Rows of `adjustments` that a later `[SUBCATCHMENTS]` line cancels.
     pub adjustments_reset: std::collections::HashSet<usize>,
     pub patterns: Rows,
+    pub aquifers: Rows,
+    pub groundwater: Rows,
+    pub gwf: Rows,
     pub opt: &'a dyn Fn(&str) -> Option<String>,
     /// Reads a file named in the deck (relative to the deck's folder).
     pub read_file: &'a dyn Fn(&str) -> Result<String, String>,
@@ -122,6 +127,7 @@ pub(crate) fn run(
     s: &Sections<'_>,
     us_units: bool,
     nodes: &[String],
+    inverts: &[f64],
     report_step_s: f64,
 ) -> Result<RunoffReport, String> {
     let units = Units {
@@ -611,6 +617,15 @@ pub(crate) fn run(
                 .into());
         }
     }
+    let (aquifers, ignore_groundwater) = read_groundwater(
+        s,
+        &units,
+        &patterns,
+        &sc_ix,
+        &node_ix,
+        inverts,
+        &mut subcatch,
+    )?;
     let runoff = Runoff::new(Input {
         units,
         start,
@@ -623,6 +638,8 @@ pub(crate) fn run(
         gages,
         subcatch,
         lid_procs,
+        aquifers,
+        ignore_groundwater,
     })?;
     let subcatch_ids = runoff
         .subcatchments()
@@ -635,6 +652,150 @@ pub(crate) fn run(
         record,
         units,
     })
+}
+
+/// `[AQUIFERS]`, `[GROUNDWATER]` and `[GWF]` as EPA SWMM reads them
+/// (`gwater_readAquiferParams`, `gwater_readGroundwaterParams`, `gwater_readFlowExpression`),
+/// with `IGNORE_GROUNDWATER`. `inverts` are the nodes' invert elevations in user units.
+fn read_groundwater(
+    s: &Sections<'_>,
+    units: &Units,
+    patterns: &HashMap<String, (bool, [f64; 24])>,
+    sc_ix: &HashMap<String, usize>,
+    node_ix: &HashMap<&str, usize>,
+    inverts: &[f64],
+    subcatch: &mut [Subcatch],
+) -> Result<(Vec<Aquifer>, bool), String> {
+    let mut aquifers: Vec<Aquifer> = Vec::new();
+    let mut aq_ix: HashMap<String, usize> = HashMap::new();
+    for r in &s.aquifers {
+        if r.len() < 13 {
+            return Err(format!("[AQUIFERS] line needs 13 fields: {}", r.join(" ")));
+        }
+        if aq_ix.contains_key(&r[0]) {
+            return Err(format!("aquifer {} is defined twice", r[0]));
+        }
+        let mut x = [0.0; 12];
+        for i in 1..13 {
+            x[i - 1] = get_double(&r[i]).ok_or_else(|| format!("aquifer {}: {}", r[0], r[i]))?;
+        }
+        let mut a = Aquifer::new(&r[0], x, units);
+        if r.len() > 13 {
+            let (monthly, f) = patterns
+                .get(&r[13])
+                .ok_or_else(|| format!("aquifer {}: unknown pattern {}", r[0], r[13]))?;
+            let mut m = [0.0; 12];
+            m.copy_from_slice(&f[..12]);
+            a.upper_evap_pat = Some(m);
+            a.pat_not_monthly = !monthly;
+        }
+        aq_ix.insert(r[0].clone(), aquifers.len());
+        aquifers.push(a);
+    }
+    for r in &s.groundwater {
+        if r.len() < 3 {
+            return Err(format!(
+                "[GROUNDWATER] line needs 3 fields: {}",
+                r.join(" ")
+            ));
+        }
+        let j = *sc_ix
+            .get(&r[0])
+            .ok_or_else(|| format!("[GROUNDWATER] names unknown subcatchment {}", r[0]))?;
+        if r.len() < 11 {
+            return Err(format!(
+                "[GROUNDWATER] line needs 11 fields: {}",
+                r.join(" ")
+            ));
+        }
+        let k = *aq_ix
+            .get(&r[1])
+            .ok_or_else(|| format!("[GROUNDWATER] names unknown aquifer {}", r[1]))?;
+        let n = *node_ix
+            .get(r[2].as_str())
+            .ok_or_else(|| format!("[GROUNDWATER] names unknown node {}", r[2]))?;
+        let mut x = [0.0; 7];
+        for i in 0..7 {
+            x[i] = get_double(&r[i + 3])
+                .ok_or_else(|| format!("groundwater of {}: {}", r[0], r[i + 3]))?;
+        }
+        let mut opt = [None; 4];
+        for i in 0..4 {
+            let m = i + 10;
+            if r.len() > m && !r[m].starts_with('*') {
+                opt[i] = Some(
+                    get_double(&r[m])
+                        .ok_or_else(|| format!("groundwater of {}: {}", r[0], r[m]))?,
+                );
+            }
+        }
+        // EPA SWMM keeps a subcatchment's flow expressions apart from its groundwater object.
+        let (lat, deep) = subcatch[j]
+            .groundwater
+            .take()
+            .map_or((None, None), |g| (g.lat_expr, g.deep_expr));
+        let mut gw = Groundwater::new(k, n, inverts[n] / units.length(), x, opt, units);
+        gw.lat_expr = lat;
+        gw.deep_expr = deep;
+        subcatch[j].groundwater = Some(gw);
+    }
+    let mut exprs: HashMap<usize, (Option<Expr>, Option<Expr>)> = HashMap::new();
+    for r in &s.gwf {
+        if r.len() < 3 {
+            return Err(format!("[GWF] line needs 3 fields: {}", r.join(" ")));
+        }
+        let j = *sc_ix
+            .get(&r[0])
+            .ok_or_else(|| format!("[GWF] names unknown subcatchment {}", r[0]))?;
+        let lat = if kw(&r[1], "LAT") {
+            true
+        } else if kw(&r[1], "DEEP") {
+            false
+        } else {
+            return Err(format!("[GWF] of {}: keyword {}", r[0], r[1]));
+        };
+        let text = r[2..].join(" ");
+        let e = Expr::parse(&text, &gwater::var_index)
+            .ok_or_else(|| format!("[GWF] of {}: not a valid math expression", r[0]))?;
+        let slot = exprs.entry(j).or_default();
+        if lat {
+            slot.0 = Some(e);
+        } else {
+            slot.1 = Some(e);
+        }
+    }
+    for (j, (lat, deep)) in exprs {
+        if let Some(gw) = &mut subcatch[j].groundwater {
+            if lat.is_some() {
+                gw.lat_expr = lat;
+            }
+            if deep.is_some() {
+                gw.deep_expr = deep;
+            }
+        }
+    }
+    let ignore = match (s.opt)("IGNORE_GROUNDWATER") {
+        None => false,
+        Some(v) if kw(&v, "YES") => true,
+        Some(v) if kw(&v, "NO") => false,
+        Some(v) => return Err(format!("IGNORE_GROUNDWATER {v}")),
+    };
+    if !ignore {
+        for sc in subcatch.iter() {
+            if sc
+                .groundwater
+                .as_ref()
+                .is_some_and(Groundwater::reads_node_depth)
+            {
+                return Err(format!(
+                    "groundwater of {}: its flow reads the node's water depth, which comes from \
+                     routing (give a fixed surface water depth): not supported yet",
+                    sc.id
+                ));
+            }
+        }
+    }
+    Ok((aquifers, ignore))
 }
 
 /// `[EVAPORATION]`, `[TEMPERATURE]` and `[ADJUSTMENTS]` as EPA SWMM reads them

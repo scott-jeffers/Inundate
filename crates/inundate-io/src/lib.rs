@@ -19,8 +19,8 @@ use inundate_hydraulics::culvert::InletControl;
 use inundate_hydraulics::newton::SolveError;
 use inundate_hydraulics::section::{critical_depth, normal_depth};
 use inundate_hydraulics::step::{
-    Conduit, End, Network, Rating, State, StepOptions, Structure, StructureKind, Weir, stable_dt,
-    step,
+    Conduit, End, Network, Rating, State, StepOptions, Structure, StructureKind, Weir,
+    conduit_depths, stable_dt, step,
 };
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -1299,10 +1299,11 @@ pub fn simulate(
 /// Results in Benchmark1D2D's contract as CSV: one row per node (junctions, storage units,
 /// outfalls) and per link (conduits, outlets, pumps). Node `h` is depth above the node's
 /// invert, never negative (an empty node's level lies below its bed). A conduit's `h` is the
-/// mean of its end depths (the depth its flow area uses, spec 3.1), capped at its diameter; a
-/// structure has no depth.
+/// depth its flow area uses (spec 3.1, [`conduit_depths`]: its end depths, the upstream one
+/// lowered at an entrance, weighted toward the upstream end by the Froude number), capped at
+/// its diameter; a structure has no depth.
 #[must_use]
-pub fn results_csv(model: &Model, state: &State, t: f64) -> String {
+pub fn results_csv(model: &Model, state: &State, t: f64, opts: &StepOptions) -> String {
     let mut s = String::from("t,element_id,element_type,h,Q\n");
     for (i, id) in model.node_ids.iter().enumerate() {
         if id.contains(SEGMENT_MARK) {
@@ -1317,10 +1318,7 @@ pub fn results_csv(model: &Model, state: &State, t: f64) -> String {
     for (o, head) in model.outfalls.iter().zip(model.outfall_heads()) {
         let _ = writeln!(s, "{t},{},node,{:.12},", o.id, (head - o.invert).max(0.0));
     }
-    let level = |e: End| match e {
-        End::Volume(i) => state.eta[i],
-        End::Head(h) => h,
-    };
+    let depths = conduit_depths(&model.net, state, opts);
     let nc = model.net.conduits.len();
     for (j, id) in model.link_ids.iter().enumerate() {
         if id.contains(SEGMENT_MARK) {
@@ -1328,7 +1326,7 @@ pub fn results_csv(model: &Model, state: &State, t: f64) -> String {
         }
         if j < nc {
             let k = &model.net.conduits[j];
-            let h = 0.5 * ((level(k.from) - k.z_from).max(0.0) + (level(k.to) - k.z_to).max(0.0));
+            let h = depths[j].max(0.0);
             let _ = writeln!(
                 s,
                 "{t},{id},link,{:.12},{:.12}",
@@ -1590,7 +1588,7 @@ mod tests {
         let mut s = m.initial_state();
         let r = simulate(&mut m, &mut s, 600.0, 5.0, 0.9, &StepOptions::default()).expect("runs");
         assert!(r.mass_error < 1e-6);
-        let csv = results_csv(&m, &s, 600.0);
+        let csv = results_csv(&m, &s, 600.0, &StepOptions::default());
         assert!(csv.starts_with("t,element_id,element_type,h,Q\n600,J0,node,"));
         assert_eq!(csv.lines().count(), 4);
     }

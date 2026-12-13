@@ -63,6 +63,10 @@ fn dated_time_series_match_epa_swmm() {
 fn every_shape_carries_steady_flow_as_epa_swmm_does() {
     use inundate_io::inp::simulate_inp;
     let mut im = parse_inp(include_str!("swmm/shapes_steady.inp"), None).expect("parses");
+    // EPA SWMM has no entrance energy: the still water at an inflow junction enters its
+    // conduit with no loss of velocity head. This compares like with like (spec 3.1, 8); the
+    // entrance itself is checked against exact levels in `inundate-hydraulics`.
+    im.options.entrance_energy = false;
     let mut state = im.model.initial_state();
     let (csv, sum) = simulate_inp(&mut im, &mut state, 20.0, 0.9).expect("runs");
     assert!(sum.mass_error < 1e-5, "{sum:?}");
@@ -129,6 +133,10 @@ fn storage_units_hold_water_as_epa_swmm_does() {
     use std::collections::BTreeMap;
     const FT: f64 = 0.3048;
     let mut im = parse_inp(include_str!("swmm/storage_units.inp"), None).expect("parses");
+    // EPA SWMM has no entrance energy: the still water at an inflow junction enters its
+    // conduit with no loss of velocity head. This compares like with like (spec 3.1, 8); the
+    // entrance itself is checked against exact levels in `inundate-hydraulics`.
+    im.options.entrance_energy = false;
     let mut pairs = 0;
     for l in include_str!("swmm/storage_units.storage.csv")
         .lines()
@@ -212,6 +220,10 @@ fn orifices_discharge_as_epa_swmm_does() {
     use inundate_io::inp::simulate_inp;
     use std::collections::BTreeMap;
     let mut im = parse_inp(include_str!("swmm/orifices.inp"), None).expect("parses");
+    // EPA SWMM has no entrance energy: the still water at an inflow junction enters its
+    // conduit with no loss of velocity head. This compares like with like (spec 3.1, 8); the
+    // entrance itself is checked against exact levels in `inundate-hydraulics`.
+    im.options.entrance_energy = false;
     let mut state = im.model.initial_state();
     let (csv, sum) = simulate_inp(&mut im, &mut state, 5.0, 0.9).expect("runs");
     assert!(sum.mass_error < 1e-5, "{sum:?}");
@@ -274,6 +286,10 @@ fn weirs_discharge_as_epa_swmm_does() {
     use inundate_io::inp::simulate_inp;
     use std::collections::BTreeMap;
     let mut im = parse_inp(include_str!("swmm/weirs.inp"), None).expect("parses");
+    // EPA SWMM has no entrance energy: the still water at an inflow junction enters its
+    // conduit with no loss of velocity head. This compares like with like (spec 3.1, 8); the
+    // entrance itself is checked against exact levels in `inundate-hydraulics`.
+    im.options.entrance_energy = false;
     let mut state = im.model.initial_state();
     let (csv, sum) = simulate_inp(&mut im, &mut state, 5.0, 0.9).expect("runs");
     assert!(sum.mass_error < 1e-5, "{sum:?}");
@@ -339,6 +355,10 @@ fn outlets_discharge_as_epa_swmm_does() {
     use inundate_io::inp::simulate_inp;
     use std::collections::BTreeMap;
     let mut im = parse_inp(include_str!("swmm/outlets.inp"), None).expect("parses");
+    // EPA SWMM has no entrance energy: the still water at an inflow junction enters its
+    // conduit with no loss of velocity head. This compares like with like (spec 3.1, 8); the
+    // entrance itself is checked against exact levels in `inundate-hydraulics`.
+    im.options.entrance_energy = false;
     let mut state = im.model.initial_state();
     let (csv, sum) = simulate_inp(&mut im, &mut state, 5.0, 0.9).expect("runs");
     assert!(sum.mass_error < 1e-5, "{sum:?}");
@@ -417,6 +437,10 @@ fn pumps_discharge_as_epa_swmm_does() {
     use inundate_io::inp::simulate_inp;
     use std::collections::BTreeMap;
     let mut im = parse_inp(include_str!("swmm/pumps.inp"), None).expect("parses");
+    // EPA SWMM has no entrance energy: the still water at an inflow junction enters its
+    // conduit with no loss of velocity head. This compares like with like (spec 3.1, 8); the
+    // entrance itself is checked against exact levels in `inundate-hydraulics`.
+    im.options.entrance_energy = false;
     let mut state = im.model.initial_state();
     let (csv, sum) = simulate_inp(&mut im, &mut state, 5.0, 0.9).expect("runs");
     assert!(sum.mass_error < 1e-5, "{sum:?}");
@@ -829,8 +853,8 @@ fn expressions_run_as_in_epa_swmm() {
 ///   gives the upstream depth of the `TRAPEZOIDAL` conduit beside it, to 1e-9 ft.
 /// - **Compound channels reach their normal depth.** A 20 ft channel between flood plains 4 ft
 ///   higher (n 0.08 left, 0.035 channel, 0.06 right), 20,000 ft at 0.1 %, carrying 900 cfs,
-///   and the same with a meander factor of 1.4: the upstream depths are the normal depths of
-///   the summed subsection conveyances, to 0.01 ft.
+///   and the same with a meander factor of 1.4, flow at the normal depths of the summed
+///   subsection conveyances: the upstream junctions stand at that depth's energy, to 0.01 ft.
 /// - EPA SWMM 5.2.4's depths are in `transects.report.csv` for comparison: its transect
 ///   trapezoid is within 0.2 % of its own trapezoid, and its compound channels stand 1.5 ft
 ///   above their normal depth (`docs/results/inp-transects.md`).
@@ -877,18 +901,25 @@ fn transects_carry_steady_flow_at_normal_depth() {
         }
         lo
     };
+    // The upstream junction holds still water, which loses its velocity head entering the
+    // channel (spec 3.1, entrance energy): it stands at the normal-flow energy.
+    let energy = |y: f64| {
+        let a = 20.0 * y + if y > 4.0 { 200.0 * (y - 4.0) } else { 0.0 };
+        y + 900.0 * 900.0 / (2.0 * 32.174 * a * a)
+    };
     for (id, n_ch) in [("JCP", 0.035), ("JME", 0.035 * 1.4_f64.sqrt())] {
-        let (h, yn) = (depth(id), normal(n_ch));
+        let (h, en) = (depth(id), energy(normal(n_ch)));
         assert!(
-            (h - yn).abs() < 0.01,
-            "{id}: {h} ft against normal depth {yn} ft"
+            (h - en).abs() < 0.01,
+            "{id}: {h} ft against the normal-flow energy {en} ft"
         );
     }
 }
 
 /// Spec 3.3: a conduit of `N` barrels carrying `N` times the flow of one barrel stands at the
-/// depths of that one barrel: at normal depth upstream of a long free-surface reach, and at
-/// EPA SWMM's head under a surcharge (`barrels.inp`; `docs/results/inp-barrels.md`).
+/// depths of that one barrel: at the normal-flow energy upstream of a long free-surface reach,
+/// and at EPA SWMM's head plus the entrance's velocity head under a surcharge (`barrels.inp`;
+/// `docs/results/inp-barrels.md`).
 #[test]
 fn barrels_carry_their_share_at_one_barrels_depth() {
     use inundate_io::inp::simulate_inp;
@@ -906,12 +937,24 @@ fn barrels_carry_their_share_at_one_barrels_depth() {
             .expect("element")
     };
     let reference = include_str!("swmm/barrels.report.csv");
+
     for (one, many, link, flow) in [
         ("JB1", "JB3", "CB3", 60.0),
         ("JC1", "JC2", "CC2", 12.0),
         ("JP1", "JP2", "CP2", 20.0),
     ] {
-        let (a, b) = (at(&csv, one, 3), at(&csv, many, 3));
+        // From the final state, not the report: its nine decimals can round two levels
+        // 7e-11 m apart (JP1 and JP2 with the entrance energy) to values 1e-9 ft apart.
+        let level = |id: &str| {
+            let i = im
+                .model
+                .node_ids
+                .iter()
+                .position(|n| n == id)
+                .expect("node");
+            state.eta[i] / 0.3048
+        };
+        let (a, b) = (level(one), level(many));
         assert!((a - b).abs() < 1e-9, "{one} {a} ft, {many} {b} ft");
         assert!((at(&csv, link, 4) - flow).abs() < 1e-6 * flow, "{link}");
     }
@@ -934,22 +977,37 @@ fn barrels_carry_their_share_at_one_barrels_depth() {
         let t = 2.0 * (1.0 - y).acos();
         ((t - t.sin()) / 2.0, t)
     });
-    for (id, yn) in [("JB1", box_normal), ("JC1", pipe_normal)] {
+    // The upstream junctions hold still water, which loses its velocity head entering the
+    // conduit (spec 3.1, entrance energy): they stand at the normal-flow energy.
+    let head = |q: f64, a: f64| q * q / (2.0 * 32.174 * a * a);
+    let pipe_area = |y: f64| {
+        let t = 2.0 * (1.0 - y).acos();
+        (t - t.sin()) / 2.0
+    };
+    for (id, en) in [
+        ("JB1", box_normal + head(20.0, 5.0 * box_normal)),
+        ("JC1", pipe_normal + head(6.0, pipe_area(pipe_normal))),
+    ] {
         let h = at(&csv, id, 3);
         assert!(
-            (h - yn).abs() < 0.01,
-            "{id}: {h} ft against normal depth {yn} ft"
+            (h - en).abs() < 0.01,
+            "{id}: {h} ft against the normal-flow energy {en} ft"
         );
     }
-    // Full pipes: the friction head, which EPA SWMM's single conduit also resolves.
+    // Full pipes: the friction head, which EPA SWMM's single conduit also resolves, and the
+    // velocity head of 10 cfs in a full 2 ft pipe lost at the entrance, which it does not.
     let (h, swmm) = (at(&csv, "JP1", 3), at(reference, "JP1", 3));
-    assert!((h - swmm).abs() < 0.01, "JP1: {h} ft, EPA SWMM {swmm} ft");
+    let en = swmm + head(10.0, std::f64::consts::PI);
+    assert!(
+        (h - en).abs() < 0.01,
+        "JP1: {h} ft, EPA SWMM {swmm} ft plus the entrance's velocity head"
+    );
 }
 
 /// Spec 6.1: a culvert under inlet control passes, at steady inflow, exactly its inlet's
 /// rating, so its headwater is the rating's inverse at that flow, as in EPA SWMM
 /// (`culverts.inp`; `docs/results/inp-culverts.md`). The same box without a culvert code
-/// stands far lower: its flow is then limited by its momentum equation alone.
+/// stands at its critical entrance energy, below the rating, which adds the inlet's losses.
 #[test]
 fn culverts_pass_their_inlet_rating() {
     use inundate_geom::Section;
@@ -1024,7 +1082,14 @@ fn culverts_pass_their_inlet_rating() {
             "{pond}: {h} ft, EPA SWMM {swmm} ft"
         );
     }
-    assert!(at(&csv, "PN", 3) < 0.5 * at(&csv, "PB", 3));
+    // The same box with no culvert code: the still pond enters it at its critical energy
+    // (spec 3.1, entrance energy). 150 cfs in a 5 ft box would stand at a critical depth above
+    // its 3 ft crown, so the entrance runs just full and `E = 3 + (Q / A)² / 2g`, A = 15 ft².
+    // The inlet's rating, with its losses, stands above that.
+    let (pn, pb) = (at(&csv, "PN", 3), at(&csv, "PB", 3));
+    let ec = 3.0 + (150.0_f64 / 15.0).powi(2) / (2.0 * 32.174);
+    assert!((pn - ec).abs() < 1e-3, "PN: {pn} ft against {ec} ft");
+    assert!(pn < pb, "PN {pn} ft, PB {pb} ft");
 }
 
 /// Spec 6.1: roadway weirs over culverts follow EPA SWMM 5.2.4's `roadway.c` (`roadways.inp`;

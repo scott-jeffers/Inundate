@@ -178,6 +178,63 @@ pub(crate) fn brent_root(
     b
 }
 
+/// The most a section can pass at specific energy `e` above its invert, and its slope:
+/// `Q_c(e) = max_y A(y) √(2 g (e − y))`, reached at critical depth, and `dQ_c/de = g A_c / u_c`
+/// (spec 3.1, entrance energy). Above full depth the area is full, so at energies past the
+/// crown the maximum may lie at the crown, where the entrance runs just full; the slope holds
+/// there too, the depth being fixed. `None` when `e ≤ 0`. The maximum is found by a scan of 64
+/// depths up to the lesser of `e` and full depth, and a golden-section search around the best,
+/// so a compound section's larger peak is found.
+#[must_use]
+pub fn entrance_capacity(section: &Section, e: f64, g: f64) -> Option<(f64, f64)> {
+    if e.is_nan() || e <= 0.0 {
+        return None;
+    }
+    let top = e.min(section.depth());
+    // A² (e − y) is maximal where Q is.
+    let f = |y: f64| {
+        let a = section.area(y);
+        a * a * (e - y)
+    };
+    const SCAN: usize = 64;
+    let step = top / SCAN as f64;
+    let mut best = 1;
+    let mut f_best = f(step);
+    for i in 2..=SCAN {
+        let fy = f(step * i as f64);
+        if fy > f_best {
+            (best, f_best) = (i, fy);
+        }
+    }
+    let (mut lo, mut hi) = (
+        step * (best - 1) as f64,
+        (step * (best + 1) as f64).min(top),
+    );
+    let r = 0.5 * (5f64.sqrt() - 1.0);
+    let (mut x1, mut x2) = (hi - r * (hi - lo), lo + r * (hi - lo));
+    let (mut f1, mut f2) = (f(x1), f(x2));
+    for _ in 0..80 {
+        if f1 < f2 {
+            lo = x1;
+            (x1, f1) = (x2, f2);
+            x2 = lo + r * (hi - lo);
+            f2 = f(x2);
+        } else {
+            hi = x2;
+            (x2, f2) = (x1, f1);
+            x1 = hi - r * (hi - lo);
+            f1 = f(x1);
+        }
+    }
+    let y = 0.5 * (lo + hi);
+    let a = section.area(y);
+    let u = (2.0 * g * (e - y)).sqrt();
+    if a <= 0.0 || u <= 0.0 {
+        return None;
+    }
+    Some((a * u, g * a / u))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -252,57 +309,43 @@ mod tests {
         // A1D-005's README: normal depth 0.59 m, critical depth lower.
         assert!(h < normal_depth(&Section::circular(d), 0.013, 0.001, q));
     }
-}
 
-/// The most a section can pass at specific energy `e` above its invert, and its slope:
-/// `Q_c(e) = max_y A(y) √(2 g (e − y))`, reached at critical depth, and `dQ_c/de = g A_c / u_c`
-/// (spec 4.2, entrance capacity). `None` when `e ≤ 0`, or when `e` reaches the section's full
-/// depth, where a closed conduit's entrance runs full. The maximum is found by a scan of 64
-/// depths and a golden-section search around the best, so a compound section's larger peak is
-/// found.
-#[must_use]
-pub fn entrance_capacity(section: &Section, e: f64, g: f64) -> Option<(f64, f64)> {
-    let d = section.depth();
-    if !(e > 0.0 && e < d) {
-        return None;
-    }
-    // A² (e − y) is maximal where Q is.
-    let f = |y: f64| {
-        let a = section.area(y);
-        a * a * (e - y)
-    };
-    const SCAN: usize = 64;
-    let step = e / SCAN as f64;
-    let mut best = 1;
-    let mut f_best = f(step);
-    for i in 2..SCAN {
-        let fy = f(step * i as f64);
-        if fy > f_best {
-            (best, f_best) = (i, fy);
+    /// A rectangle's critical flow for specific energy `E` is `b √g (2E/3)^{3/2}`, with slope
+    /// `(3/2) Q_c / E`; past a closed box's crown the entrance runs just full, and the
+    /// capacity is the full area's `A √(2g(E − D))`.
+    #[test]
+    fn entrance_capacity_is_the_critical_flow() {
+        let g = 9.80665;
+        let (b, depth) = (2.0, 1.5);
+        let open = Section::Trapezoid {
+            bottom: b,
+            left: 0.0,
+            right: 0.0,
+            depth,
+            closed: false,
+        };
+        for e in [0.05, 0.4, 1.0, 1.4] {
+            let (q, dq) = entrance_capacity(&open, e, g).expect("capacity");
+            let exact = b * g.sqrt() * (2.0 * e / 3.0).powf(1.5);
+            assert!((q - exact).abs() < 1e-9 * exact, "E {e}: {q} vs {exact}");
+            assert!(
+                (dq - 1.5 * exact / e).abs() < 1e-6 * dq,
+                "E {e}: slope {dq}"
+            );
         }
-    }
-    let (mut lo, mut hi) = (step * (best - 1) as f64, step * (best + 1) as f64);
-    let r = 0.5 * (5f64.sqrt() - 1.0);
-    let (mut x1, mut x2) = (hi - r * (hi - lo), lo + r * (hi - lo));
-    let (mut f1, mut f2) = (f(x1), f(x2));
-    for _ in 0..80 {
-        if f1 < f2 {
-            lo = x1;
-            (x1, f1) = (x2, f2);
-            x2 = lo + r * (hi - lo);
-            f2 = f(x2);
-        } else {
-            hi = x2;
-            (x2, f2) = (x1, f1);
-            x1 = hi - r * (hi - lo);
-            f1 = f(x1);
+        let closed = Section::Trapezoid {
+            bottom: b,
+            left: 0.0,
+            right: 0.0,
+            depth,
+            closed: true,
+        };
+        // Critical depth 2E/3 above the crown: E > 2.25 m.
+        for e in [2.5, 4.0] {
+            let (q, _) = entrance_capacity(&closed, e, g).expect("capacity");
+            let exact = b * depth * (2.0 * g * (e - depth)).sqrt();
+            assert!((q - exact).abs() < 1e-9 * exact, "E {e}: {q} vs {exact}");
         }
+        assert!(entrance_capacity(&open, 0.0, g).is_none());
     }
-    let y = 0.5 * (lo + hi);
-    let a = section.area(y);
-    let u = (2.0 * g * (e - y)).sqrt();
-    if a <= 0.0 || u <= 0.0 {
-        return None;
-    }
-    Some((a * u, g * a / u))
 }

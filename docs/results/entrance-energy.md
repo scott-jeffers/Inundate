@@ -66,3 +66,14 @@ The entrance is as good or better at every level sensor but G80F13P (NSE −0.00
 ## The cost
 
 The entrance costs 1.4× on Exton and 1.7× on Bellinge, after the two fixes above, in pressure re-solves and pass B (spec 4.2) on conduits that have no entrance. Not yet explained: whether it is the changed flow (more surcharge where heads rise) or the capacity tangent's stiffness. That is the next measurement.
+
+### Where the cost comes from (Bellinge E3)
+
+| run | wall (s) | pressure re-solves | linear solves |
+|---|---|---|---|
+| `--no-entrance` | 245 | 39,598 | 7.81 M |
+| entrance, capacity never applied | 351 | 43,935 | 8.58 M |
+| entrance, drops under 1 mm ignored | 372 | 50,860 | 8.41 M |
+| entrance | 419 | 66,919 | 10.90 M |
+
+No third bug. About 40 % of the cost is the capacity: whether a conduit is held at `Q_c(E)` is decided once per step from time-`n` levels, and 28 % of those decisions flip from the step before, mostly on trickles (millimetre depths, 1e-5 m³/s) at the network's upstream ends. The rest is the drop itself, which is also fixed from time `n` while the node's level moves within the step. Both are explicit couplings in an otherwise implicit step. Ignoring drops under 1 mm recovers only a fifth of the cost and adds a switch of its own, so it is not adopted. The principled fix is to make the entrance implicit: the drop and the capacity evaluated at the new levels inside the Newton iteration (spec 5.2), with the capacity a smooth part of the flow law rather than a switch.

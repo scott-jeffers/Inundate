@@ -1556,3 +1556,137 @@ fn steep_chain_settles_at_normal_depth() {
         }
     }
 }
+
+/// The entrance capacity's exact maximum `max_y A(y) √(2g(E − y))`, by bisection on the
+/// derivative of `A² (E − y)` (`2 A T (E − y) − A² = 0`, critical depth for energy `E`), and
+/// the reservoir level `E` that passes `q`, by bisection on `E`: independent of the solver.
+fn critical_entrance_level(section: &Section, q: f64, g: f64) -> f64 {
+    let qc = |e: f64| {
+        let (mut lo, mut hi) = (1e-12, e);
+        for _ in 0..200 {
+            let y = 0.5 * (lo + hi);
+            let (a, t) = (section.area(y), section.top_width(y));
+            if 2.0 * t * (e - y) - a > 0.0 {
+                lo = y
+            } else {
+                hi = y
+            }
+        }
+        let y = 0.5 * (lo + hi);
+        section.area(y) * (2.0 * g * (e - y)).sqrt()
+    };
+    let (mut lo, mut hi) = (1e-9, 0.99 * section.depth());
+    for _ in 0..200 {
+        let e = 0.5 * (lo + hi);
+        if qc(e) < q { lo = e } else { hi = e }
+    }
+    0.5 * (lo + hi)
+}
+
+/// A still pond, fed at a steady rate, drains by a steep pipe to a free outfall (spec 3.1).
+/// - The water arrives at the pipe still, so the pipe keeps the mean of its end depths: the
+///   pond stands where it did before the upstream weighting (`docs/results/steep-entrance.md`).
+///   Weighting by the pipe's own speed held it near the pipe's normal depth, 61 to 65 % below
+///   the exact level.
+/// - The exact level, with no entrance loss, is the energy `E` at which critical flow equals the
+///   inflow (found by bisection, independently of the solver). The pond stands 25 to 31 % below
+///   it; that entrance control is not yet built, so the exact check is
+///   `reservoir_into_a_steep_pipe_reaches_critical_entrance_energy`, ignored.
+#[test]
+fn a_still_pond_above_a_steep_pipe_keeps_the_mean() {
+    let (d, n, len, drop, g) = (1.0, 0.013, 100.0, 5.0, 9.80665);
+    let section = Section::circular(d);
+    for qin in [0.1, 0.3, 0.6] {
+        let exact = critical_entrance_level(&section, qin, g);
+        let yn = section_normal_depth(&section, n, drop / len, qin);
+        let yc = critical_depth(&section, qin, g);
+        assert!(yn < yc, "steep: normal {yn} below critical {yc}");
+        let mut depths = Vec::new();
+        for on in [true, false] {
+            let net = Network {
+                volumes: vec![VolumeFn::Prismatic(Prismatic::new(0.0, 20.0))],
+                conduits: vec![Conduit {
+                    from: End::Volume(0),
+                    to: End::Head(-drop - 1.0),
+                    section: section.clone(),
+                    length: len,
+                    n,
+                    z_from: 0.0,
+                    z_to: -drop,
+                    flap_gate: false,
+                    closed: false,
+                    inlet_control: None,
+                }],
+                structures: Vec::new(),
+                faces: Vec::new(),
+            };
+            let opts = StepOptions {
+                upwind_area: on,
+                ..StepOptions::default()
+            };
+            let mut s = State {
+                eta: vec![0.0],
+                q: vec![0.0],
+                face_area: Vec::new(),
+                conduit_area: Vec::new(),
+            };
+            for _ in 0..20_000 {
+                step(&net, &mut s, &[qin], 1.0, &opts).expect("steps");
+            }
+            depths.push((s.eta[0], s.q[0]));
+        }
+        assert!(
+            (depths[0].0 - depths[1].0).abs() < 1e-9 * d,
+            "Q {qin}: weighted {} vs mean {}",
+            depths[0].0,
+            depths[1].0
+        );
+        assert!((depths[0].1 - qin).abs() < 1e-6 * qin);
+        let low = 1.0 - depths[0].0 / exact;
+        assert!((0.2..0.35).contains(&low), "Q {qin}: {low} below exact");
+    }
+}
+
+/// The exact pond level of `a_still_pond_above_a_steep_pipe_keeps_the_mean`, with no entrance
+/// loss: the critical entrance energy. Not reached yet (25 to 31 % low): the entrance control is
+/// the next step (`docs/results/steep-entrance.md`).
+#[test]
+#[ignore = "entrance control not yet built: the pond stands 25 to 31 % low"]
+fn reservoir_into_a_steep_pipe_reaches_critical_entrance_energy() {
+    let (d, n, len, drop, g) = (1.0, 0.013, 100.0, 5.0, 9.80665);
+    let section = Section::circular(d);
+    for qin in [0.1, 0.3, 0.6] {
+        let exact = critical_entrance_level(&section, qin, g);
+        let net = Network {
+            volumes: vec![VolumeFn::Prismatic(Prismatic::new(0.0, 20.0))],
+            conduits: vec![Conduit {
+                from: End::Volume(0),
+                to: End::Head(-drop - 1.0),
+                section: section.clone(),
+                length: len,
+                n,
+                z_from: 0.0,
+                z_to: -drop,
+                flap_gate: false,
+                closed: false,
+                inlet_control: None,
+            }],
+            structures: Vec::new(),
+            faces: Vec::new(),
+        };
+        let mut s = State {
+            eta: vec![0.0],
+            q: vec![0.0],
+            face_area: Vec::new(),
+            conduit_area: Vec::new(),
+        };
+        for _ in 0..20_000 {
+            step(&net, &mut s, &[qin], 1.0, &StepOptions::default()).expect("steps");
+        }
+        assert!(
+            (s.eta[0] - exact).abs() < 1e-4 * d,
+            "Q {qin}: {} vs {exact}",
+            s.eta[0]
+        );
+    }
+}

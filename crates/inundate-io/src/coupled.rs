@@ -27,6 +27,11 @@ struct RawCoupling {
     normal_depth_q: Option<f64>,
     #[serde(default)]
     manholes: Vec<RawManhole>,
+    /// Spread each manhole's exchange over the cells under its opening, a disc of its area at
+    /// its point, each cell taking the share of the disc it holds (spec 7). Off by default:
+    /// each manhole exchanges with the one cell that holds its point.
+    #[serde(default)]
+    inlet_footprint: bool,
     /// The drainage network; absent for a surface-only model.
     network: Option<RawNetwork>,
     /// The drainage network from an EPA SWMM file instead, relative to the coupling file
@@ -252,8 +257,9 @@ pub struct CoupledModel {
     pub grid: Grid,
     /// Bed level of each cell, m.
     pub cell_bed: Vec<f64>,
-    /// Each manhole: its id and the index of its exchange link.
-    pub exchanges: Vec<(String, usize)>,
+    /// Each manhole: its id and the indices of its exchange links, one per cell it exchanges
+    /// with (one cell unless its opening is spread over several, spec 7).
+    pub exchanges: Vec<(String, Vec<usize>)>,
     /// Link indices of the open-boundary outflows: outflow points, then normal-depth edges.
     pub boundary_links: Vec<usize>,
     /// Point inflow per volume, m³/s (nodes, then cells).
@@ -512,28 +518,41 @@ pub fn parse_coupling_in(json: &str, base: &std::path::Path) -> Result<CoupledMo
                 m.id
             ));
         }
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let (i, j) = (
-            ((m.x - sf.x0) / dx).floor() as usize,
-            ((m.y - sf.y0) / dx).floor() as usize,
-        );
-        // Water enters the manhole only if there is water on the surface: the crest is never
-        // below the cell's bed (spec 7).
-        let cell = grid.cell(i, j);
-        let st = Structure {
-            from: End::Volume(node),
-            to: End::Volume(nodes + cell),
-            kind: StructureKind::Exchange {
-                crest: m.crest.max(cell_bed[cell]),
-                // Without a weir coefficient the orifice alone sets the flow (spec 7).
-                weir: m.cw.map_or(f64::INFINITY, |c| c * m.perimeter * root2g),
-                orifice: m.co * m.area * root2g,
-            },
+        // The cells it exchanges with and each one's share of its opening: the cell holding
+        // its point, or with `inlet_footprint` the cells under its opening (spec 7).
+        let shares = if raw.inlet_footprint {
+            footprint_shares(m.x, m.y, m.area, sf.x0, sf.y0, dx, grid.nx, grid.ny)
+        } else {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let (i, j) = (
+                ((m.x - sf.x0) / dx).floor() as usize,
+                ((m.y - sf.y0) / dx).floor() as usize,
+            );
+            vec![((i, j), 1.0)]
         };
-        st.validate()
-            .map_err(|e| ModelError::Unsupported(format!("manhole {}: {e}", m.id)))?;
-        exchanges.push((m.id.clone(), net.conduits.len() + net.structures.len()));
-        net.structures.push(st);
+        let mut links = Vec::new();
+        for ((i, j), share) in shares {
+            // Water enters the manhole only if there is water on the surface: the crest is
+            // never below the cell's bed (spec 7).
+            let cell = grid.cell(i, j);
+            let st = Structure {
+                from: End::Volume(node),
+                to: End::Volume(nodes + cell),
+                kind: StructureKind::Exchange {
+                    crest: m.crest.max(cell_bed[cell]),
+                    // Without a weir coefficient the orifice alone sets the flow (spec 7).
+                    weir: m
+                        .cw
+                        .map_or(f64::INFINITY, |c| c * share * m.perimeter * root2g),
+                    orifice: m.co * share * m.area * root2g,
+                },
+            };
+            st.validate()
+                .map_err(|e| ModelError::Unsupported(format!("manhole {}: {e}", m.id)))?;
+            links.push(net.conduits.len() + net.structures.len());
+            net.structures.push(st);
+        }
+        exchanges.push((m.id.clone(), links));
         // A junction read from an EPA SWMM file loses water above its rim by a flooding
         // overflow (spec 8). Joined to the surface, its water goes there instead.
         for f in &mut net.structures {
@@ -1088,8 +1107,9 @@ impl CoupledModel {
         for (j, id) in self.model.link_ids.iter().enumerate() {
             let _ = writeln!(s, "{t_text},{id},link,,,,,,,,{:.12},", state.q[j]);
         }
-        for (id, j) in &self.exchanges {
-            let _ = writeln!(s, "{t_text},{id},exchange,,,,,,,,{:.12},", state.q[*j]);
+        for (id, links) in &self.exchanges {
+            let q: f64 = links.iter().map(|&j| state.q[j]).sum();
+            let _ = writeln!(s, "{t_text},{id},exchange,,,,,,,,{q:.12},");
         }
         let (network, surface) = self.stored(state);
         for (name, v) in [
@@ -1326,6 +1346,67 @@ fn write_outputs(
         }
     }
     pending.clear();
+}
+
+/// Samples per side of the square that bounds a manhole's opening, for its cells' shares.
+const FOOTPRINT_SAMPLES: usize = 64;
+
+/// The cells under a manhole's opening, a disc of area `area` centred at `(x, y)`, and the
+/// share of the disc each holds (spec 7): the disc's bounding square is sampled at
+/// `FOOTPRINT_SAMPLES²` points, and each cell takes the fraction of the samples in the disc
+/// that fall in it. Samples outside the surface are left out, so the shares sum to 1. A disc
+/// inside one cell gives that cell alone, with share exactly 1.
+#[allow(clippy::too_many_arguments)]
+fn footprint_shares(
+    x: f64,
+    y: f64,
+    area: f64,
+    x0: f64,
+    y0: f64,
+    dx: f64,
+    nx: usize,
+    ny: usize,
+) -> Vec<((usize, usize), f64)> {
+    let r = (area / std::f64::consts::PI).sqrt();
+    let mut count: std::collections::BTreeMap<(usize, usize), usize> = Default::default();
+    let mut total = 0usize;
+    #[allow(clippy::cast_precision_loss)]
+    let n = FOOTPRINT_SAMPLES as f64;
+    for a in 0..FOOTPRINT_SAMPLES {
+        for b in 0..FOOTPRINT_SAMPLES {
+            #[allow(clippy::cast_precision_loss)]
+            let (u, v) = (
+                (a as f64 + 0.5) / n * 2.0 - 1.0,
+                (b as f64 + 0.5) / n * 2.0 - 1.0,
+            );
+            if u * u + v * v > 1.0 {
+                continue;
+            }
+            let (px, py) = (x + u * r, y + v * r);
+            let (fi, fj) = ((px - x0) / dx, (py - y0) / dx);
+            #[allow(clippy::cast_precision_loss)]
+            if fi < 0.0 || fj < 0.0 || fi >= nx as f64 || fj >= ny as f64 {
+                continue;
+            }
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let key = (fi.floor() as usize, fj.floor() as usize);
+            *count.entry(key).or_default() += 1;
+            total += 1;
+        }
+    }
+    if count.len() <= 1 || total == 0 {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let key = (
+            ((x - x0) / dx).floor() as usize,
+            ((y - y0) / dx).floor() as usize,
+        );
+        return vec![(key, 1.0)];
+    }
+    #[allow(clippy::cast_precision_loss)]
+    count
+        .into_iter()
+        .map(|(k, c)| (k, c as f64 / total as f64))
+        .collect()
 }
 
 /// Largest group of the explicit surface's network step that the direct solver takes whatever
@@ -1646,6 +1727,49 @@ mod tests {
             .and_then(|v| v.parse().ok())
             .expect("exchange row");
         assert!(q < 0.0, "exchange {q}");
+    }
+
+    /// With `inlet_footprint` the yard's manhole, whose 0.3 m opening is centred on a corner of
+    /// four 1 m cells, exchanges with all four, a quarter each (spec 7). It drains the flat
+    /// yard to the same level as the one link, balanced; the four links draw the water from
+    /// four cells, so the flows on the way differ.
+    #[test]
+    fn a_manhole_opening_spread_over_four_cells() {
+        let shares = footprint_shares(3.0, 2.0, 0.282_743, 0.0, 0.0, 1.0, 6, 4);
+        assert_eq!(shares.len(), 4, "{shares:?}");
+        for (_, s) in &shares {
+            assert!((s - 0.25).abs() < 1e-12, "{shares:?}");
+        }
+        // Inside one cell: that cell, with share exactly 1.
+        assert_eq!(
+            footprint_shares(2.5, 1.5, 0.282_743, 0.0, 0.0, 1.0, 6, 4),
+            vec![((2, 1), 1.0)]
+        );
+        let spread = YARD.replace(
+            "\"duration_s\": 900",
+            "\"duration_s\": 900, \"inlet_footprint\": true",
+        );
+        let run = |text: &str| {
+            let mut cm = parse_coupling(text).expect("parses");
+            let mut s = cm.initial_state();
+            let (csv, sum) = simulate_coupled(&mut cm, &mut s, 10.0, 0.9, &StepOptions::default())
+                .expect("runs");
+            assert!(sum.mass_error < 1e-9, "{sum:?}");
+            let q: f64 = csv
+                .lines()
+                .find(|l| l.starts_with("60,M1,exchange,"))
+                .and_then(|l| l.split(',').nth(10))
+                .and_then(|v| v.parse().ok())
+                .expect("exchange row");
+            (cm.exchanges[0].1.len(), q, accounts(&csv, "900"))
+        };
+        let (one, q1, [s1, ..]) = run(YARD);
+        let (four, q4, [s4, n4, i4, o4]) = run(&spread);
+        assert_eq!((one, four), (1, 4));
+        let imbalance = (s4 + n4) - 24.0 * 0.2 - i4 + o4;
+        assert!(imbalance.abs() < 1e-9, "imbalance {imbalance}");
+        assert!(q4 < 0.0 && q1 < 0.0, "exchange {q4} and {q1}");
+        assert!((s4 - s1).abs() < 1e-3 * s1, "surface {s4} against {s1}");
     }
 
     #[test]

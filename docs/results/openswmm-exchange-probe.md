@@ -44,6 +44,8 @@ The full table, at 10, 20, 30 and 35 minutes, is the script's output.
 
 ## Consequence for the small 1D/2D models
 
+**Corrected by `small1d2d-grid-study.md`.** With the orifice alone, Inundate's intake at M4 and M5 is not converged on 5 m cells, and it falls by half on 1.3 m cells. So part of the gap this section gives to OpenSWMM is Inundate's coarse cells over-capturing. The flat-pond readings above stand.
+
 During the storm on plane_h10, OpenSWMM's surface depth at M5's vertex is 8 to 11 cm and its intake into M5 is 0.18 to 0.31 m³/s. Its own orifice would pass 0.8 to 0.95 m³/s there. Inundate's surface at M5 is 6 to 7 cm and its intake about 0.43 m³/s, which is what the orifice passes against its surcharged M5.
 
 So Inundate fills M4 and M5 to the rim, while OpenSWMM's water stays on the street and leaves by the east edge (930 m³ in OpenSWMM). The remaining depth differences at M3 to M5 come from OpenSWMM capturing less than its specified orifice. Matching them would mean copying that behaviour, which is not the specified exchange law. Inundate keeps the orifice of spec 7.

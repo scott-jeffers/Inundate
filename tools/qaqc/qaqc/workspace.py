@@ -241,6 +241,20 @@ class Workspace:
             job["status"] = "done"
 
 
+    def import_run(self, key: str, kind: str, results: str | Path, **kw) -> str:
+        """Add results made outside the dashboard as a run of model ``key``
+        (:func:`engines.import_run`); returns the run id."""
+        model = self.model_path(key)
+        run_id = f"{time.strftime('%Y%m%d-%H%M%S')}-{_slug(kind)}-imported"
+        d = self.root / "runs" / key / run_id
+        n = 1
+        while d.exists():
+            n += 1
+            d = self.root / "runs" / key / f"{run_id}-{n}"
+        engines.import_run(kind, model, d, Path(results), settings=self.settings(key), **kw)
+        return d.name
+
+
 def spec_for(key: str, extra_args: str = "") -> engines.EngineSpec:
     """A preset engine, or Inundate with extra flags (``inundate:--swmm5 --max-segment none``)."""
     import shlex

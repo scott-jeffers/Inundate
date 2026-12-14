@@ -279,3 +279,25 @@ def test_surface_api(tmp_path):
     assert np.nanmax(np.abs(d)) == 0
     s = c.get("/api/surface/series", params={"model": key, "run": run, "face": 3}).json()
     assert len(s["times"]) == len(s["values"]) == 6
+
+
+def test_import_inundate_run(tmp_path):
+    """Results made outside the dashboard join a model's runs: an Inundate CSV becomes a run
+    of the .inp, with its summary read from the log."""
+    from qaqc.workspace import Workspace
+
+    ws = Workspace(tmp_path / "ws")
+    key = ws.add_model(DATA / "tiny.inp")
+    f = tmp_path / "r.csv"
+    f.write_text("t,element_id,element_type,h,Q\n60,J1,node,0.5,\n60,C1,link,,1.5\n120,J1,node,0.7,\n120,C1,link,,1.8\n")
+    log = tmp_path / "log.txt"
+    log.write_text(
+        "inundate: 28800 s in 2880 steps (0 Courant-limited); total |mass error| 2.0e-6 m³; inflow 40000.0 m³, outflow (outfalls and flooding) 39000.0 m³"
+    )
+    run = ws.import_run(key, "inundate", f, log=log, label="Inundate elsewhere", wall_s=12.5)
+    meta = next(m for m in ws.runs(key) if m["id"] == run)
+    assert meta["status"] == "ok" and meta["label"] == "Inundate elsewhere" and meta["wall_s"] == 12.5
+    assert meta["steps"] == 2880
+    assert ws.results(key, run).series("link", "C1", "flow").tolist() == pytest.approx([1.5, 1.8], rel=1e-6)
+    with pytest.raises(ValueError):
+        ws.import_run(key, "hec-ras", f)

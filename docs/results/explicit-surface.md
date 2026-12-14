@@ -10,6 +10,8 @@ A second pull request (branch `explicit-surface-fixes`, from main `8e2be46`) mak
 - **A dry-face limit.** A face between dry or nearly dry cells now takes its stable step from the depth its cells can reach within the sync step (current depth plus inflow), not from the current depth.
 - **The network step runs on one thread.** It is small; splitting it among threads only cost time.
 
+PR 131 (merged just before PR 132) regenerated the small models with orifice-only manholes, which put main's explicit-against-implicit test at 0.061 m RMS on plane_h20 M5, over its 0.06 m limit. With these fixes it is 0.050 m (M1 to M5: 0.008, 0.009, 0.030, 0.036, 0.050); the limit is unchanged. The accuracy tables below were measured on the weir-plus-orifice decks before PR 131.
+
 Updates over their stable step, at 10 s sync steps: 73, 451 and 1,381 (of 25.1 million on plane_h5). Mass error stays at most 2 × 10⁻⁸ m³. Worst manhole RMS difference from the 0.5 s reference at 10 s: 0.028, 0.024 and 0.025 m on plane_h20, h10 and h5, unchanged from the tables below.
 
 Re-timed in one session, same bench command, idle 4-CPU container, best of 2 (timings vary by about ±15 % between runs):

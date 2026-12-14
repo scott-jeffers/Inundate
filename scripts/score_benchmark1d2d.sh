@@ -4,6 +4,8 @@
 # status is the script's.
 #   scripts/score_benchmark1d2d.sh /path/to/benchmark1d2d [out_dir]
 # INUNDATE_FLAGS adds options to every run, e.g. INUNDATE_FLAGS=--damped-advection or "--theta 0.55".
+# COUPLE_FLAGS adds options to the 2D and coupled runs (`inundate couple`) only, e.g.
+# COUPLE_FLAGS=--explicit-surface.
 # JOBS sets how many cases run at once (default: the number of CPUs). Each case writes its own
 # log to OUT/logs/; the logs are printed in a fixed order at the end, then the gate runs.
 set -euo pipefail
@@ -55,7 +57,7 @@ job_a2a001() {  # A2A-001 (2D): four grids, scored with convergence.
     "$OUT/a2a001/A2A-001_dx0.025.csv" "$OUT/a2a001/A2A-001_dx0.0125.csv"
 }
 job_coupled() {  # id, catalog path
-  "$INUNDATE" couple "$BENCH/test_catalog/$2/inputs/coupling.json" ${INUNDATE_FLAGS:-} --out "$OUT/$1.csv"
+  "$INUNDATE" couple "$BENCH/test_catalog/$2/inputs/coupling.json" ${INUNDATE_FLAGS:-} ${COUPLE_FLAGS:-} --out "$OUT/$1.csv"
   score "$1" --results "$OUT/$1.csv"
 }
 # Track B: EXTRAN Example 1 against EPA SWMM 5.2.4. Not yet within the parity gate
@@ -69,7 +71,7 @@ job_extran() {
 # scored with convergence (docs/results/stage2a-boundaries.md).
 job_a2a010() {
   for dx in 50.0 25.0 12.5 6.25; do
-    "$INUNDATE" couple "$OUT/a2a010/A2A-010_dx$dx.json" ${INUNDATE_FLAGS:-} --out "$OUT/a2a010/A2A-010_dx$dx.csv"
+    "$INUNDATE" couple "$OUT/a2a010/A2A-010_dx$dx.json" ${INUNDATE_FLAGS:-} ${COUPLE_FLAGS:-} --out "$OUT/a2a010/A2A-010_dx$dx.csv"
   done
   score A2A-010 --results "$OUT/a2a010/A2A-010_dx6.25.csv" \
     --refinement "$OUT/a2a010/A2A-010_dx50.0.csv" "$OUT/a2a010/A2A-010_dx25.0.csv" \
@@ -84,14 +86,14 @@ job_a1f() {  # id, grids coarse to fine
   local fixed=() files=()
   [ "$id" = A1F-010 ] && fixed=(--wave-courant 0.5)
   for dx in "$@"; do
-    "$INUNDATE" couple "$OUT/a1f/${id}_dx$dx.json" "${fixed[@]}" ${INUNDATE_FLAGS:-} --out "$OUT/a1f/${id}_dx$dx.csv"
+    "$INUNDATE" couple "$OUT/a1f/${id}_dx$dx.json" "${fixed[@]}" ${INUNDATE_FLAGS:-} ${COUPLE_FLAGS:-} --out "$OUT/a1f/${id}_dx$dx.csv"
     files+=("$OUT/a1f/${id}_dx$dx.csv")
   done
   score "$id" --results "${files[-1]}" --refinement "${files[@]}"
 }
 # EA Test 4 (A2C-EA4): 80,000 cells for 5 hours, the slowest case by far. SKIP_SLOW=1 skips it.
 job_ea4() {
-  "$INUNDATE" couple "$OUT/ea4/A2C-EA4.json" ${INUNDATE_FLAGS:-} --out "$OUT/ea4/A2C-EA4.csv"
+  "$INUNDATE" couple "$OUT/ea4/A2C-EA4.json" ${INUNDATE_FLAGS:-} ${COUPLE_FLAGS:-} --out "$OUT/ea4/A2C-EA4.csv"
   score A2C-EA4 --results "$OUT/ea4/A2C-EA4.csv"
 }
 

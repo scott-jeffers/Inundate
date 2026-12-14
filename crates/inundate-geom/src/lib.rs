@@ -750,20 +750,23 @@ impl Section {
             return total / (hi - lo);
         }
         // Gauss–Legendre on each smooth piece: between the shape's knots, and above full depth.
-        let mut cuts = match self {
-            Self::Shaped(s) => s.knots(),
-            _ => vec![0.0, full],
-        };
-        cuts.retain(|&k| k > lo && k < hi);
-        let mut edges = vec![lo];
-        edges.extend(cuts);
-        edges.push(hi);
         // Adaptive, for the square-root ends of circular arcs (a segment's width at its rim).
         let tol = 1e-12 * self.area(full) * (hi - lo);
-        let total: f64 = edges
-            .windows(2)
-            .map(|w| adaptive_gauss8(&|h| self.area(h), w[0], w[1], tol, 40))
-            .sum();
+        let piece = |a: f64, b: f64| adaptive_gauss8(&|h| self.area(h), a, b, tol, 40);
+        let total: f64 = if let Self::Shaped(s) = self {
+            let mut edges = vec![lo];
+            edges.extend(s.knots().into_iter().filter(|&k| k > lo && k < hi));
+            edges.push(hi);
+            edges.windows(2).map(|w| piece(w[0], w[1])).sum()
+        } else if full > lo && full < hi {
+            // The only cut of the other sections: full depth (`lo ≥ 0`, so never the invert).
+            [(lo, full), (full, hi)]
+                .into_iter()
+                .map(|(a, b)| piece(a, b))
+                .sum()
+        } else {
+            [(lo, hi)].into_iter().map(|(a, b)| piece(a, b)).sum()
+        };
         total / (hi - lo)
     }
 

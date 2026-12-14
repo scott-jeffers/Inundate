@@ -12,9 +12,11 @@
 //! inundate bench <model.inp> --state snapshot.txt (--steps N | --for S) [--out final-state.txt] [--bottoms bottoms.txt] [options]
 //! ```
 //!
-//! A `.inp` model's steps are set by `--dt-max` (default 10 s) and the Courant limit, not by its
-//! `ROUTING_STEP` (spec 4.4). `--routing-step-cap` caps them at `ROUTING_STEP` too, as EPA SWMM
-//! caps its own, and `--swmm5` always does. `--beyond-routing-step`, the opt-in before this
+//! A `.inp` model's steps are set by step-error control (spec 4.4): the root mean square of the
+//! volumes' estimated local level errors is held to `--level-tol` (default 0.3 mm; 0 turns it
+//! off), with steps from the file's `ROUTING_STEP` (at most 10 s) up to `--dt-max` (default 30 s; 10 s with the
+//! control off) and the Courant limit. `--routing-step-cap` caps them at `ROUTING_STEP` instead,
+//! as EPA SWMM caps its own, and `--swmm5` always does. `--beyond-routing-step`, the opt-in before this
 //! became the default, is still accepted and changes nothing.
 //!
 //! `--save-at T --save-state F` stops a `.inp` run at the first report time at or after `T`
@@ -46,16 +48,20 @@
 #![forbid(unsafe_code)]
 
 use inundate_hydraulics::newton::NewtonOptions;
-use inundate_hydraulics::step::{ConduitAdvection, FaceAdvection, Momentum, StepOptions};
+use inundate_hydraulics::step::{ConduitAdvection, FaceAdvection, Momentum, State, StepOptions};
 use inundate_io::coupled::{parse_coupling_in, simulate_coupled_span};
 use inundate_io::inp::{InpModel, Span, parse_inp_in, simulate_inp, simulate_inp_span};
+use inundate_io::step_control::{self, StepControl};
 use inundate_io::{
     DEFAULT_MAX_SEGMENT_M, parse_network_with, read_state, results_csv, simulate, write_state,
 };
 use std::process::ExitCode;
 
+/// Default longest step, s (spec 4.4), outside the step-error control.
+const DT_MAX: f64 = 10.0;
+
 const USAGE: &str = "usage: inundate run <network.json | model.inp> [--duration S] \
-[--dt-max S] [--courant C] [--local-inertial] [--damped-advection] [--end-area-advection] [--partial-damping] [--mean-areas] [--entrance] [--wave-courant C] [--theta T] [--threads N] [--max-segment M|none] [--swmm5] [--routing-step-cap] [--out results.csv]\n       inundate couple <coupling.json> \
+[--dt-max S] [--courant C] [--local-inertial] [--damped-advection] [--end-area-advection] [--partial-damping] [--mean-areas] [--entrance] [--wave-courant C] [--theta T] [--threads N] [--max-segment M|none] [--swmm5] [--routing-step-cap] [--level-tol M] [--out results.csv]\n       inundate couple <coupling.json> \
 [--dt-max S] [--courant C] [--local-inertial] [--damped-advection] [--end-area-advection] [--mean-areas] [--entrance] [--wave-courant C] [--theta T] [--threads N] [--out results.csv]\n       inundate couple <coupling.json> --save-at T --save-state snapshot.txt [options]\n       inundate couple <coupling.json> --state snapshot.txt [--for S | --steps N] [--final-state final.txt] [--out results.csv] [options]\n       inundate run <model.inp> --save-at T --save-state snapshot.txt [options]\n       inundate bench <model.inp> --state snapshot.txt (--steps N | --for S) [--out final-state.txt] [--bottoms bottoms.txt] [options]";
 
 struct Args {
@@ -68,7 +74,11 @@ struct Args {
     span_s: Option<f64>,
     network: String,
     duration: Option<f64>,
-    dt_max: f64,
+    /// `--dt-max`, if given: 10 s by default, 30 s for a `.inp` model under step-error control.
+    dt_max: Option<f64>,
+    /// `--level-tol`: the step-error control's tolerance for a `.inp` model, m (spec 4.4); 0
+    /// turns the control off.
+    level_tol: Option<f64>,
     /// A `.inp` model's steps may exceed its `ROUTING_STEP` (spec 4.4).
     routing_step_cap: bool,
     courant: f64,
@@ -109,7 +119,8 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
         span_s: None,
         network,
         duration: None,
-        dt_max: 10.0,
+        dt_max: None,
+        level_tol: None,
         routing_step_cap: false,
         courant: 0.9,
         local_inertial: false,
@@ -135,7 +146,8 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
     while let Some(flag) = it.next() {
         match flag.as_str() {
             "--duration" => a.duration = Some(num(it.next(), "--duration")?),
-            "--dt-max" => a.dt_max = num(it.next(), "--dt-max")?,
+            "--dt-max" => a.dt_max = Some(num(it.next(), "--dt-max")?),
+            "--level-tol" => a.level_tol = Some(num(it.next(), "--level-tol")?),
             "--beyond-routing-step" => {} // the default since spec 4.4's change; kept for scripts
             "--routing-step-cap" => a.routing_step_cap = true,
             "--courant" => a.courant = num(it.next(), "--courant")?,
@@ -261,9 +273,15 @@ fn couple(a: &Args) -> Result<(), String> {
         save_at: a.save_at,
     };
     let clock = std::time::Instant::now();
-    let (csv, sum, t) =
-        simulate_coupled_span(&mut cm, &mut state, a.dt_max, a.courant, &options(a), &span)
-            .map_err(|e| e.to_string())?;
+    let (csv, sum, t) = simulate_coupled_span(
+        &mut cm,
+        &mut state,
+        a.dt_max.unwrap_or(DT_MAX),
+        a.courant,
+        &options(a),
+        &span,
+    )
+    .map_err(|e| e.to_string())?;
     let secs = clock.elapsed().as_secs_f64();
     let (network, surface) = cm.stored(&state);
     eprintln!(
@@ -358,11 +376,23 @@ fn run_inp(a: &Args) -> Result<(), String> {
     // `--dt-max` and the Courant limit set a `.inp` model's step; its ROUTING_STEP caps it only
     // when asked, and always in the SWMM 5 compatibility mode, which runs EPA SWMM's own
     // routing step (spec 4.4, 8).
+    // In Inundate's own mode the step-error control sets the step within those bounds, no
+    // shorter than the file's ROUTING_STEP or 10 s, whichever is less (spec 4.4).
+    let level_tol = a.level_tol.unwrap_or(step_control::LEVEL_TOL);
+    let controlled = !(a.routing_step_cap || a.swmm5) && level_tol > 0.0;
     let dt_max = if a.routing_step_cap || a.swmm5 {
-        a.dt_max.min(im.routing_step_s)
+        a.dt_max.unwrap_or(DT_MAX).min(im.routing_step_s)
+    } else if controlled {
+        a.dt_max.unwrap_or(step_control::CONTROLLED_DT_MAX)
     } else {
-        a.dt_max
+        a.dt_max.unwrap_or(DT_MAX)
     };
+    if controlled {
+        im.step_control = Some(StepControl {
+            level_tol,
+            min_step: im.routing_step_s.min(DT_MAX).min(dt_max),
+        });
+    }
     if a.bench {
         return bench_inp(a, &mut im, dt_max);
     }
@@ -377,7 +407,7 @@ fn run_inp(a: &Args) -> Result<(), String> {
         };
         let (_, sum, t) = simulate_inp_span(&mut im, &mut state, dt_max, a.courant, &span)
             .map_err(|e| e.to_string())?;
-        std::fs::write(path, write_state(t, &state)).map_err(|e| format!("{path}: {e}"))?;
+        std::fs::write(path, inp_snapshot(&im, t, &state)).map_err(|e| format!("{path}: {e}"))?;
         eprintln!(
             "inundate: state at t = {t} s ({} steps) written to {path}",
             sum.steps
@@ -391,6 +421,13 @@ fn run_inp(a: &Args) -> Result<(), String> {
 inflow {:.6} m³, outflow (outfalls and flooding) {:.6} m³",
         im.duration_s, sum.steps, sum.courant_limited, sum.mass_error, sum.inflow, sum.outflow
     );
+    if im.step_control.is_some() {
+        eprintln!(
+            "inundate: step-error control: {} steps shortened by the error estimate, {} to land \
+on a pump switch",
+            sum.error_limited, sum.event_limited
+        );
+    }
     let w = sum.work;
     eprintln!(
         "inundate work: {} solves, {} outer, {} linear solves, {} cg iterations",
@@ -412,6 +449,9 @@ fn bench_inp(a: &Args, im: &mut InpModel, dt_max: f64) -> Result<(), String> {
     }
     let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
     let (t0, mut state) = read_state(&text)?;
+    if im.step_control.is_some() {
+        im.step_memory = step_control::read_memory(&text).map_err(|e| format!("{path}: {e}"))?;
+    }
     let fresh = im.model.initial_state();
     if state.eta.len() != fresh.eta.len() || state.q.len() != fresh.q.len() {
         return Err(format!("{path}: the state does not fit this model"));
@@ -456,9 +496,19 @@ fn bench_inp(a: &Args, im: &mut InpModel, dt_max: f64) -> Result<(), String> {
     );
     eprintln!("inundate bench work by cause: {}", w.breakdown());
     if let Some(p) = &a.out {
-        std::fs::write(p, write_state(t, &state)).map_err(|e| format!("{p}: {e}"))?;
+        std::fs::write(p, inp_snapshot(im, t, &state)).map_err(|e| format!("{p}: {e}"))?;
     }
     Ok(())
+}
+
+/// A `.inp` run's snapshot: its state and, under step-error control, the control's memory, so
+/// that a run resumed from it takes the same steps.
+fn inp_snapshot(im: &InpModel, t: f64, state: &State) -> String {
+    let mut s = write_state(t, state);
+    if let Some(m) = &im.step_memory {
+        s.push_str(&step_control::write_memory(m));
+    }
+    s
 }
 
 fn run(a: &Args) -> Result<(), String> {
@@ -488,8 +538,15 @@ fn run(a: &Args) -> Result<(), String> {
         .ok_or("no duration in the file; pass --duration")?;
     let opts = options(a);
     let mut state = model.initial_state();
-    let sum = simulate(&mut model, &mut state, duration, a.dt_max, a.courant, &opts)
-        .map_err(|e| e.to_string())?;
+    let sum = simulate(
+        &mut model,
+        &mut state,
+        duration,
+        a.dt_max.unwrap_or(DT_MAX),
+        a.courant,
+        &opts,
+    )
+    .map_err(|e| e.to_string())?;
     eprintln!(
         "inundate: {} s in {} steps ({} Courant-limited); total |mass error| {:.3e} m³; \
 last-step level change {:.3e} m",

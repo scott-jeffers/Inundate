@@ -14,6 +14,7 @@ pub mod hydrology;
 pub mod inp;
 pub use inundate_hydrology::mathexpr;
 pub mod raster;
+pub mod step_control;
 
 use inundate_geom::{AreaCurve, Prismatic, Section, StorageVolume, VolumeFn};
 use inundate_hydraulics::culvert::InletControl;

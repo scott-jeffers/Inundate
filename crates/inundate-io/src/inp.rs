@@ -28,6 +28,7 @@ use inundate_hydraulics::step::{
 use std::collections::HashMap;
 
 use crate::controls::{ConduitFacts, Context as ControlContext, Controls};
+use crate::step_control::{StepControl, StepMemory, next_step, pump_event_step, step_error};
 use std::fmt::Write as _;
 
 pub(crate) const FT: f64 = 0.3048;
@@ -104,6 +105,11 @@ pub struct InpModel {
     pub controls: Controls,
     /// The runoff model's record, for a file with subcatchments (spec 8, hydrology).
     pub runoff: Option<crate::hydrology::RunoffReport>,
+    /// Step-error control (spec 4.4): off when read; the CLI turns it on.
+    pub step_control: Option<StepControl>,
+    /// What the step-error control carries between steps, and between a snapshot and its
+    /// resumed run.
+    pub step_memory: Option<StepMemory>,
 }
 
 fn clock_seconds(s: &str) -> Option<f64> {
@@ -1694,6 +1700,8 @@ conduits in the file, {} segments; --max-segment none keeps one link per conduit
         notes,
         controls,
         runoff,
+        step_control: None,
+        step_memory: None,
     })
 }
 
@@ -2061,6 +2069,10 @@ pub struct InpSummary {
     pub steps: usize,
     /// Steps shortened by the Courant limit.
     pub courant_limited: usize,
+    /// Steps shortened by the step-error control's estimate (spec 4.4).
+    pub error_limited: usize,
+    /// Steps shortened to land on a pump switch (spec 4.4).
+    pub event_limited: usize,
     /// Sum of absolute step mass errors, m³.
     pub mass_error: f64,
     /// Total external inflow, m³.
@@ -2120,6 +2132,8 @@ pub fn simulate_inp_span(
     let mut sum = InpSummary {
         steps: 0,
         courant_limited: 0,
+        error_limited: 0,
+        event_limited: 0,
         mass_error: 0.0,
         inflow: 0.0,
         outflow: 0.0,
@@ -2140,6 +2154,32 @@ pub fn simulate_inp_span(
         if limit < dt_max {
             sum.courant_limited += 1;
         }
+        // Step-error control (spec 4.4): the estimate's step, then a pump switch to land on.
+        // Without a step behind it, a run takes the control's shortest step.
+        let mut cap = cap;
+        if let Some(control) = im.step_control {
+            let (allowed, event) = match &im.step_memory {
+                Some(m) => (
+                    m.next,
+                    pump_event_step(
+                        &im.model.net,
+                        &im.model.pump_switches,
+                        state,
+                        m,
+                        control.min_step,
+                    ),
+                ),
+                None => (control.min_step, f64::INFINITY),
+            };
+            if allowed < cap {
+                cap = allowed;
+                sum.error_limited += 1;
+            }
+            if event < cap {
+                cap = event;
+                sum.event_limited += 1;
+            }
+        }
         // Steps end at each report time, and at each rule time when RULE_STEP is set.
         let stop = im.controls.next_rule_after(t).map_or(next, |r| r.min(next));
         let left = stop - t;
@@ -2149,6 +2189,7 @@ pub fn simulate_inp_span(
         let sources = im.model.sources_over(t, t + dt);
         let now = im.model.sources_over(t, t);
         im.controls.apply(&mut im.model, state, t, dt, &now);
+        let start = im.step_control.is_some().then(|| state.eta.clone());
         let r = step(&im.model.net, state, &sources, dt, &opts).map_err(|e| {
             ModelError::Unsupported(format!("step from t = {t} s, dt = {dt} s failed: {e}"))
         })?;
@@ -2157,6 +2198,33 @@ pub fn simulate_inp_span(
         sum.inflow += dt * sources.iter().sum::<f64>();
         sum.outflow += r.boundary_outflow;
         sum.work.add_work(&r.work);
+        if let (Some(control), Some(start)) = (im.step_control, start) {
+            let next = im
+                .step_memory
+                .as_ref()
+                .map_or(next_step(&control, dt, None), |m| {
+                    let mut skip = vec![false; start.len()];
+                    for &i in m.limited.iter().chain(&r.limited_volumes) {
+                        skip[i] = true;
+                    }
+                    let err = step_error(
+                        &im.model.net.volumes,
+                        &m.before,
+                        &start,
+                        &state.eta,
+                        m.dt,
+                        dt,
+                        &skip,
+                    );
+                    next_step(&control, dt, err)
+                });
+            im.step_memory = Some(StepMemory {
+                before: start,
+                dt,
+                limited: r.limited_volumes.clone(),
+                next,
+            });
+        }
         t += dt;
         if t >= next - 1e-9 {
             t = next;
@@ -2291,6 +2359,86 @@ J1 0 0
         };
         let (_, _, t4) = simulate_inp_span(&mut fourth, &mut s4, 20.0, 0.9, &until).expect("runs");
         assert!((t4 - 1_234.5).abs() < 1e-9, "ends at 1234.5 s, not {t4}");
+    }
+
+    /// Under step-error control (spec 4.4) a run saved at a report time and resumed from the
+    /// snapshot, which carries the control's memory, ends bit for bit where the uninterrupted
+    /// run ends.
+    #[test]
+    fn a_controlled_run_resumes_exactly() {
+        let run = || {
+            let mut im = parse_inp(TWO_PIPES, None).expect("parses");
+            im.step_control = Some(crate::step_control::StepControl {
+                level_tol: crate::step_control::LEVEL_TOL,
+                min_step: im.routing_step_s,
+            });
+            im
+        };
+        let mut whole = run();
+        let mut s_whole = whole.model.initial_state();
+        simulate_inp(&mut whole, &mut s_whole, 60.0, 0.9).expect("runs");
+
+        let mut first = run();
+        let mut s = first.model.initial_state();
+        let save = Span {
+            save_at: Some(2_000.0),
+            ..Span::default()
+        };
+        let (_, _, t) = simulate_inp_span(&mut first, &mut s, 60.0, 0.9, &save).expect("runs");
+        let mut text = crate::write_state(t, &s);
+        text.push_str(&crate::step_control::write_memory(
+            first.step_memory.as_ref().expect("memory"),
+        ));
+        let (t, mut s) = crate::read_state(&text).expect("round trip");
+        let mut second = run();
+        second.step_memory = crate::step_control::read_memory(&text).expect("reads");
+        let resume = Span {
+            start: t,
+            ..Span::default()
+        };
+        simulate_inp_span(&mut second, &mut s, 60.0, 0.9, &resume).expect("runs");
+        let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits(&s.eta), bits(&s_whole.eta));
+        assert_eq!(bits(&s.q), bits(&s_whole.q));
+    }
+
+    /// Spec 4.4: the estimate shortens steps, and a tighter tolerance takes more steps and
+    /// lands closer to a 1 s run. On the two-pipe deck, a quarter of the tolerance halves the
+    /// largest depth error at the report times (0.0152 to 0.0077 ft; the file's fixed 20 s
+    /// steps: 360 steps, 0.0088 ft), as a first-order scheme's error, `∝ √tol`, should.
+    #[test]
+    fn the_control_follows_the_levels() {
+        let depths = |csv: &str| -> Vec<f64> {
+            csv.lines()
+                .filter(|l| l.contains(",node,"))
+                .map(|l| l.split(',').nth(3).expect("h").parse().expect("number"))
+                .collect()
+        };
+        let mut fine = parse_inp(TWO_PIPES, None).expect("parses");
+        let mut s_fine = fine.model.initial_state();
+        let (reference, _) = simulate_inp(&mut fine, &mut s_fine, 1.0, 0.9).expect("runs");
+        let reference = depths(&reference);
+        let controlled = |tol: f64| {
+            let mut im = parse_inp(TWO_PIPES, None).expect("parses");
+            im.step_control = Some(crate::step_control::StepControl {
+                level_tol: tol,
+                min_step: 1.0,
+            });
+            let mut s = im.model.initial_state();
+            simulate_inp(&mut im, &mut s, 600.0, 0.9).expect("runs")
+        };
+        let err = |csv: &str| {
+            depths(csv)
+                .iter()
+                .zip(&reference)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0, f64::max)
+        };
+        let (csv_a, sum_a) = controlled(crate::step_control::LEVEL_TOL);
+        let (csv_b, sum_b) = controlled(crate::step_control::LEVEL_TOL / 4.0);
+        assert!(sum_a.error_limited > 0 && sum_b.error_limited > 0);
+        assert!(sum_a.steps < sum_b.steps);
+        assert!(err(&csv_b) < err(&csv_a));
     }
 
     #[test]

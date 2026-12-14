@@ -346,22 +346,39 @@ impl ExplicitSurface {
             *guard = None; // its threads end first
             *guard = Some(Box::new(Plan::new(&self.geo, threads)));
         }
-        let plan = guard.as_deref().expect("a plan");
+        let plan = guard.as_deref_mut().expect("a plan");
         let sh = &*plan.sh;
+        // What the last advance left is kept where the network step and the driver did not
+        // change it: a cell's volume (not recomputed from its level), and a face's flow,
+        // advected velocity and stable step from its last update. Only the cells whose level
+        // moved, and the faces at them or whose flow changed, start afresh.
+        let primed = plan.primed;
         for (c, &e) in eta.iter().enumerate() {
-            sh.eta.set(c, e);
-            sh.vol.set(c, geo.cells[c].volume(e));
+            let moved = !primed || sh.eta.get(c).to_bits() != e.to_bits();
+            plan.moved[c] = moved;
+            if moved {
+                sh.eta.set(c, e);
+                sh.vol.set(c, geo.cells[c].volume(e));
+            }
             sh.src.set(c, sources[c]);
             sh.factor.set(c, 1.0);
             sh.unmet.set(c, 0.0);
         }
+        let moved = &plan.moved;
+        let at_moved = |s: Side| matches!(s, Side::Cell(c) if moved[c]);
         for (k, &x) in q.iter().enumerate() {
-            sh.q.set(k, x);
-            sh.face_dt.set(k, f64::INFINITY);
             sh.inflow.set(k, 0.0);
             sh.outflow.set(k, 0.0);
-            // What advection reads of each face: its flow and its velocity at the start.
             let f = &geo.faces[k];
+            if primed
+                && sh.q.get(k).to_bits() == x.to_bits()
+                && ![f.from, f.to, f.ends.0, f.ends.1].into_iter().any(at_moved)
+            {
+                continue;
+            }
+            sh.q.set(k, x);
+            sh.face_dt.set(k, f64::INFINITY);
+            // What advection reads of the face: its flow and its velocity at the start.
             let lev = |s: Side| match s {
                 Side::Cell(c) => eta[c],
                 Side::Head(h) => h,
@@ -370,6 +387,8 @@ impl ExplicitSurface {
             sh.qs.set(k, x);
             sh.us.set(k, advecting_velocity(x, a, w));
         }
+        plan.primed = true;
+        let plan = &*plan;
         let job = Job { dt, g, opts: *opts };
         sh.post(Some(job), &plan.workers);
         let mut reports = vec![ExplicitReport::default(); threads];
@@ -568,11 +587,11 @@ impl Geo {
         };
         let mut t = 0.0;
         while t < dt * (1.0 - 1e-12) {
-            // Face limits: from the current state in the first cycle, and for faces that
-            // were dry; otherwise each face's limit from its last update.
+            // Face limits: each face's limit from its last update; from the current state
+            // for faces that were dry, and for those `advance` started afresh.
             for &r in b.faces {
                 let k = r.k as usize;
-                if !r.primary() || (t > 0.0 && face_dt.get(k).is_finite()) {
+                if !r.primary() || face_dt.get(k).is_finite() {
                     continue;
                 }
                 let f = &self.faces[k];
@@ -1035,6 +1054,11 @@ struct Plan {
     edges: Arc<Vec<Vec<usize>>>,
     sh: Arc<Shared>,
     workers: Vec<std::thread::JoinHandle<()>>,
+    /// Whether `sh` holds the state an earlier advance left (Section 2 of the design: what
+    /// is kept between sync steps).
+    primed: bool,
+    /// Scratch: the cells whose level differs from the one the last advance left.
+    moved: Vec<bool>,
 }
 
 impl Plan {
@@ -1146,6 +1170,8 @@ impl Plan {
             edges,
             sh,
             workers,
+            primed: false,
+            moved: vec![false; nc],
         }
     }
 }

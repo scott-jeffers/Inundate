@@ -2,6 +2,29 @@
 
 **The explicit surface (`inundate couple --explicit-surface`, spec 4.5, design `docs/design/explicit-surface.md`) runs the three small MeshKit models in 0.15, 0.69 and 3.11 s on one thread, against 0.80, 5.40 and 27.87 s for the implicit surface and 0.14, 0.58 and 3.77 s for OpenSWMM 6 on one thread. So on one thread it is 5 to 9 times faster than the implicit surface, level with OpenSWMM on the two smaller models (1.07 and 1.20 times its time) and faster on the largest (0.82 times). Its manhole depths are as close to the implicit surface at 0.5 s steps as the implicit surface's own default run: worst root-mean-square difference 0.028, 0.024 and 0.025 m, against 0.035, 0.025 and 0.024 m. The explicit surface does not use threads yet, so against OpenSWMM on four threads it is 1.1 to 1.9 times slower.** The implicit surface stays the default and its results are unchanged (byte-identical output on plane_h20 and plane_h10).
 
+## Update 8: the surface keeps its state between sync steps (2026-12-14)
+
+The explicit surface recomputed every cell's volume from its level, and every face's stable step and advected velocity from the current state, at the start of every sync step. On these models most faces step once per sync step, so that cost as much as the stepping. Now a cell keeps its volume, and a face its flow, advected velocity and stable step, from the end of the last surface step, unless the network step changed them (design Section 3). This changes results slightly (the method changed, not just its cost):
+
+| model | worst manhole RMS vs implicit at 0.5 s, before → after (m) | largest manhole depth change at a report time (m) |
+| :--- | ---: | ---: |
+| plane_h20 | 0.024 → 0.025 | 0.020 |
+| plane_h10 | 0.032 → 0.029 | 0.091 |
+| plane_h5 | 0.024 → 0.024 | not compared |
+
+Manhole peaks move by at most 0.001 m. Benchmark1D2D under `--explicit-surface` still scores 13 of 13. plane_h5 output is byte-identical at 1, 2 and 4 threads.
+
+Callgrind on plane_h10 (explicit, 1 thread): 6.62e9 → 6.25e9 instructions (−5.6 %). Wall time on plane_h5, 1 thread, the two builds alternated five times: best 5.93 → 4.99 s (this VM is noisy; the instruction count is the firm figure). Same-session bench against OpenSWMM 6 (best of 3; this session's machine ran OpenSWMM about 25 % slower than this morning's):
+
+| model | threads | OpenSWMM 6 (s) | explicit (s) | explicit / OpenSWMM |
+| :--- | ---: | ---: | ---: | ---: |
+| plane_h20 | 1 | 0.23 | 0.19 | 0.84 |
+| plane_h20 | 4 | 0.18 | 0.19 | 1.08 |
+| plane_h10 | 1 | 0.75 | 0.90 | 1.20 |
+| plane_h10 | 4 | 0.56 | 0.71 | 1.26 |
+| plane_h5 | 1 | 5.09 | 5.81 | 1.14 |
+| plane_h5 | 4 | 2.76 | 3.44 | 1.25 |
+
 ## Update 7: a leaner surface step after advection (2026-12-14)
 
 A profile of plane_h10 (explicit, 1 thread) shows why the surface's planning matters: the sync step (5.7 s) is shorter than eight times the smallest stable step (about 1.9 s), so most faces step once per sync, and each cycle's planning (face limits, tiers) costs about as much as the stepping. Two changes, with no change in the method:
@@ -219,7 +242,7 @@ python3 scripts/small1d2d/compare.py ref05.csv implicit.csv explicit.csv --opens
 
 ## Next
 
-1. Win back the cost of advection (Update 5): profile the advection term and the end-of-step updates.
+1. Surface step: bounds checks on shared arrays are about a seventh of the surface's instructions (Update 7's profile); the per-cycle planning still scans every face and cell.
 2. The network step (with its islands) is the largest serial part; PR 140 cut it by 31 %.
 3. A faster results writer: Update 6 formats the fixed text once; the depths and velocities (`{:.12}`, which falls back to the slow exact algorithm for many values) remain.
 4. A1F-010 (dry-bed dam break): the front is 58.8 m behind; the implicit surface fails it too.

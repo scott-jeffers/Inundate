@@ -341,6 +341,8 @@ pub struct Hinges {
     cum_pz: Arc<[f64]>,
     cum_q: Arc<[f64]>,
     cum_qz: Arc<[f64]>,
+    /// Every value and slope is this times the tabulated one (see [`Hinges::scaled`]).
+    scale: f64,
 }
 
 impl Hinges {
@@ -400,6 +402,21 @@ impl Hinges {
             cum_pz: cum_pz.into(),
             cum_q: cum_q.into(),
             cum_qz: cum_qz.into(),
+            scale: 1.0,
+        }
+    }
+
+    /// The same function times `scale > 0`, sharing the tables: a rating built once can
+    /// serve every step's `Δt · Q(η)`.
+    #[must_use]
+    pub fn scaled(&self, scale: f64) -> Self {
+        assert!(
+            scale.is_finite() && scale > 0.0,
+            "invalid hinge scale {scale}"
+        );
+        Self {
+            scale: self.scale * scale,
+            ..self.clone()
         }
     }
 
@@ -418,26 +435,26 @@ impl Hinges {
     #[must_use]
     pub fn p(&self, eta: f64) -> f64 {
         let k = self.count(eta);
-        (self.cum_p[k] * eta - self.cum_pz[k]).max(0.0)
+        self.scale * (self.cum_p[k] * eta - self.cum_pz[k]).max(0.0)
     }
 
     /// `Q(η)`, the falling hinges.
     #[must_use]
     pub fn q(&self, eta: f64) -> f64 {
         let k = self.count(eta);
-        (self.cum_q[k] * eta - self.cum_qz[k]).max(0.0)
+        self.scale * (self.cum_q[k] * eta - self.cum_qz[k]).max(0.0)
     }
 
     /// `P'(η)`, right derivative.
     #[must_use]
     pub fn p_slope(&self, eta: f64) -> f64 {
-        self.cum_p[self.count(eta)]
+        self.scale * self.cum_p[self.count(eta)]
     }
 
     /// `Q'(η)`, right derivative.
     #[must_use]
     pub fn q_slope(&self, eta: f64) -> f64 {
-        self.cum_q[self.count(eta)]
+        self.scale * self.cum_q[self.count(eta)]
     }
 
     /// `V(η)`, evaluated on its segment.
@@ -445,7 +462,7 @@ impl Hinges {
     pub fn volume(&self, eta: f64) -> f64 {
         match self.count(eta) {
             0 => 0.0,
-            k => self.v[k - 1] + self.s[k - 1] * (eta - self.z[k - 1]),
+            k => self.scale * (self.v[k - 1] + self.s[k - 1] * (eta - self.z[k - 1])),
         }
     }
 
@@ -454,7 +471,7 @@ impl Hinges {
     pub fn slope(&self, eta: f64) -> f64 {
         match self.count(eta) {
             0 => 0.0,
-            k => self.s[k - 1],
+            k => self.scale * self.s[k - 1],
         }
     }
 

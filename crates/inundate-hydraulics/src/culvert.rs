@@ -117,6 +117,20 @@ pub struct InletControl {
     /// `(depth above the inlet invert, flow)`, depth increasing from 0 and flow
     /// non-decreasing; linear between points, and the last segment continued above.
     pub table: Vec<(f64, f64)>,
+    /// [`InletControl::hinges`] at scale 1, with the inlet it was built for: built on first
+    /// use and kept, so each step only scales it.
+    unit: UnitHinges,
+}
+
+/// A computed-once value that depends only on the rest of the rating, so it takes no part in
+/// equality.
+#[derive(Debug, Clone, Default)]
+struct UnitHinges(std::sync::OnceLock<(f64, inundate_geom::Hinges)>);
+
+impl PartialEq for UnitHinges {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
 }
 
 impl InletControl {
@@ -182,7 +196,11 @@ impl InletControl {
             }
             table.push((h * FT, q));
         }
-        Ok(Some(Self { code, table }))
+        Ok(Some(Self {
+            code,
+            table,
+            unit: UnitHinges::default(),
+        }))
     }
 
     /// `Q_ic` at inlet depth `d` (m) and its slope: zero for `d ≤ 0`, linear between the
@@ -199,16 +217,27 @@ impl InletControl {
         (q0 + s * (d - x0), s)
     }
 
-    /// `scale · Q_ic(η − inlet)` as hinges in `η`, for the inlet's volume function.
+    /// `scale · Q_ic(η − inlet)` as hinges in `η`, for the inlet's volume function: the
+    /// rating's hinges at scale 1, built once for the inlet, times `scale > 0`.
     #[must_use]
     pub fn hinges(&self, inlet: f64, scale: f64) -> inundate_geom::Hinges {
+        let (at, unit) = self.unit.0.get_or_init(|| (inlet, self.unit_hinges(inlet)));
+        if at.to_bits() == inlet.to_bits() {
+            unit.scaled(scale)
+        } else {
+            self.unit_hinges(inlet).scaled(scale)
+        }
+    }
+
+    /// `Q_ic(η − inlet)` as hinges in `η`.
+    fn unit_hinges(&self, inlet: f64) -> inundate_geom::Hinges {
         let mut segs: Vec<(f64, f64)> = self
             .table
             .windows(2)
             .map(|w| {
                 (
                     inlet + w[0].0,
-                    scale * ((w[1].1 - w[0].1) / (w[1].0 - w[0].0)).max(0.0),
+                    ((w[1].1 - w[0].1) / (w[1].0 - w[0].0)).max(0.0),
                 )
             })
             .collect();

@@ -1014,7 +1014,35 @@ impl CoupledModel {
     /// surface), and the four volume accounts (`V`).
     #[must_use]
     pub fn rows(&self, state: &State, t: f64, sum: &CoupledSummary) -> String {
-        let mut s = String::new();
+        self.labelled_rows(state, t, sum, &self.cell_labels())
+    }
+
+    /// The fixed text of each cell's result row, by cell: what comes before its depth
+    /// (`c{c},cell,{x},{y},`) and after its velocities (`,0,{z},,`). Formatting these once
+    /// instead of at every output time saves most of the float formatting of a fast run.
+    fn cell_labels(&self) -> Vec<(String, String)> {
+        let mut labels = vec![(String::new(), String::new()); self.grid.cells()];
+        for jj in 0..self.grid.ny {
+            for ii in 0..self.grid.nx {
+                let c = self.grid.cell(ii, jj);
+                let (x, y) = self.grid.centre(ii, jj);
+                let z = self.cell_bed[c];
+                labels[c] = (format!("c{c},cell,{x},{y},"), format!(",0,{z:.12},,"));
+            }
+        }
+        labels
+    }
+
+    /// [`Self::rows`], with the cells' fixed text from [`Self::cell_labels`].
+    fn labelled_rows(
+        &self,
+        state: &State,
+        t: f64,
+        sum: &CoupledSummary,
+        labels: &[(String, String)],
+    ) -> String {
+        let mut s = String::with_capacity(96 * labels.len());
+        let t_text = t.to_string();
         let net = &self.model.net;
         // Cell velocities: the mean of the face velocities on each axis (Bates face areas).
         let nl0 = net.conduits.len() + net.structures.len();
@@ -1041,7 +1069,6 @@ impl CoupledModel {
         for jj in 0..self.grid.ny {
             for ii in 0..self.grid.nx {
                 let c = self.grid.cell(ii, jj);
-                let (x, y) = self.grid.centre(ii, jj);
                 let z = self.cell_bed[c];
                 let h = (state.eta[self.nodes + c] - z).max(0.0);
                 let [us, un, vs, vn] = acc[c];
@@ -1050,21 +1077,19 @@ impl CoupledModel {
                 } else {
                     (0.0, 0.0)
                 };
-                let _ = writeln!(
-                    s,
-                    "{t},c{c},cell,{x},{y},{h:.12},{u:.12},{v:.12},0,{z:.12},,"
-                );
+                let (head, tail) = &labels[c];
+                let _ = writeln!(s, "{t_text},{head}{h:.12},{u:.12},{v:.12}{tail}");
             }
         }
         for (i, id) in self.model.node_ids.iter().enumerate() {
             let h = (state.eta[i] - self.model.node_inverts[i]).max(0.0);
-            let _ = writeln!(s, "{t},{id},node,,,{h:.12},,,,,,");
+            let _ = writeln!(s, "{t_text},{id},node,,,{h:.12},,,,,,");
         }
         for (j, id) in self.model.link_ids.iter().enumerate() {
-            let _ = writeln!(s, "{t},{id},link,,,,,,,,{:.12},", state.q[j]);
+            let _ = writeln!(s, "{t_text},{id},link,,,,,,,,{:.12},", state.q[j]);
         }
         for (id, j) in &self.exchanges {
-            let _ = writeln!(s, "{t},{id},exchange,,,,,,,,{:.12},", state.q[*j]);
+            let _ = writeln!(s, "{t_text},{id},exchange,,,,,,,,{:.12},", state.q[*j]);
         }
         let (network, surface) = self.stored(state);
         for (name, v) in [
@@ -1073,7 +1098,7 @@ impl CoupledModel {
             ("inflow", sum.inflow),
             ("outflow", sum.outflow),
         ] {
-            let _ = writeln!(s, "{t},{name},account,,,,,,,,,{v:.12}");
+            let _ = writeln!(s, "{t_text},{name},account,,,,,,,,,{v:.12}");
         }
         s
     }
@@ -1160,8 +1185,9 @@ pub fn simulate_coupled_span(
     } else {
         COUPLED_HEADER
     });
+    let labels = cm.cell_labels();
     if !surface_only && span.start == 0.0 {
-        csv.push_str(&cm.rows(state, 0.0, &sum));
+        csv.push_str(&cm.labelled_rows(state, 0.0, &sum, &labels));
     }
     let mut t = span.start;
     let threads = opts.newton.threads.max(1);
@@ -1238,7 +1264,7 @@ pub fn simulate_coupled_span(
             t = next_out;
             pending.push((state.clone(), t, sum.clone()));
             if pending.len() >= 4 * threads {
-                write_outputs(cm, &mut pending, &mut csv, threads);
+                write_outputs(cm, &labels, &mut pending, &mut csv, threads);
             }
             k_out += 1;
             if span.save_at.is_some_and(|s| t >= s - 1e-9)
@@ -1248,7 +1274,7 @@ pub fn simulate_coupled_span(
             }
         }
     }
-    write_outputs(cm, &mut pending, &mut csv, threads);
+    write_outputs(cm, &labels, &mut pending, &mut csv, threads);
     Ok((csv, sum, t))
 }
 
@@ -1257,6 +1283,7 @@ pub fn simulate_coupled_span(
 /// among the threads; the text is the same either way.
 fn write_outputs(
     cm: &CoupledModel,
+    labels: &[(String, String)],
     pending: &mut Vec<(State, f64, CoupledSummary)>,
     csv: &mut String,
     threads: usize,
@@ -1266,7 +1293,7 @@ fn write_outputs(
         if surface_only && cm.grid.ny == 1 {
             return cm.strip_rows(state, *t);
         }
-        let rows = cm.rows(state, *t, sum);
+        let rows = cm.labelled_rows(state, *t, sum, labels);
         if !surface_only {
             return rows;
         }

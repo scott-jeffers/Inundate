@@ -2,6 +2,10 @@
 
 **The explicit surface (`inundate couple --explicit-surface`, spec 4.5, design `docs/design/explicit-surface.md`) runs the three small MeshKit models in 0.15, 0.69 and 3.11 s on one thread, against 0.80, 5.40 and 27.87 s for the implicit surface and 0.14, 0.58 and 3.77 s for OpenSWMM 6 on one thread. So on one thread it is 5 to 9 times faster than the implicit surface, level with OpenSWMM on the two smaller models (1.07 and 1.20 times its time) and faster on the largest (0.82 times). Its manhole depths are as close to the implicit surface at 0.5 s steps as the implicit surface's own default run: worst root-mean-square difference 0.028, 0.024 and 0.025 m, against 0.035, 0.025 and 0.024 m. The explicit surface does not use threads yet, so against OpenSWMM on four threads it is 1.1 to 1.9 times slower.** The implicit surface stays the default and its results are unchanged (byte-identical output on plane_h20 and plane_h10).
 
+## Update 6: the results writer formats each cell's fixed text once (2026-12-14)
+
+A cell's row in the results (`t,c{c},cell,x,y,h,u,v,0,z,,`) was formatted whole at every output time, though its coordinates and bed never change. They are now formatted once per run, and the time once per output time. The output is byte-identical (explicit plane_h20, plane_h10 and plane_h5 at 1 thread; implicit plane_h20 and plane_h5 at 2 threads, against the binary of PR 142). Callgrind on plane_h10, explicit surface, 1 thread: 7.58e9 → 6.86e9 instructions (−9.5 %). Wall time on plane_h5, 1 thread, the two binaries alternated five times: best 5.22 → 4.94 s (−5 %). This VM was noisier than usual in this session (the five runs of each spread over 15 to 20 %), so the instruction count is the measure to go by; it applies to the implicit surface's output too.
+
 ## Update 5: advection and end-of-step cell updates; Benchmark1D2D 13 of 13 (2026-12-14)
 
 Two changes to the explicit surface (design Sections 1 and 2):
@@ -208,5 +212,5 @@ python3 scripts/small1d2d/compare.py ref05.csv implicit.csv explicit.csv --opens
 
 1. Win back the cost of advection (Update 5): profile the advection term and the end-of-step updates.
 2. The network step (with its islands) is the largest serial part; PR 140 cut it by 31 %.
-3. A faster results writer: a quarter of the explicit run is formatting CSV.
+3. A faster results writer: Update 6 formats the fixed text once; the depths and velocities (`{:.12}`, which falls back to the slow exact algorithm for many values) remain.
 4. A1F-010 (dry-bed dam break): the front is 58.8 m behind; the implicit surface fails it too.

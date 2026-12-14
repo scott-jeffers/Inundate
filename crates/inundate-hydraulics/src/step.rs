@@ -1505,6 +1505,8 @@ pub struct SolverWork {
     pub plain_linear_solves: usize,
     /// Of the conjugate-gradient iterations, those of the plain-Newton phase.
     pub plain_cg_iterations: usize,
+    /// Of the plain-Newton linear solves, the local ones (spec 5.2.1, step 2a).
+    pub local_linear_solves: usize,
     /// Linear solves whose conjugate gradient stopped short of its tolerance.
     pub unconverged_linear_solves: usize,
     /// Solves of a pressure pass after the first (spec 4.2), each the first of its pass.
@@ -1528,6 +1530,7 @@ impl SolverWork {
         self.cg_iterations += s.cg_iterations;
         self.plain_linear_solves += s.plain_linear_solves;
         self.plain_cg_iterations += s.plain_cg_iterations;
+        self.local_linear_solves += s.local_linear_solves;
         self.unconverged_linear_solves += s.unconverged_linear_solves;
     }
 
@@ -1539,6 +1542,7 @@ impl SolverWork {
         self.cg_iterations += w.cg_iterations;
         self.plain_linear_solves += w.plain_linear_solves;
         self.plain_cg_iterations += w.plain_cg_iterations;
+        self.local_linear_solves += w.local_linear_solves;
         self.unconverged_linear_solves += w.unconverged_linear_solves;
         self.pressure_resolves += w.pressure_resolves;
         self.reversal_resolves += w.reversal_resolves;
@@ -1562,9 +1566,10 @@ impl SolverWork {
     #[must_use]
     pub fn breakdown(&self) -> String {
         format!(
-            "plain Newton {} linear solves, {} cg iterations; {} unconverged linear solves; \
+            "plain Newton {} linear solves ({} local), {} cg iterations; {} unconverged linear solves; \
 re-solves {} pressure, {} reversal, {} regime, {} pass B, {} culvert",
             self.plain_linear_solves,
+            self.local_linear_solves,
             self.plain_cg_iterations,
             self.unconverged_linear_solves,
             self.pressure_resolves,

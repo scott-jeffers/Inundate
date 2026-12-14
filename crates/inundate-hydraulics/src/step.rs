@@ -2628,11 +2628,10 @@ fn solve_links(
     // exact zeros to the limiter, the right-hand side and the flows, and a dead edge, which
     // the solve ignores; so the loops below pass it by. On Exton_2D about one face in twenty
     // is live (`docs/results/still-volumes.md`).
-    let live: Vec<usize> = (0..nl)
-        .filter(|&j| {
-            j < nc + ns || big_g[j].to_bits() != 0 || c[j].to_bits() != 0 || q_old[j].to_bits() != 0
-        })
-        .collect();
+    let mut live: Vec<usize> = Vec::with_capacity(nl);
+    live.extend((0..nl).filter(|&j| {
+        j < nc + ns || big_g[j].to_bits() != 0 || c[j].to_bits() != 0 || q_old[j].to_bits() != 0
+    }));
     let mut transfers: Option<Vec<(usize, f64, f64)>> = None;
     // Levels of the last solve in this step: pass A, or a solve before a one-way re-solve.
     let mut last: Option<Vec<f64>> = None;
@@ -2816,8 +2815,8 @@ fn solve_links(
             b[u] -= moved;
             b[d] += moved;
         }
-        let mut anchors = Vec::new();
-        let mut edges = Vec::new();
+        let mut anchors = Vec::with_capacity(live.len());
+        let mut edges = Vec::with_capacity(live.len());
         let mut extra: Vec<Vec<VolumeFn>> = vec![Vec::new(); nv];
         for (j, &(from, to)) in live.iter().map(|&j| (j, &ends[j])) {
             let w = th[j] * th[j] * dt * dt * c[j];

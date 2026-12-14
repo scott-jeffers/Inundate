@@ -267,10 +267,13 @@ mod tests {
     fn dry_pressurized_and_limited_volumes_are_left_out() {
         // A manhole shaft of 0.05 m² over a 1 m pipe 10 m long: above the crown its plan area
         // is 0.5 % of its full area, pressurized.
-        let shaft = VolumeFn::Sum(vec![
-            VolumeFn::Prismatic(Prismatic::new(0.0, 0.05)),
-            VolumeFn::Circular(inundate_geom::Circular::new(0.0, 1.0, 10.0)),
-        ]);
+        let shaft = VolumeFn::Sum(
+            vec![
+                VolumeFn::Prismatic(Prismatic::new(0.0, 0.05)),
+                VolumeFn::Circular(inundate_geom::Circular::new(0.0, 1.0, 10.0)),
+            ]
+            .into(),
+        );
         let vols = [tank(10.0), tank(10.0), shaft, tank(10.0)];
         let before = [1.0, 0.0005, 1.5, 1.0];
         let start = [1.0, 0.0006, 1.6, 1.0];

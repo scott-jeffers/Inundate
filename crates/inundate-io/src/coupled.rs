@@ -1301,6 +1301,10 @@ fn write_outputs(
     pending.clear();
 }
 
+/// Largest group of the explicit surface's network step that the direct solver takes whatever
+/// its density (spec 5.1, 4.5).
+const NETWORK_STEP_DIRECT_ROWS: usize = 2000;
+
 /// Least number of rings of face neighbours in an island (spec 4.5): one ring (the cell and
 /// its four neighbours) did not bring manhole depths on the small 1D/2D models nearer the
 /// implicit surface's (`docs/design/explicit-surface.md`).
@@ -1526,6 +1530,9 @@ impl Split {
         // (`docs/results/explicit-surface.md`).
         let mut one = *opts;
         one.newton.threads = 1;
+        // Its groups are small (a network and its islands, up to a few hundred rows): the
+        // direct solver takes them all, the islands' 2D rows too (spec 5.1).
+        one.newton.cg.direct_rows = NETWORK_STEP_DIRECT_ROWS;
         let mut r = step(&self.sub, &mut s, &sub_sources, dt, &one).map_err(|e| e.to_string())?;
         state.eta[..self.nodes].copy_from_slice(&s.eta[..self.nodes]);
         for (k, &i) in self.cells.iter().enumerate() {

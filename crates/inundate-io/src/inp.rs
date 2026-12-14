@@ -87,6 +87,9 @@ pub struct InpModel {
     pub duration_s: f64,
     /// Report interval, s.
     pub report_step_s: f64,
+    /// Report start, s after the simulation start (a whole number of report steps): no rows
+    /// are written before it.
+    pub report_start_s: f64,
     /// Routing step from the file, s (an upper bound on Inundate's step).
     pub routing_step_s: f64,
     /// Step options for the model.
@@ -183,6 +186,34 @@ pub(crate) fn date_days(s: &str) -> Option<i64> {
     Some(365 * y + y / 4 - y / 100 + y / 400 + (153 * (m - 3) + 2) / 5 + d)
 }
 
+/// `[PATTERNS]` for dry-weather inflows (EPA SWMM 5.2.4 inflow.c, inflow_readDwfPattern):
+/// each pattern's type (0 monthly, 1 daily, 2 hourly, 3 weekend) and up to 24 factors, 1
+/// where not given.
+fn read_dwf_patterns(rows: &[Vec<String>]) -> Result<HashMap<String, (usize, [f64; 24])>, String> {
+    let mut out: HashMap<String, (usize, [f64; 24], usize)> = HashMap::new();
+    for r in rows {
+        // EPA SWMM's names are case-insensitive (hash.c), so a pattern is keyed in capitals.
+        let key = r[0].to_ascii_uppercase();
+        let mut n = 1;
+        if !out.contains_key(&key) {
+            let kind = ["MONTHLY", "DAILY", "HOURLY", "WEEKEND"]
+                .iter()
+                .position(|k| r[1].eq_ignore_ascii_case(k))
+                .ok_or_else(|| format!("pattern {}: type {}", r[0], r[1]))?;
+            out.insert(key.clone(), (kind, [1.0; 24], 0));
+            n = 2;
+        }
+        let p = out.get_mut(&key).expect("inserted");
+        while r.len() > n && p.2 < 24 {
+            p.1[p.2] = inundate_hydrology::datetime::get_double(&r[n])
+                .ok_or_else(|| format!("pattern {}: {}", r[0], r[n]))?;
+            p.2 += 1;
+            n += 1;
+        }
+    }
+    Ok(out.into_iter().map(|(k, v)| (k, (v.0, v.1))).collect())
+}
+
 /// The simulation start in EPA SWMM's `DateTime` (days since 30 December 1899).
 fn when_days(opts: &HashMap<String, String>) -> Option<f64> {
     use inundate_hydrology::datetime::{str_to_date, str_to_time};
@@ -239,6 +270,29 @@ pub fn parse_inp(text: &str, max_segment: Option<f64>) -> Result<InpModel, Model
     parse_inp_in(text, max_segment, None)
 }
 
+/// A line's tokens as EPA SWMM 5.2.4 splits them (`input.c`, `getTokens`): runs of blanks
+/// separate tokens, and a double-quoted run is one token without its quotes, blanks included
+/// (an unclosed quote runs to the end of the line). The comment is already cut off.
+fn swmm_tokens(line: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = line;
+    loop {
+        rest = rest.trim_start_matches([' ', '\t', '\r', '\n']);
+        if rest.is_empty() {
+            return out;
+        }
+        if let Some(q) = rest.strip_prefix('"') {
+            let end = q.find('"').unwrap_or(q.len());
+            out.push(q[..end].to_string());
+            rest = q.get(end + 1..).unwrap_or("");
+        } else {
+            let end = rest.find([' ', '\t', '\r', '\n']).unwrap_or(rest.len());
+            out.push(rest[..end].to_string());
+            rest = &rest[end..];
+        }
+    }
+}
+
 /// [`parse_inp`] for a file in folder `dir`: files the deck names (time series, climate and
 /// rain files) are read relative to it, as EPA SWMM reads them relative to the input file's
 /// folder. Without `dir` they are read relative to the working folder.
@@ -278,8 +332,7 @@ pub fn parse_inp_in(
         let Some(last) = sections.last_mut() else {
             return Err(parse(format!("line outside any section: {line}")));
         };
-        last.1
-            .push(line.split_whitespace().map(str::to_string).collect());
+        last.1.push(swmm_tokens(line));
     }
     let mut notes = Vec::new();
     let mut opts: HashMap<String, String> = HashMap::new();
@@ -331,6 +384,7 @@ pub fn parse_inp_in(
                 "TEMPERATURE",
                 "ADJUSTMENTS",
                 "PATTERNS",
+                "DWF",
                 "AQUIFERS",
                 "GROUNDWATER",
                 "GWF",
@@ -366,10 +420,24 @@ pub fn parse_inp_in(
             "FLOW_ROUTING {r}: Inundate routes dynamic waves only"
         )));
     }
+    // EPA SWMM ponds only at a junction with a ponded area (dynwave.c, `canPond`; node.c,
+    // node_getPondedArea), so ALLOW_PONDING YES with none changes nothing.
     if let Some(p) = opt("ALLOW_PONDING")
         && !p.eq_ignore_ascii_case("NO")
     {
-        return Err(bad("ALLOW_PONDING YES is not supported yet".into()));
+        let ponds = get("JUNCTIONS")
+            .iter()
+            .any(|r| r.get(5).and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0) != 0.0);
+        if ponds || !p.eq_ignore_ascii_case("YES") {
+            return Err(bad(
+                "ALLOW_PONDING YES with a junction's ponded area is not supported yet".into(),
+            ));
+        }
+        notes.push(
+            "option ALLOW_PONDING YES: no junction has a ponded area, so nothing ponds (as in \
+             EPA SWMM)"
+                .into(),
+        );
     }
     let offsets_are_depths =
         !opt("LINK_OFFSETS").is_some_and(|v| v.eq_ignore_ascii_case("ELEVATION"));
@@ -406,17 +474,26 @@ pub fn parse_inp_in(
     };
     let start = when("START_DATE", "START_TIME")?;
     let end = when("END_DATE", "END_TIME")?;
-    if opts.contains_key("REPORT_START_DATE") {
-        let rs = when("REPORT_START_DATE", "REPORT_START_TIME")?;
-        if (rs - start).abs() > 1e-6 {
-            return Err(bad(
-                "a report start after the simulation start is not supported yet".into(),
-            ));
-        }
-    }
     let duration_s = end - start;
     let report_step_s = clock_seconds(opt("REPORT_STEP").unwrap_or("0:15:00"))
         .ok_or_else(|| parse("REPORT_STEP".into()))?;
+    // A report start after the start (EPA SWMM's ReportStart) drops the rows before it. The
+    // rows stay at whole report steps from the simulation start, so a report start between
+    // them is refused rather than moved.
+    let report_start_s = if opts.contains_key("REPORT_START_DATE") {
+        let rs = when("REPORT_START_DATE", "REPORT_START_TIME")? - start;
+        let k = (rs / report_step_s).round();
+        if rs < -1e-6 || (rs - k * report_step_s).abs() > 1e-6 {
+            return Err(bad(
+                "a report start before the simulation start, or between its report steps, \
+                 is not supported yet"
+                    .into(),
+            ));
+        }
+        k * report_step_s
+    } else {
+        0.0
+    };
     let routing_step_s = opt("ROUTING_STEP")
         .map(|v| clock_seconds(v).or_else(|| v.parse().ok()))
         .unwrap_or(Some(20.0))
@@ -464,6 +541,20 @@ pub fn parse_inp_in(
             "RULE_STEP",
         ];
         if used.contains(&k.as_str()) {
+            continue;
+        }
+        // IGNORE_* NO asks for what is modelled anyway, or refused where absent.
+        if [
+            "IGNORE_RAINFALL",
+            "IGNORE_SNOWMELT",
+            "IGNORE_GROUNDWATER",
+            "IGNORE_RDII",
+            "IGNORE_ROUTING",
+            "IGNORE_QUALITY",
+        ]
+        .contains(&k.as_str())
+            && v.eq_ignore_ascii_case("NO")
+        {
             continue;
         }
         // The runoff model reads these (spec 8, hydrology).
@@ -853,7 +944,8 @@ depths that control rules read"
                 r[1]
             )));
         }
-        let ts = r.get(2).map_or("\"\"", String::as_str);
+        // No series: an empty token (`""` in the file, EPA SWMM's getTokens drops the quotes).
+        let ts = r.get(2).map_or("", String::as_str);
         let sfactor = opt_num(&r, 5).unwrap_or(1.0);
         let baseline = opt_num(&r, 6).unwrap_or(0.0);
         if r.len() > 7 {
@@ -865,7 +957,7 @@ depths that control rules read"
         // EPA SWMM (inflow.c, inflow_getExtInflow): Q = cf · (sfactor · ts(t) + baseline),
         // with the series zero outside its time range (table_tseriesLookup, extend FALSE)
         // and the baseline a constant of its own.
-        if ts != "\"\"" {
+        if !ts.is_empty() {
             let pts = series
                 .get(ts)
                 .ok_or_else(|| bad(format!("inflow at {} names unknown time series {ts}", r[0])))?;
@@ -883,6 +975,97 @@ depths that control rules read"
                 series: None,
                 outside: Outside::Hold,
             });
+        }
+    }
+
+    // Dry-weather inflows (EPA SWMM 5.2.4 inflow.c, inflow_readDwfInflow and
+    // inflow_getDwfInflow; routing.c, addDryWeatherInflows): each node's average flow times
+    // its patterns' factors for the month, the day of the week and the hour. EPA SWMM looks
+    // them up at the start of each routing step, so the flow is a step function of the clock
+    // hour, held over each hour.
+    let dwf_rows = rows("DWF", 3)?;
+    if !dwf_rows.is_empty() {
+        let pats = read_dwf_patterns(&rows("PATTERNS", 2)?).map_err(parse)?;
+        let start_days = when_days(&opts).ok_or_else(|| parse("START_DATE".into()))?;
+        let mut seen = std::collections::HashSet::new();
+        for r in &dwf_rows {
+            if !r[1].eq_ignore_ascii_case("FLOW") {
+                return Err(bad(format!(
+                    "dry-weather inflow of {} at {} is not supported (water quality)",
+                    r[1], r[0]
+                )));
+            }
+            // A later line for the same node replaces the earlier one, as in EPA SWMM.
+            if !seen.insert(r[0].clone()) {
+                inflows.retain(|i: &RawInflow| !(i.node == r[0] && i.outside == Outside::Steps));
+            }
+            let avg = num(r, 2, "dry-weather inflow")?;
+            // The patterns, by type: monthly, daily, hourly, weekend (inflow_initDwfInflow).
+            let mut by_type: [Option<&[f64; 24]>; 4] = [None; 4];
+            for name in r.iter().skip(3).take(4) {
+                if name.is_empty() {
+                    continue;
+                }
+                let (kind, f) = pats.get(&name.to_ascii_uppercase()).ok_or_else(|| {
+                    bad(format!(
+                        "dry-weather inflow at {} names unknown pattern {name}",
+                        r[0]
+                    ))
+                })?;
+                by_type[*kind] = Some(f);
+            }
+            let factor = |date: f64| -> f64 {
+                use inundate_hydrology::datetime::{decode_time, month_of_year};
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let month = (month_of_year(date) - 1) as usize;
+                // datetime_dayOfWeek − 1: 0 for Sunday (693594 days from 1 January of year 0).
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let day = ((date.floor() as i64 + 693_594) % 7) as usize;
+                #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+                let hour = decode_time(date).0 as usize;
+                let mut f = 1.0;
+                if let Some(p) = by_type[0] {
+                    f *= p[month];
+                }
+                if let Some(p) = by_type[1] {
+                    f *= p[day];
+                }
+                let weekend = day == 0 || day == 6;
+                match (by_type[2], by_type[3]) {
+                    (_, Some(p)) if weekend => f *= p[hour],
+                    (Some(p), _) => f *= p[hour],
+                    _ => {}
+                }
+                f
+            };
+            // One value per clock hour the run touches, then zero at the end.
+            let mut pts: Vec<[f64; 2]> = Vec::new();
+            let mut h = (start_days * 24.0).floor();
+            loop {
+                let t = (h * 3600.0 - start_days * 86_400.0).max(0.0);
+                if t >= duration_s {
+                    break;
+                }
+                // The middle of the hour: clear of decode_time's rounding at its ends.
+                let q = avg * factor((h + 0.5) / 24.0);
+                // EPA SWMM's FLOW_TOL, 1e-5 ft³/s.
+                let q = if (q * flow / CFS).abs() < 1e-5 {
+                    0.0
+                } else {
+                    q
+                };
+                pts.push([t, q * flow]);
+                h += 1.0;
+            }
+            pts.push([duration_s, 0.0]);
+            if pts.iter().any(|p| p[1] != 0.0) {
+                inflows.push(RawInflow {
+                    node: r[0].clone(),
+                    q: None,
+                    series: Some(pts),
+                    outside: Outside::Steps,
+                });
+            }
         }
     }
 
@@ -1692,6 +1875,7 @@ conduits in the file, {} segments; --max-segment none keeps one link per conduit
         us_units,
         duration_s,
         report_step_s,
+        report_start_s,
         routing_step_s,
         options,
         file_links,
@@ -2229,7 +2413,9 @@ pub fn simulate_inp_span(
         if t >= next - 1e-9 {
             t = next;
             im.model.update_outfalls(state, opts.g);
-            csv.push_str(&im.rows(state, t));
+            if t >= im.report_start_s - 1e-6 {
+                csv.push_str(&im.rows(state, t));
+            }
             k += 1;
             if span.save_at.is_some_and(|s| t >= s - 1e-9)
                 || span.end.is_some_and(|e| t >= e - 1e-9)
@@ -2281,6 +2467,128 @@ TS 2.0 5
 [COORDINATES]
 J1 0 0
 ";
+
+    /// Tokens as EPA SWMM's `getTokens` splits them: a double-quoted run is one token
+    /// without its quotes.
+    #[test]
+    fn quoted_tokens_are_one_token() {
+        assert_eq!(
+            swmm_tokens(r#"rg1 VOLUME 0:01 1 FILE "my rain.dat" rg1 MM"#),
+            [
+                "rg1",
+                "VOLUME",
+                "0:01",
+                "1",
+                "FILE",
+                "my rain.dat",
+                "rg1",
+                "MM"
+            ]
+        );
+        assert_eq!(swmm_tokens(r#"a "" b"#), ["a", "", "b"]);
+        assert_eq!(
+            swmm_tokens(r#"a "open to the end"#),
+            ["a", "open to the end"]
+        );
+        assert_eq!(swmm_tokens("  a\tb  "), ["a", "b"]);
+    }
+
+    /// Dry-weather inflow as EPA SWMM 5.2.4 computes it (inflow_getDwfInflow): the average
+    /// times the monthly, daily and hourly factors, the weekend's hourly factors on Saturday
+    /// and Sunday, held over each clock hour; pattern names are case-insensitive. 29 June
+    /// 2012 is a Friday.
+    #[test]
+    fn dry_weather_inflow_follows_its_patterns() {
+        let text = TWO_PIPES
+            .replace("START_DATE 01/01/2002", "START_DATE 06/29/2012")
+            .replace("START_TIME 00:00:00", "START_TIME 22:30:00")
+            .replace("END_DATE 01/01/2002", "END_DATE 06/30/2012")
+            .replace("J1 FLOW TS FLOW 1.0 2.0 1.0\n", "")
+            .replace(
+                "[COORDINATES]",
+                "[DWF]\nJ2 FLOW 2.0 \"mon\" Day HOUR wkend\n[PATTERNS]\n\
+                 MON MONTHLY 1 1 1 1 1 1.5 1 1 1 1 1 1\n\
+                 day DAILY 1 1 1 1 1 2 3\n\
+                 hour HOURLY 1 1 1 1 1 1 1 1 1 1 1 1\n\
+                 hour 1 1 1 1 1 1 1 1 1 1 1 4\n\
+                 wkend WEEKEND 5 7 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1\n\
+                 [COORDINATES]",
+            );
+        let im = parse_inp(&text, None).unwrap();
+        let q = |t0: f64, t1: f64| im.model.sources_over(t0, t1)[1] / CFS;
+        // Friday 22:30-23:00: June 1.5 × Friday 2 × hourly(22) 1.
+        assert!((q(0.0, 1800.0) - 2.0 * 1.5 * 2.0).abs() < 1e-12);
+        // Friday 23:00-24:00: hourly(23) 4.
+        assert!((q(1800.0, 5400.0) - 2.0 * 1.5 * 2.0 * 4.0).abs() < 1e-12);
+        // Saturday 00:00-01:00 and 01:00-02:00: Saturday 3, weekend hours 5 and 7.
+        assert!((q(5400.0, 9000.0) - 2.0 * 1.5 * 3.0 * 5.0).abs() < 1e-12);
+        assert!((q(9000.0, 12600.0) - 2.0 * 1.5 * 3.0 * 7.0).abs() < 1e-12);
+        // Across an hour's end, the mean of the two.
+        assert!((q(4500.0, 6300.0) - 2.0 * 1.5 * (8.0 + 15.0) / 2.0).abs() < 1e-12);
+        let bad = text.replace("\"mon\" Day", "nope");
+        assert!(matches!(
+            parse_inp(&bad, None),
+            Err(ModelError::Unsupported(_))
+        ));
+        let quality = text.replace("J2 FLOW 2.0", "J2 TSS 2.0");
+        assert!(matches!(
+            parse_inp(&quality, None),
+            Err(ModelError::Unsupported(_))
+        ));
+    }
+
+    /// A report start after the start drops the rows before it; one between report steps is
+    /// refused.
+    #[test]
+    fn report_start_drops_earlier_rows() {
+        let late = TWO_PIPES.replace(
+            "REPORT_STEP 00:15:00",
+            "REPORT_STEP 00:15:00\nREPORT_START_DATE 01/01/2002\nREPORT_START_TIME 01:00:00",
+        );
+        let mut im = parse_inp(&late, None).unwrap();
+        assert_eq!(im.report_start_s, 3600.0);
+        let mut state = im.model.initial_state();
+        let (csv, _) = simulate_inp(&mut im, &mut state, 20.0, 1.0).unwrap();
+        let times: std::collections::BTreeSet<String> = csv
+            .lines()
+            .skip(1)
+            .map(|l| l.split(',').next().unwrap().to_string())
+            .collect();
+        assert_eq!(
+            times.into_iter().collect::<Vec<_>>(),
+            ["3600", "4500", "5400", "6300", "7200"]
+        );
+        let between = late.replace("REPORT_START_TIME 01:00:00", "REPORT_START_TIME 01:05:00");
+        assert!(matches!(
+            parse_inp(&between, None),
+            Err(ModelError::Unsupported(_))
+        ));
+    }
+
+    /// ALLOW_PONDING YES ponds nothing without a ponded area (EPA SWMM's `canPond`), so it is
+    /// read then and refused with one; IGNORE_* NO options are read.
+    #[test]
+    fn ponding_without_areas_and_ignore_no_are_read() {
+        let yes = TWO_PIPES.replace(
+            "LINK_OFFSETS DEPTH",
+            "LINK_OFFSETS DEPTH\nALLOW_PONDING YES\nIGNORE_ROUTING NO\nIGNORE_QUALITY NO",
+        );
+        let im = parse_inp(&yes, None).unwrap();
+        assert!(im.notes.iter().any(|n| n.contains("ALLOW_PONDING YES")));
+        let ponded = yes.replace("J2 99 10 0 0 0", "J2 99 10 0 0 50");
+        assert!(matches!(
+            parse_inp(&ponded, None),
+            Err(ModelError::Unsupported(_))
+        ));
+        let ignore = TWO_PIPES.replace(
+            "LINK_OFFSETS DEPTH",
+            "LINK_OFFSETS DEPTH\nIGNORE_ROUTING YES",
+        );
+        assert!(matches!(
+            parse_inp(&ignore, None),
+            Err(ModelError::Unsupported(_))
+        ));
+    }
 
     /// Evaporation that can be non-zero is refused with an open conduit, which loses water to
     /// it in EPA SWMM's routing, and read with closed ones only; zero evaporation is read with

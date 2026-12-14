@@ -3,6 +3,8 @@
     python -m qaqc serve [--workspace DIR] [--inundate PATH] [--port 8765] [--host 127.0.0.1] [--no-browser]
     python -m qaqc run MODEL.inp [--engines swmm5,openswmm,inundate] [--inundate-args "--swmm5"] [--workspace DIR]
     python -m qaqc compare MODEL.inp RUN_A RUN_B [--kind node --var depth] [--workspace DIR]
+    python -m qaqc import MODEL.inp --engine openswmm|swmm5|inundate --results FILE
+        [--surface MODEL.2d.h5] [--coupling coupling.json] [--log FILE] [--label TEXT] [--wall-s S]
 """
 
 from __future__ import annotations
@@ -38,6 +40,15 @@ def main(argv: list[str] | None = None) -> int:
     c.add_argument("b")
     c.add_argument("--kind", default="node", choices=["node", "link"])
     c.add_argument("--var", default="depth")
+    im = sub.add_parser("import", help="add results made outside the dashboard as a run of a model")
+    im.add_argument("model")
+    im.add_argument("--engine", required=True, choices=["swmm5", "openswmm", "inundate"])
+    im.add_argument("--results", required=True, help="a .out file (EPA SWMM, OpenSWMM) or Inundate results CSV")
+    im.add_argument("--surface", help="OpenSWMM's .2d.h5")
+    im.add_argument("--coupling", help="the coupling.json an Inundate coupled run used (draws its cells)")
+    im.add_argument("--log", help="the engine's log, or its .rpt for EPA SWMM and OpenSWMM")
+    im.add_argument("--label")
+    im.add_argument("--wall-s", type=float)
     a = ap.parse_args(argv)
 
     from .workspace import Workspace, spec_for
@@ -68,6 +79,21 @@ def main(argv: list[str] | None = None) -> int:
             print(f"{d['label']:<24} {d['status']:<6} {d['run']}  {d.get('message') or ''}")
         print(f"model key: {key}")
         return 0 if all(d["status"] == "ok" for d in ws.jobs[jid]["done"]) else 1
+
+    if a.cmd == "import":
+        key = ws.add_model(a.model)
+        run = ws.import_run(
+            key,
+            a.engine,
+            a.results,
+            surface=Path(a.surface) if a.surface else None,
+            coupling_file=Path(a.coupling) if a.coupling else None,
+            log=Path(a.log) if a.log else None,
+            label=a.label,
+            wall_s=a.wall_s,
+        )
+        print(f"model key: {key}\nrun: {run}")
+        return 0
 
     if a.cmd == "compare":
         from .compare import compare

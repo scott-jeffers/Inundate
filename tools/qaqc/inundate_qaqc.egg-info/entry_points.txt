@@ -1,0 +1,2 @@
+[console_scripts]
+inundate-qaqc = qaqc.__main__:main

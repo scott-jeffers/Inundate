@@ -234,3 +234,75 @@ def run(
     (run_dir / "log.txt").write_text(log)
     (run_dir / "meta.json").write_text(json.dumps(meta, indent=1))
     return meta
+
+
+def import_run(
+    kind: str,
+    model: Path,
+    run_dir: Path,
+    results: Path,
+    surface: Path | None = None,
+    coupling_file: Path | None = None,
+    log: Path | None = None,
+    label: str | None = None,
+    wall_s: float | None = None,
+    settings: dict | None = None,
+) -> dict:
+    """Turn results an engine wrote elsewhere into a run of ``model``, as :func:`run` would
+    have written it: ``kind`` ``swmm5`` or ``openswmm`` from a ``.out`` (and, for OpenSWMM, its
+    ``.2d.h5`` as ``surface``), ``inundate`` from a results CSV (with the cells drawn when
+    ``coupling_file``, the ``coupling.json`` it ran, is given). This is how a long run made on
+    another machine, or an Inundate coupled run of a model converted from an OpenSWMM ``.inp``,
+    joins that ``.inp``'s runs so the two can be compared node by node and link by link."""
+    if kind not in ("swmm5", "openswmm", "inundate"):
+        raise ValueError(f"unknown engine kind {kind}")
+    run_dir.mkdir(parents=True, exist_ok=True)
+    settings = settings or {}
+    coupled = coupling.is_coupling(model)
+    net = coupling.parse(model, **settings).network if coupled else inp_mod.parse(model)
+    text = log.read_text(errors="replace") if log else ""
+    meta: dict = {
+        "engine": kind,
+        "label": label or {"swmm5": "EPA SWMM 5.2.4", "openswmm": "OpenSWMM 6", "inundate": "Inundate"}[kind],
+        "kind": kind,
+        "args": [],
+        "model": str(model),
+        "started": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "imported_from": str(results),
+    }
+    sfc = None
+    if kind == "inundate":
+        meta.update(parse_inundate_summary(text))
+        res = from_inundate_csv(results, net)
+        if coupling_file is not None:
+            cell = float(json.loads(Path(coupling_file).read_text())["surface"]["cell_size"])
+            sfc = surf.from_inundate_cells(results, cell)
+            if sfc is not None:
+                sfc = surf.transform(sfc, **settings)
+    else:
+        rpt = Path(log) if log and Path(log).suffix.lower() == ".rpt" else None
+        if rpt:
+            meta.update(parse_rpt_continuity(rpt))
+            shutil.copy(rpt, run_dir / "model.rpt")
+        res = from_swmm_out(results, net.start())
+        if surface is not None:
+            dest = run_dir / "model.2d.h5"
+            shutil.copy(surface, dest)
+            sfc = surf.from_openswmm_h5(dest, net.start())
+    if wall_s is not None:
+        meta["wall_s"] = wall_s
+    res.save(run_dir / "results.npz")
+    if sfc is not None:
+        sfc.save(run_dir / "surface.npz")
+        meta["surface"] = {"faces": sfc.n_faces, "fields": sorted(sfc.fields), "n_times": len(sfc.times)}
+    meta.update(
+        status="ok",
+        n_times=len(res.times),
+        t_start=float(res.times[0]) if len(res.times) else None,
+        t_end=float(res.times[-1]) if len(res.times) else None,
+        node_vars=sorted(res.node),
+        link_vars=sorted(res.link),
+    )
+    (run_dir / "log.txt").write_text(text)
+    (run_dir / "meta.json").write_text(json.dumps(meta, indent=1))
+    return meta

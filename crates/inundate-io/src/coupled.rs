@@ -34,10 +34,39 @@ struct RawCoupling {
     /// Outflow points: each drains the cell holding it as sheet flow (spec 7).
     #[serde(default)]
     outflows: Vec<RawOutflow>,
+    /// Rain on the surface (spec 7): each gage's intensity, spread over the cells by a grid of
+    /// weights.
+    #[serde(default)]
+    rain: Vec<RawRain>,
+    /// Outfalls of `network_inp` that discharge onto the surface (spec 7): the outfall's link
+    /// ends in the cell holding the point instead of at a boundary level.
+    #[serde(default)]
+    surface_outfalls: Vec<RawSurfaceOutfall>,
     duration_s: f64,
     output_interval_s: f64,
     /// Gravitational acceleration, m/s² (default: standard gravity).
     g: Option<f64>,
+}
+
+/// A rain gage over the surface (spec 7).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawRain {
+    /// `[t (s), intensity (m/s)]`: each intensity held from its time to the next; none before
+    /// the first time or from the last (whose value is not used).
+    series: Vec<[f64; 2]>,
+    /// An ESRI ASCII grid, aligned with the cells, of the share of each cell's plan area the
+    /// gage's rain falls on (0 to 1).
+    weights: String,
+}
+
+/// An outfall that discharges onto the surface (spec 7).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSurfaceOutfall {
+    id: String,
+    x: f64,
+    y: f64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -205,6 +234,10 @@ struct RawManhole {
 /// `(t, Q)` points.
 pub type CellHydrograph = (usize, f64, Vec<(f64, f64)>);
 
+/// Rain on the surface from one gage: each cell it falls on with that area (m²), and its
+/// intensity `(t, m/s)` as a step function.
+pub type CellRain = (Vec<(usize, f64)>, Vec<(f64, f64)>);
+
 /// A coupled model: a drainage [`super::Model`] whose network also holds the surface.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CoupledModel {
@@ -225,6 +258,11 @@ pub struct CoupledModel {
     /// Edge inflow hydrographs: a cell, its share of the hydrograph, and the hydrograph
     /// `(t, Q)`.
     pub cell_hydrographs: Vec<CellHydrograph>,
+    /// Rain on the surface: for each gage, the cells it falls on with the area it falls on
+    /// (m²), and its intensity `(t, m/s)` as a step function.
+    pub rain: Vec<CellRain>,
+    /// Control rules and pump switches of a network read from an EPA SWMM file (spec 6.2).
+    pub controls: Option<super::controls::Controls>,
     /// Initial water level on the surface, m (dry if `None`).
     pub initial_level: Option<f64>,
     /// Initial depth above each cell's bed, m.
@@ -266,6 +304,7 @@ pub fn parse_coupling_in(json: &str, base: &std::path::Path) -> Result<CoupledMo
         std::fs::read_to_string(base.join(path))
             .map_err(|e| ModelError::Parse(format!("{path}: {e}")))
     };
+    let mut controls = None;
     let mut model = match &raw.network_inp {
         None => build_model(raw.network.unwrap_or_default())?,
         Some(path) => {
@@ -278,10 +317,8 @@ pub fn parse_coupling_in(json: &str, base: &std::path::Path) -> Result<CoupledMo
                 Some(super::DEFAULT_MAX_SEGMENT_M),
                 full.parent(),
             )?;
-            if !im.controls.is_empty() || !im.model.pump_switches.is_empty() {
-                return bad(format!(
-                    "{path}: control rules and pump switches are not read in a coupled model yet"
-                ));
+            if !im.controls.is_empty() {
+                controls = Some(im.controls);
             }
             im.model
         }
@@ -496,6 +533,43 @@ pub fn parse_coupling_in(json: &str, base: &std::path::Path) -> Result<CoupledMo
                 f.kind = StructureKind::Closed;
             }
         }
+    }
+
+    // Outfalls onto the surface (spec 7): the outfall's link ends in the cell holding the
+    // point, so the cell's level is its tailwater and water can flow back.
+    for o in &raw.surface_outfalls {
+        let Some(k) = model.outfalls.iter().position(|of| of.id == o.id) else {
+            return bad(format!(
+                "surface outfall {} is not an outfall of the network",
+                o.id
+            ));
+        };
+        let inside = o.x >= sf.x0 && o.x < sf.x1 && o.y >= sf.y0 && o.y < sf.y1;
+        if !inside {
+            return bad(format!(
+                "surface outfall {}: needs a point on the surface",
+                o.id
+            ));
+        }
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let cell = grid.cell(
+            ((o.x - sf.x0) / dx).floor() as usize,
+            ((o.y - sf.y0) / dx).floor() as usize,
+        );
+        let of = model.outfalls.remove(k);
+        let nc = net.conduits.len();
+        let end = if of.via_conduit {
+            let c = &mut net.conduits[of.link];
+            if of.at_to_end { &mut c.to } else { &mut c.from }
+        } else {
+            let st = &mut net.structures[of.link - nc];
+            if of.at_to_end {
+                &mut st.to
+            } else {
+                &mut st.from
+            }
+        };
+        *end = End::Volume(nodes + cell);
     }
 
     // Outflow points (spec 7): sheet flow out of the cell holding each point,
@@ -715,6 +789,48 @@ pub fn parse_coupling_in(json: &str, base: &std::path::Path) -> Result<CoupledMo
     for (c, q) in edge_inflow {
         sources[nodes + c] += q;
     }
+    // Rain (spec 7): a source on each cell, the intensity times the area it falls on.
+    let mut rain = Vec::new();
+    for (k, r) in raw.rain.iter().enumerate() {
+        let pts: Vec<(f64, f64)> = r.series.iter().map(|&[t, i]| (t, i)).collect();
+        if pts.is_empty()
+            || !pts.windows(2).all(|w| w[1].0 > w[0].0)
+            || pts
+                .iter()
+                .any(|p| !(p.0.is_finite() && p.1.is_finite() && p.1 >= 0.0))
+        {
+            return bad(format!(
+                "rain {k}: needs a series with increasing times and intensities ≥ 0"
+            ));
+        }
+        let w = super::raster::AsciiGrid::parse(&read(&r.weights)?)?;
+        if (w.cellsize - dx).abs() > 1e-9 * dx {
+            return bad(format!(
+                "rain {k}: weights {} need pixels the size of the cells",
+                r.weights
+            ));
+        }
+        let mut cells = Vec::new();
+        for j in 0..ny {
+            for i in 0..nx {
+                let (x, y) = grid.centre(i, j);
+                match w.at(x, y) {
+                    Some(v) if (0.0..=1.0).contains(&v) => {
+                        if v > 0.0 {
+                            cells.push((grid.cell(i, j), v * dx * dx));
+                        }
+                    }
+                    _ => {
+                        return bad(format!(
+                            "rain {k}: weights {} need a value from 0 to 1 per cell, at ({x}, {y})",
+                            r.weights
+                        ));
+                    }
+                }
+            }
+        }
+        rain.push((cells, pts));
+    }
     let given = [
         sf.initial_level.is_some(),
         sf.initial_depth.is_some(),
@@ -770,6 +886,8 @@ pub fn parse_coupling_in(json: &str, base: &std::path::Path) -> Result<CoupledMo
     let initial_depth = sf.initial_depth;
     Ok(CoupledModel {
         cell_hydrographs,
+        rain,
+        controls,
         initial_level,
         initial_depth,
         initial_cell_level,
@@ -1036,17 +1154,35 @@ pub fn simulate_coupled_span(
         if limit < dt_max {
             sum.courant_limited += 1;
         }
-        let left = next_out - t;
+        // Steps end at each output time, and at each rule time when RULE_STEP is set.
+        let stop = cm
+            .controls
+            .as_ref()
+            .and_then(|c| c.next_rule_after(t))
+            .map_or(next_out, |r| r.min(next_out));
+        let left = stop - t;
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let pieces = (left / cap).ceil().max(1.0) as u32;
         let dt = left / f64::from(pieces);
         let mut sources = cm.model.sources_over(t, t + dt);
+        if let Some(c) = cm.controls.as_mut() {
+            let now = cm.model.sources_over(t, t);
+            c.apply(&mut cm.model, state, t, dt, &now);
+        }
         sources.resize(cm.sources.len(), 0.0);
         for (s, &c) in sources.iter_mut().zip(&cm.sources).skip(cm.nodes) {
             *s += c;
         }
         for (c, share, pts) in &cm.cell_hydrographs {
             sources[cm.nodes + c] += share * super::series_mean(pts, t, t + dt);
+        }
+        for (cells, pts) in &cm.rain {
+            let i = super::steps_mean(pts, t, t + dt);
+            if i != 0.0 {
+                for &(c, a) in cells {
+                    sources[cm.nodes + c] += a * i;
+                }
+            }
         }
         let r = step(&cm.model.net, state, &sources, dt, opts).map_err(|e| {
             ModelError::Unsupported(format!("step from t = {t} s, dt = {dt} s failed: {e}"))
@@ -1535,6 +1671,124 @@ mod terrain_tests {
         let outside = json.replace("\"x\": 12.0", "\"x\": 21.0");
         assert!(matches!(
             parse_coupling(&outside),
+            Err(ModelError::Unsupported(_))
+        ));
+    }
+
+    /// Rain on the surface (spec 7): each gage's step-function intensity on each cell's share
+    /// of plan area, all of it stored on a closed, flat surface and counted as inflow.
+    #[test]
+    fn rain_falls_on_the_weighted_cells() {
+        let d = dir("rain");
+        // Half of every cell to the first gage; the second rains on the east half only.
+        std::fs::write(d.join("w1.asc"), ascii(6, 4, 0.0, 0.0, 1.0, |_, _| 0.5)).expect("write");
+        std::fs::write(
+            d.join("w2.asc"),
+            ascii(6, 4, 0.0, 0.0, 1.0, |x, _| if x > 3.0 { 0.25 } else { 0.0 }),
+        )
+        .expect("write");
+        let json = r#"{
+          "surface": {"x0": 0.0, "x1": 6.0, "y0": 0.0, "y1": 4.0, "cell_size": 1.0,
+                      "manning_n": 0.03, "bed": {"type": "flat", "z": 1.0},
+                      "boundaries": {"left": "wall", "right": "wall", "top": "wall",
+                                     "bottom": "wall"}},
+          "rain": [{"series": [[0, 1e-5], [300, 2e-5], [450, 0]], "weights": "w1.asc"},
+                   {"series": [[100, 4e-5], [200, 0]], "weights": "w2.asc"}],
+          "duration_s": 600, "output_interval_s": 60
+        }"#;
+        let mut cm = parse_coupling_in(json, &d).expect("parses");
+        let mut s = cm.initial_state();
+        let (_, sum) =
+            simulate_coupled(&mut cm, &mut s, 5.0, 0.9, &StepOptions::default()).expect("runs");
+        let (_, surface) = cm.stored(&s);
+        let want = 24.0 * 0.5 * (300.0 * 1e-5 + 150.0 * 2e-5) + 12.0 * 0.25 * 100.0 * 4e-5;
+        assert!((surface - want).abs() < 1e-12, "{surface} against {want}");
+        assert!(
+            (sum.inflow - want).abs() < 1e-12,
+            "{} against {want}",
+            sum.inflow
+        );
+        for bad in [
+            json.replace("[450, 0]", "[250, 0]"),
+            json.replace("1e-5]", "-1e-5]"),
+        ] {
+            assert!(matches!(
+                parse_coupling_in(&bad, &d),
+                Err(ModelError::Unsupported(_))
+            ));
+        }
+        std::fs::write(d.join("w3.asc"), ascii(6, 4, 0.0, 0.0, 1.0, |_, _| 1.5)).expect("write");
+        assert!(matches!(
+            parse_coupling_in(&json.replace("w1.asc", "w3.asc"), &d),
+            Err(ModelError::Unsupported(_))
+        ));
+    }
+
+    /// An outfall onto the surface (spec 7) empties into the cell holding it, so nothing
+    /// leaves the model; and a pump switched on by a control rule (spec 6.2) runs in a coupled
+    /// model: no water reaches the surface before the rule's time.
+    #[test]
+    fn outfall_onto_the_surface_and_a_control_rule() {
+        let d = dir("outfall");
+        std::fs::write(
+            d.join("net.inp"),
+            "[OPTIONS]\nFLOW_UNITS CMS\nFLOW_ROUTING DYNWAVE\nSTART_DATE 01/01/2000\nSTART_TIME 00:00\n\
+             END_DATE 01/01/2000\nEND_TIME 00:10\nRULE_STEP 0:00:10\n\
+             [JUNCTIONS]\nM1 -2.0 10 0 0 0\nJ2 -2.5 2.5 0 0 0\n\
+             [OUTFALLS]\nO1 -3.0 FREE NO\n\
+             [PUMPS]\nPU1 M1 J2 PC OFF 0 0\n\
+             [CURVES]\nPC PUMP2 0 0.01\nPC 5 0.01\n\
+             [CONDUITS]\nP1 J2 O1 50.0 0.013 0 0 0 0\n\
+             [XSECTIONS]\nP1 CIRCULAR 0.3 0 0 0 1\n\
+             [INFLOWS]\nM1 FLOW \"\" FLOW 1.0 1.0 0.01\n\
+             [CONTROLS]\nRULE R1\nIF SIMULATION TIME > 0.0833333333\nTHEN PUMP PU1 STATUS = ON\n",
+        )
+        .expect("write");
+        let json = r#"{
+          "surface": {"x0": 0.0, "x1": 6.0, "y0": 0.0, "y1": 4.0, "cell_size": 1.0,
+                      "manning_n": 0.03, "bed": {"type": "flat", "z": -3.5},
+                      "boundaries": {"left": "wall", "right": "wall", "top": "wall",
+                                     "bottom": "wall"}},
+          "network_inp": "net.inp",
+          "surface_outfalls": [{"id": "O1", "x": 5.5, "y": 0.5}],
+          "duration_s": 600, "output_interval_s": 60
+        }"#;
+        let mut cm = parse_coupling_in(json, &d).expect("parses");
+        assert!(cm.controls.is_some());
+        assert!(cm.model.outfalls.is_empty());
+        let mut s = cm.initial_state();
+        let span = Span {
+            end: Some(300.0),
+            ..Span::default()
+        };
+        let (_, _, t) =
+            simulate_coupled_span(&mut cm, &mut s, 5.0, 0.9, &StepOptions::default(), &span)
+                .expect("runs");
+        assert!((t - 300.0).abs() < 1e-9);
+        assert_eq!(
+            cm.stored(&s).1,
+            0.0,
+            "no water on the surface before the pump starts"
+        );
+        let span = Span {
+            start: 300.0,
+            ..Span::default()
+        };
+        let (_, sum, _) =
+            simulate_coupled_span(&mut cm, &mut s, 5.0, 0.9, &StepOptions::default(), &span)
+                .expect("runs");
+        let (network, surface) = cm.stored(&s);
+        assert!(surface > 0.5, "surface {surface} m³");
+        assert_eq!(sum.outflow, 0.0);
+        assert!(sum.mass_error < 1e-9, "{sum:?}");
+        // All the inflow since the rule fired is in the network or on the surface.
+        assert!(
+            (network + surface - 6.0).abs() < 1e-6,
+            "{network} + {surface}"
+        );
+        let unknown = json.replace("\"id\": \"O1\"", "\"id\": \"M1\"");
+        assert!(matches!(
+            parse_coupling_in(&unknown, &d),
             Err(ModelError::Unsupported(_))
         ));
     }

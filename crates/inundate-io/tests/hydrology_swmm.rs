@@ -435,3 +435,69 @@ fn rdii_si_is_epa_swmm() {
     rdii_identical("rdii_si");
     identical("rdii_si");
 }
+
+/// OpenSWMM 6's rain scale factor, a tenth field on a `FILE` gage, multiplies the gage's
+/// rainfall: with a scale of 3 on G2, every subcatchment on G2 reports three times EPA SWMM's
+/// rainfall and every other subcatchment the same; with a scale of 1 the deck is EPA SWMM's to
+/// the bit. A negative scale is refused.
+#[test]
+fn openswmm_rain_scale_multiplies_a_gage() {
+    let dir = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/swmm"));
+    let deck = std::fs::read_to_string(dir.join("rain_files_si.inp")).expect("deck");
+    let line = "G2  VOLUME      0:15  1.0  FILE  rain_std.dat        B2      MM";
+    assert!(deck.contains(line));
+    let rain = |text: &str| {
+        let rep = parse_inp_in(text, None, Some(dir))
+            .expect("parses")
+            .runoff
+            .expect("has subcatchments");
+        (rep.subcatch_ids.clone(), rep.record.reports)
+    };
+    let (ids, base) = rain(&deck);
+    let (_, one) = rain(&deck.replace(line, &format!("{line} * 1")));
+    assert_eq!(base, one);
+    let (_, three) = rain(&deck.replace(line, &format!("{line} * 3")));
+    let on_g2: Vec<bool> = {
+        let sub = deck
+            .split("[SUBCATCHMENTS]")
+            .nth(1)
+            .expect("subcatchments")
+            .split('[')
+            .next()
+            .unwrap_or("");
+        ids.iter()
+            .map(|id| {
+                sub.lines()
+                    .map(|l| {
+                        l.split(';')
+                            .next()
+                            .unwrap_or("")
+                            .split_whitespace()
+                            .collect::<Vec<_>>()
+                    })
+                    .any(|f| f.len() > 1 && f[0] == id && f[1] == "G2")
+            })
+            .collect()
+    };
+    assert!(on_g2.iter().any(|&b| b) && on_g2.iter().any(|&b| !b));
+    let mut wet = 0;
+    for ((_, b), (_, s)) in base.iter().zip(&three) {
+        for (j, (rb, rs)) in b.iter().zip(s).enumerate() {
+            if on_g2[j] {
+                assert!((rs.rainfall - 3.0 * rb.rainfall).abs() <= 1e-5 * rb.rainfall.max(1e-6));
+                wet += usize::from(rb.rainfall > 0.0);
+            } else {
+                assert_eq!(rs.rainfall, rb.rainfall);
+            }
+        }
+    }
+    assert!(wet > 0);
+    assert!(
+        parse_inp_in(
+            &deck.replace(line, &format!("{line} * -1")),
+            None,
+            Some(dir)
+        )
+        .is_err()
+    );
+}

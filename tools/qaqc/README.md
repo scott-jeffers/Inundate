@@ -46,6 +46,15 @@ inundate-qaqc run C:\Models\model.inp --engines swmm5,openswmm,inundate,inundate
 inundate-qaqc compare C:\Models\model.inp RUN_A RUN_B --kind link --var flow
 ```
 
+To add results made elsewhere (a long run on another machine, or an Inundate coupled run of a model converted from an OpenSWMM `.inp` by `scripts/openswmm2d.py`) as a run of a model, so they can be compared with its other runs node by node and link by link:
+
+```powershell
+inundate-qaqc import C:\Models\Bellinge\BellingeSWMM_v021_nopervious.inp --engine openswmm --results b.out --surface BellingeSWMM_v021_nopervious.2d.h5 --log b.rpt
+inundate-qaqc import C:\Models\Bellinge\BellingeSWMM_v021_nopervious.inp --engine inundate --results res.csv --coupling coupling.json --log couple.log
+```
+
+The surfaces of two imported runs are drawn on their own meshes; B − A of a surface needs both runs on the same mesh.
+
 ## Bellinge example
 
 `examples/bellinge.py OUT_DIR` downloads OpenSWMM's bundled Bellinge 1D/2D example (the storm of 29 June 2012) and writes two models to add to the dashboard:

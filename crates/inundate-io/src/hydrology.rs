@@ -1293,9 +1293,21 @@ fn read_file_gage(
         .find(|(st, _, _)| st == station)
         .expect("read above")
         .2;
+    // OpenSWMM 6 reads a tenth field, a rain scale factor that multiplies the gage's record
+    // ("Rainfall Scaling Factors" in its report). EPA SWMM 5.2.4 ignores it; it is read here so
+    // that such a file is run as OpenSWMM runs it, not silently at another rainfall.
+    let scale = match r.get(9) {
+        None => 1.0,
+        Some(v) => get_double(v)
+            .filter(|x| *x >= 0.0 && x.is_finite())
+            .ok_or_else(|| format!("rain gage {}: rain scale factor {v}", r[0]))?,
+    };
+    if r.len() > 10 {
+        return Err(format!("rain gage {}: too many fields", r[0]));
+    }
     series.push(Series {
         x: rec.values.iter().map(|v| v.0).collect(),
-        y: rec.values.iter().map(|v| f64::from(v.1)).collect(),
+        y: rec.values.iter().map(|v| f64::from(v.1) * scale).collect(),
         ..Series::default()
     });
     let mut g = Gage::new(series.len() - 1, RainType::Volume, rec.interval, scf);

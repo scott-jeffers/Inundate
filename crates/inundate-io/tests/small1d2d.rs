@@ -48,7 +48,8 @@ fn manhole_depths(csv: &str) -> std::collections::BTreeMap<String, Vec<f64>> {
 
 /// The explicit surface (spec 4.5) conserves the water and keeps each manhole's depth near the
 /// implicit surface's: on this model at 10 s sync steps, the root-mean-square difference over
-/// the hour is at most 0.038 m (M3; `docs/results/explicit-surface.md`).
+/// the hour is at most 0.050 m (M5, with the orifice-only manholes of PR 131; it was 0.061 m
+/// before friction became implicit in |Q|, `docs/results/explicit-surface.md`).
 #[test]
 fn plane_h20_explicit_surface_balances_and_follows_the_implicit() {
     let dir =

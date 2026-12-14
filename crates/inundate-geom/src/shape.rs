@@ -21,7 +21,7 @@
 //! Depths are split into **pieces** on which the width is monotone (and smooth), the knots of
 //! [`ShapedVolume`]'s convex split.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use crate::swmm_tables as t;
 use crate::{VolumeFn, circle_area, circle_perimeter};
@@ -107,6 +107,19 @@ pub struct Shape {
     curve: Option<Arc<CustomCurve>>,
     /// `Irregular` only: the transect (see [`TransectCurve`]).
     transect: Option<Arc<TransectCurve>>,
+    /// [`Shape::section_factor_peak`], found on first use.
+    factor_peak: PeakCache,
+}
+
+/// A computed-once value that depends only on the rest of the shape, so it takes no part in
+/// equality: two shapes are equal whether or not either has computed it.
+#[derive(Debug, Clone, Default)]
+struct PeakCache(OnceLock<f64>);
+
+impl PartialEq for PeakCache {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
 }
 
 /// A `CUSTOM` shape's width polyline in metres, as pieces between its distinct depths
@@ -325,6 +338,30 @@ impl Shape {
         self.y_full
     }
 
+    /// The first depth of greatest section factor `A R^(2/3)` on a grid of 2000 depths below
+    /// full, or just below full if that is greatest: the top of the depth range over which
+    /// the Manning flow increases. Computed on first use and kept with the shape.
+    #[must_use]
+    pub fn section_factor_peak(&self) -> f64 {
+        *self.factor_peak.0.get_or_init(|| {
+            let d = self.depth();
+            let factor = |h: f64| {
+                let a = self.area(h);
+                a * (a / self.perimeter(h)).powf(2.0 / 3.0)
+            };
+            let top = (1.0 - 1e-12) * d;
+            let mut best = (top, factor(top));
+            for i in 1..2000 {
+                let h = d * f64::from(i) / 2000.0;
+                let f = factor(h);
+                if f > best.1 {
+                    best = (h, f);
+                }
+            }
+            best.0
+        })
+    }
+
     /// Full area, m².
     #[must_use]
     pub fn full_area(&self) -> f64 {
@@ -361,6 +398,7 @@ impl Shape {
             aux: s,
             curve: None,
             transect: None,
+            factor_peak: PeakCache::default(),
         })
     }
 
@@ -389,6 +427,7 @@ impl Shape {
             aux: r,
             curve: None,
             transect: None,
+            factor_peak: PeakCache::default(),
         })
     }
 
@@ -417,6 +456,7 @@ impl Shape {
             aux: r,
             curve: None,
             transect: None,
+            factor_peak: PeakCache::default(),
         })
     }
 
@@ -441,6 +481,7 @@ impl Shape {
             aux: d,
             curve: None,
             transect: None,
+            factor_peak: PeakCache::default(),
         })
     }
 
@@ -464,6 +505,7 @@ impl Shape {
             aux: c,
             curve: None,
             transect: None,
+            factor_peak: PeakCache::default(),
         })
     }
 
@@ -488,6 +530,7 @@ impl Shape {
             aux: m,
             curve: None,
             transect: None,
+            factor_peak: PeakCache::default(),
         })
     }
 
@@ -678,6 +721,7 @@ impl Shape {
                 perim,
             })),
             transect: None,
+            factor_peak: PeakCache::default(),
         })
     }
 
@@ -803,6 +847,7 @@ impl Shape {
             aux: 0.0,
             curve: None,
             transect: Some(Arc::new(tc)),
+            factor_peak: PeakCache::default(),
         })
     }
 
@@ -824,6 +869,7 @@ impl Shape {
             aux: 0.0,
             curve: None,
             transect: None,
+            factor_peak: PeakCache::default(),
         }
     }
 

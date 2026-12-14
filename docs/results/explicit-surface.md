@@ -2,6 +2,30 @@
 
 **The explicit surface (`inundate couple --explicit-surface`, spec 4.5, design `docs/design/explicit-surface.md`) runs the three small MeshKit models in 0.15, 0.69 and 3.11 s on one thread, against 0.80, 5.40 and 27.87 s for the implicit surface and 0.14, 0.58 and 3.77 s for OpenSWMM 6 on one thread. So on one thread it is 5 to 9 times faster than the implicit surface, level with OpenSWMM on the two smaller models (1.07 and 1.20 times its time) and faster on the largest (0.82 times). Its manhole depths are as close to the implicit surface at 0.5 s steps as the implicit surface's own default run: worst root-mean-square difference 0.028, 0.024 and 0.025 m, against 0.035, 0.025 and 0.024 m. The explicit surface does not use threads yet, so against OpenSWMM on four threads it is 1.1 to 1.9 times slower.** The implicit surface stays the default and its results are unchanged (byte-identical output on plane_h20 and plane_h10).
 
+## Benchmark1D2D under `--explicit-surface` (2026-12-14)
+
+`COUPLE_FLAGS=--explicit-surface SKIP_SLOW=1 scripts/score_benchmark1d2d.sh BENCH OUT`, main `a1b0748`, benchmark pinned at `ee4ac22`. `COUPLE_FLAGS` is new in this change. It adds options to the `inundate couple` runs only; the 1D cases and A2A-001 (its own example program) run as in the gate. The implicit default passes all 13 expected cases. The explicit surface passes 9:
+
+| case | what it tests | explicit surface |
+| :--- | :--- | :--- |
+| A12-011 | flood draining into a pipe | pass (final level 0.0037 m, volume −1.5 %) |
+| A12-012 | surcharge and return | pass |
+| A1F-043 | lake at rest over an emerged bump | pass (exact) |
+| A12-010 | manhole surcharge onto a street | **fail**: street depth off by 5.1 mm (limit 3 mm); exchange flow and balance pass |
+| A1F-001 | MacDonald 1D backwater, Fr ≈ 0.1 | **fail**: L1 depth passes (8.5 mm), but the stored volume is 0.94 % low (limit 0.1 %) and the error does not fall with the cell size |
+| A2A-010 | MacDonald 2D | **fail**: L1 depth 0.076 m (limit 0.01), volume 4.1 % off, no convergence |
+| A1F-040 | subcritical flow over a bump, frictionless | **fail**: L1 depth 2.5 m. 465 m³ entered against the 265 m³ prescribed: the outlet's fixed-depth face oscillates (103,358 of 3.4 million updates over their stable step) |
+| A1F-010 | Ritter dry-bed dam break, frictionless (known failure for the implicit surface too) | fails worse: front 231 m off |
+
+The 1D cases (A1D-001 to 005) are unaffected and pass.
+
+Two causes, both open items of the design:
+
+1. **No advection.** Local inertial drops `∂(q²/h)/∂x`. MacDonald's steady profiles depend on it: at Fr ≈ 0.1 it shifts the water surface slope by about Fr² ≈ 1 %, the size of A1F-001's volume error. Flow over a bump is Bernoulli flow, which needs it entirely. The error is in the model, not the discretisation, so refinement does not reduce it. That matches the failed convergence tests.
+2. **No damping without friction.** With `n = 0`, the friction term that holds the Bates update stable is absent, and the update oscillates at a fixed-head face (A1F-040, A1F-010). de Almeida et al. (2012) add a θ-weighted spatial average of `q` for exactly this.
+
+The explicit surface handles the small 1D/2D models and the coupled cases (A12-011, A12-012) well, and is close on A12-010. It is not yet fit for flows where inertia matters. That rules it out as a default and points to the next step: explicit advection and θ-damping, designed first (design Section 1).
+
 ## Update 4: the network step solves its groups directly (2026-12-14)
 
 The explicit surface's network step solves the network with its islands: groups of a few to about 200 rows, 26,500 linear solves per hour on plane_h5. The islands' 2D rows have four neighbours each. That density sent them to Jacobi-preconditioned conjugate gradients, at 155,775 iterations per run. They now go to the direct `LDLᵀ` solver (spec 5.1, `direct_rows` = 2,000 for this step only). Instructions counted by callgrind on one thread, plane_h5:
@@ -151,7 +175,7 @@ python3 scripts/small1d2d/compare.py ref05.csv implicit.csv explicit.csv --opens
 
 ## Next
 
-1. The network step (with its islands) is now the largest serial part: about 1 s of plane_h5's run.
+1. The network step (with its islands) is the largest serial part; PR 140 cut it by 31 %.
 2. A faster results writer: a quarter of the explicit run is formatting CSV.
-3. Explicit advection, if a case shows local inertial is not enough.
-4. The Benchmark1D2D 2D and coupled cases under `--explicit-surface`, before it could be a default anywhere.
+3. Explicit advection and θ-damping (de Almeida et al. 2012): Benchmark1D2D shows local inertial is not enough (A1F-001, A1F-040, A2A-010).
+4. Re-score Benchmark1D2D under `--explicit-surface` after item 3 (section above: 9 of 13 today).

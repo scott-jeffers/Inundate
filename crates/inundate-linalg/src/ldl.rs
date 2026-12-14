@@ -298,9 +298,16 @@ thread_local! {
 }
 
 /// Solves the coupled rows `rows` of `a x = b` directly, leaving the other entries of `x`
-/// unchanged; `false` when the direct solver does not apply (too dense a pattern, too much
-/// fill, or a pivot that is not positive), and then `x` is unchanged.
-pub(crate) fn solve_rows(a: &SymmetricCsr, b: &[f64], x: &mut [f64], rows: &[usize]) -> bool {
+/// unchanged; `false` when the direct solver does not apply (too dense a pattern, unless at
+/// most `any_density` rows, too much fill, or a pivot that is not positive), and then `x` is
+/// unchanged.
+pub(crate) fn solve_rows(
+    a: &SymmetricCsr,
+    b: &[f64],
+    x: &mut [f64],
+    rows: &[usize],
+    any_density: usize,
+) -> bool {
     if rows.is_empty() {
         return true;
     }
@@ -308,7 +315,7 @@ pub(crate) fn solve_rows(a: &SymmetricCsr, b: &[f64], x: &mut [f64], rows: &[usi
         .iter()
         .map(|&i| a.row_ptr[i + 1] - a.row_ptr[i] - 1)
         .sum();
-    if off as f64 > DIRECT_MAX_MEAN_DEGREE * rows.len() as f64 {
+    if rows.len() > any_density && off as f64 > DIRECT_MAX_MEAN_DEGREE * rows.len() as f64 {
         return false;
     }
     let h = hash_of(a, rows);
@@ -429,7 +436,7 @@ mod tests {
                 let want = dense_cholesky_solve(&dense(&a), &b).expect("positive definite");
                 let (_, rows) = a.diagonal_and_coupled_rows();
                 let mut x = vec![0.0; n];
-                if !solve_rows(&a, &b, &mut x, &rows) {
+                if !solve_rows(&a, &b, &mut x, &rows, 0) {
                     // Only a pattern too dense or with too much fill may be refused.
                     let off: usize = rows
                         .iter()
@@ -477,7 +484,7 @@ mod tests {
         let (_, rows) = a.diagonal_and_coupled_rows();
         let b = vec![1.0; n];
         let mut x = vec![0.25; n];
-        assert!(!solve_rows(&a, &b, &mut x, &rows));
+        assert!(!solve_rows(&a, &b, &mut x, &rows, 0));
         assert!(x.iter().all(|&v| v == 0.25));
         let want = dense_cholesky_solve(&dense(&a), &b).expect("positive definite");
         let stats = solve(&a, &b, &mut x, CgOptions::default());
@@ -485,6 +492,40 @@ mod tests {
         for i in 0..n {
             assert!((x[i] - want[i]).abs() <= 1e-9);
         }
+    }
+
+    /// Up to `direct_rows` coupled rows, a dense pattern is solved directly after all.
+    #[test]
+    fn small_dense_patterns_go_direct_when_asked() {
+        let n = 12;
+        let mut rng = Lcg(3);
+        let edges: Vec<(usize, usize)> = (0..n)
+            .flat_map(|i| (i + 1..n).map(move |j| (i, j)))
+            .collect();
+        let a = network(n, &edges, &mut rng);
+        let b = vec![1.0; n];
+        let want = dense_cholesky_solve(&dense(&a), &b).expect("positive definite");
+        let mut x = vec![0.0; n];
+        let opts = CgOptions {
+            direct_rows: n,
+            ..CgOptions::default()
+        };
+        let stats = solve(&a, &b, &mut x, opts);
+        assert!(stats.converged && stats.iterations == 0, "{stats:?}");
+        for i in 0..n {
+            assert!((x[i] - want[i]).abs() <= 1e-9);
+        }
+        let mut x = vec![0.0; n];
+        let stats = solve(
+            &a,
+            &b,
+            &mut x,
+            CgOptions {
+                direct_rows: n - 1,
+                ..opts
+            },
+        );
+        assert!(stats.iterations > 0, "{stats:?}");
     }
 
     /// A matrix that is not positive definite is refused, with `x` unchanged.
@@ -502,7 +543,7 @@ mod tests {
         );
         let (_, rows) = a.diagonal_and_coupled_rows();
         let mut x = vec![0.5; 3];
-        assert!(!solve_rows(&a, &[1.0, 1.0, 1.0], &mut x, &rows));
+        assert!(!solve_rows(&a, &[1.0, 1.0, 1.0], &mut x, &rows, 0));
         assert_eq!(x, vec![0.5; 3]);
     }
 }

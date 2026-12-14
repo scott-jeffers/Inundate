@@ -2,6 +2,18 @@
 
 **The explicit surface (`inundate couple --explicit-surface`, spec 4.5, design `docs/design/explicit-surface.md`) runs the three small MeshKit models in 0.15, 0.69 and 3.11 s on one thread, against 0.80, 5.40 and 27.87 s for the implicit surface and 0.14, 0.58 and 3.77 s for OpenSWMM 6 on one thread. So on one thread it is 5 to 9 times faster than the implicit surface, level with OpenSWMM on the two smaller models (1.07 and 1.20 times its time) and faster on the largest (0.82 times). Its manhole depths are as close to the implicit surface at 0.5 s steps as the implicit surface's own default run: worst root-mean-square difference 0.028, 0.024 and 0.025 m, against 0.035, 0.025 and 0.024 m. The explicit surface does not use threads yet, so against OpenSWMM on four threads it is 1.1 to 1.9 times slower.** The implicit surface stays the default and its results are unchanged (byte-identical output on plane_h20 and plane_h10).
 
+## Update 4: the network step solves its groups directly (2026-12-14)
+
+The explicit surface's network step solves the network with its islands: groups of a few to about 200 rows, 26,500 linear solves per hour on plane_h5. The islands' 2D rows have four neighbours each. That density sent them to Jacobi-preconditioned conjugate gradients, at 155,775 iterations per run. They now go to the direct `LDLᵀ` solver (spec 5.1, `direct_rows` = 2,000 for this step only). Instructions counted by callgrind on one thread, plane_h5:
+
+| | before | after |
+| :--- | ---: | ---: |
+| network step | 9.77 × 10⁹ | 6.76 × 10⁹ (−31 %) |
+| linear solves inside it | 3.52 × 10⁹ | 0.65 × 10⁹ |
+| whole run | 37.8 × 10⁹ | 34.8 × 10⁹ (−8 %) |
+
+Manhole depths on plane_h10 are unchanged to the millimetre against the 0.5 s reference (worst RMS 0.031 m before and after). The default implicit output is byte-identical to main (plane_h10, 1 and 4 threads). The network step runs on one thread, so this also shortens the four-thread run's serial part.
+
 ## Update 3: a leaner surface step (2026-12-14)
 
 Two changes cut the surface's work. The tier-smoothing sweeps now run in place and visit only the cells that can still fall (design Section 4). The friction term's cube root is now a short, portable routine: a bit-level first guess and three Halley steps, within 4 ulp of the library's `cbrt` across 10⁻³⁰⁰ to 10³⁰⁰ (test `cbrt_pos_matches_the_library`). The library routine had been an eighth of the surface's instructions.

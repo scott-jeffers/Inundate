@@ -333,6 +333,9 @@ pub struct CgOptions {
     pub atol: f64,
     /// Iteration limit.
     pub max_iter: usize,
+    /// In [`solve`], systems of at most this many coupled rows go to the direct solver
+    /// whatever their density (spec 5.1); `0`: only sparse networks do.
+    pub direct_rows: usize,
 }
 
 impl Default for CgOptions {
@@ -341,6 +344,7 @@ impl Default for CgOptions {
             rtol: 1e-13,
             atol: 0.0,
             max_iter: 10_000,
+            direct_rows: 0,
         }
     }
 }
@@ -610,7 +614,7 @@ pub fn solve_reusing(
         a.diagonal_and_coupled_rows_into(&mut s.diag, &mut s.active);
         s.saved.clear();
         s.saved.extend_from_slice(x);
-        if !ldl::solve_rows(a, b, x, &s.active) {
+        if !ldl::solve_rows(a, b, x, &s.active, opts.direct_rows) {
             return None;
         }
         // Rows that are their own equation, as in `pcg`.

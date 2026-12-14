@@ -49,6 +49,7 @@ fn pcg_matches_cholesky() {
                 rtol: 1e-14,
                 atol: 0.0,
                 max_iter: 20 * n,
+                direct_rows: 0,
             },
         );
         let err: Vec<f64> = x.iter().zip(&exact).map(|(x, y)| x - y).collect();

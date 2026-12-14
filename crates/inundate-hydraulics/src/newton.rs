@@ -104,6 +104,7 @@ impl Default for NewtonOptions {
                 rtol: 1e-10,
                 atol: 0.0,
                 max_iter: 10_000,
+                direct_rows: 0,
             },
             warm_start: true,
             plain_newton_steps: PLAIN_NEWTON_STEPS,

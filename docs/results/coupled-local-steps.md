@@ -32,4 +32,6 @@ OpenSWMM 6's Bellinge example converted by `scripts/openswmm2d.py ... mesh ... -
 - Systems under 4,096 volumes take the same steps as before. The Bellinge pipes-only run (`network.inp`, 6 h, 1,020 nodes) writes a byte-identical results file.
 - `cargo test` for `inundate-hydraulics`, `inundate-linalg` and `inundate-io` passes; the new test `local_steps_reach_the_nested_solution_on_a_large_system` compares local steps with the nested iteration on an 80 × 60 grid.
 
-FULL_RUNS
+## Not measured
+
+The full 6-hour Bellinge run and Exton_2D's 2 hours were started and stopped before they finished, at the owner's request to stop long runs. Only the storm window above is measured.

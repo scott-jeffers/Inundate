@@ -9,6 +9,7 @@
 
 use super::{ModelError, RawNetwork, build_model};
 use crate::inp::Span;
+use inundate_hydraulics::explicit::{ExplicitOptions, ExplicitReport, ExplicitSurface};
 use inundate_hydraulics::step::{
     End, Network, SolverWork, State, StepOptions, Structure, StructureKind, stable_dt, step,
 };
@@ -277,6 +278,10 @@ pub struct CoupledModel {
     pub duration_s: f64,
     /// Output interval, s.
     pub output_interval_s: f64,
+    /// Advance the surface explicitly with local time steps instead of in the implicit step
+    /// (spec 4.5, `docs/design/explicit-surface.md`). `None` (the default): the implicit,
+    /// monolithic coupling of spec 7.
+    pub explicit_surface: Option<ExplicitOptions>,
 }
 
 /// Builds a coupled model from Benchmark1D2D `coupling.json` text.
@@ -902,6 +907,7 @@ pub fn parse_coupling_in(json: &str, base: &std::path::Path) -> Result<CoupledMo
         sources,
         duration_s: raw.duration_s,
         output_interval_s: raw.output_interval_s,
+        explicit_surface: None,
     })
 }
 
@@ -920,6 +926,8 @@ pub struct CoupledSummary {
     pub outflow: f64,
     /// Solver work over all steps.
     pub work: SolverWork,
+    /// The explicit surface's base steps and face updates (spec 4.5), if it ran.
+    pub surface_work: (usize, usize),
 }
 
 impl CoupledModel {
@@ -1124,8 +1132,16 @@ pub fn simulate_coupled_span(
         inflow: 0.0,
         outflow: 0.0,
         work: SolverWork::default(),
+        surface_work: (0, 0),
     };
     let opts = &StepOptions { g: cm.g, ..*opts };
+    let mut split = match cm.explicit_surface {
+        Some(e) => Some(
+            Split::new(&cm.model.net, cm.nodes, e, e.island_area)
+                .map_err(ModelError::Unsupported)?,
+        ),
+        None => None,
+    };
     let surface_only = cm.nodes == 0 && cm.exchanges.is_empty();
     let strip = surface_only && cm.grid.ny == 1;
     let mut csv = String::from(if strip {
@@ -1149,7 +1165,10 @@ pub fn simulate_coupled_span(
         // Split what is left of the output interval into equal steps no longer than the
         // limits, rather than ending it with a short step: a step much shorter than its
         // neighbours samples the near-field of a point source at a different phase.
-        let limit = stable_dt(&cm.model.net, state, opts, courant);
+        let limit = match &mut split {
+            Some(sp) => sp.stable_dt(&cm.model.net, state, opts, courant),
+            None => stable_dt(&cm.model.net, state, opts, courant),
+        };
         let cap = dt_max.min(limit);
         if limit < dt_max {
             sum.courant_limited += 1;
@@ -1184,7 +1203,17 @@ pub fn simulate_coupled_span(
                 }
             }
         }
-        let r = step(&cm.model.net, state, &sources, dt, opts).map_err(|e| {
+        let r = match &mut split {
+            Some(sp) => sp
+                .step(&cm.model.net, state, &sources, dt, opts)
+                .map(|(r, e)| {
+                    sum.surface_work.0 += e.base_steps;
+                    sum.surface_work.1 += e.face_updates;
+                    r
+                }),
+            None => step(&cm.model.net, state, &sources, dt, opts).map_err(|e| e.to_string()),
+        }
+        .map_err(|e| {
             ModelError::Unsupported(format!("step from t = {t} s, dt = {dt} s failed: {e}"))
         })?;
         sum.steps += 1;
@@ -1216,6 +1245,256 @@ pub fn simulate_coupled_span(
         }
     }
     Ok((csv, sum, t))
+}
+
+/// Least number of rings of face neighbours in an island (spec 4.5): one ring (the cell and
+/// its four neighbours) did not bring manhole depths on the small 1D/2D models nearer the
+/// implicit surface's (`docs/design/explicit-surface.md`).
+const MIN_ISLAND_RINGS: usize = 2;
+
+/// A coupled step split in two (spec 4.5, `docs/design/explicit-surface.md`): the network's
+/// implicit step, with the surface cells its links touch, and an island of cells around each
+/// cell a network node exchanges with, as volumes joined by their faces; then the explicit
+/// surface over the same interval, with the island faces left as the network step set them.
+struct Split {
+    surface: ExplicitSurface,
+    opts: ExplicitOptions,
+    /// Number of network nodes (the first volumes).
+    nodes: usize,
+    /// The surface cells in the network step, as volume indices, in increasing order.
+    cells: Vec<usize>,
+    /// The faces in the network step (both ends among `cells` or a fixed head), as face
+    /// indices.
+    faces: Vec<usize>,
+    /// For each of those faces, its neighbours along its axis (`prev`, `next`) that lie
+    /// outside the islands: their flows are the known flows beyond it (spec 3.2, `beyond`).
+    outer: Vec<[Option<usize>; 2]>,
+    /// The network step's volumes and faces; its conduits and structures are copied from the
+    /// model's before each step, as controls change their settings.
+    sub: Network,
+}
+
+impl Split {
+    /// `island_area`: each island grows by whole rings of face neighbours, at least
+    /// [`MIN_ISLAND_RINGS`], until its plan area reaches this, m².
+    fn new(
+        net: &Network,
+        nodes: usize,
+        opts: ExplicitOptions,
+        island_area: f64,
+    ) -> Result<Self, String> {
+        let ncell = net.volumes.len() - nodes;
+        let cell_of = |e: End| match e {
+            End::Volume(i) if i >= nodes => Some(i - nodes),
+            _ => None,
+        };
+        let node_of = |e: End| matches!(e, End::Volume(i) if i < nodes);
+        // Face neighbours of each cell.
+        let mut nbr: Vec<Vec<usize>> = vec![Vec::new(); ncell];
+        for f in &net.faces {
+            if let (Some(a), Some(b)) = (cell_of(f.from), cell_of(f.to)) {
+                nbr[a].push(b);
+                nbr[b].push(a);
+            }
+        }
+        let area = |c: usize| net.volumes[nodes + c].full_area();
+        let mut member = vec![false; ncell];
+        let ends = net
+            .conduits
+            .iter()
+            .map(|c| (c.from, c.to))
+            .chain(net.structures.iter().map(|s| (s.from, s.to)));
+        for (from, to) in ends {
+            for (e, other) in [(from, to), (to, from)] {
+                let Some(c) = cell_of(e) else { continue };
+                member[c] = true;
+                if !node_of(other) {
+                    continue;
+                }
+                // An island around a cell that exchanges with a node.
+                let (mut ring, mut seen, mut total) = (vec![c], vec![c], area(c));
+                let mut rings = 0;
+                while (rings < MIN_ISLAND_RINGS || total < island_area) && !ring.is_empty() {
+                    rings += 1;
+                    let mut next = Vec::new();
+                    for &r in &ring {
+                        for &n in &nbr[r] {
+                            if !seen.contains(&n) {
+                                seen.push(n);
+                                next.push(n);
+                                total += area(n);
+                            }
+                        }
+                    }
+                    ring = next;
+                }
+                for n in seen {
+                    member[n] = true;
+                }
+            }
+        }
+        let cells: Vec<usize> = (0..ncell)
+            .filter(|&c| member[c])
+            .map(|c| c + nodes)
+            .collect();
+        let local = |e: End| match e {
+            End::Volume(i) if i >= nodes => cells.binary_search(&i).ok().map(|k| nodes + k),
+            End::Volume(_) => None,
+            End::Head(_) => Some(usize::MAX),
+        };
+        let faces: Vec<usize> = (0..net.faces.len())
+            .filter(|&k| {
+                let f = &net.faces[k];
+                let (a, b) = (local(f.from), local(f.to));
+                a.is_some() && b.is_some() && (a, b) != (Some(usize::MAX), Some(usize::MAX))
+            })
+            .collect();
+        let mut frozen = vec![false; net.faces.len()];
+        for &k in &faces {
+            frozen[k] = true;
+        }
+        let surface = ExplicitSurface::new(net, nodes, &frozen)?;
+        let map_face = |k: Option<usize>| k.and_then(|k| faces.binary_search(&k).ok());
+        let outside = |k: Option<usize>| k.filter(|k| faces.binary_search(k).is_err());
+        let outer = faces
+            .iter()
+            .map(|&k| [outside(net.faces[k].prev), outside(net.faces[k].next)])
+            .collect();
+        let map_end = |e: End| match e {
+            End::Volume(i) if i >= nodes => {
+                End::Volume(nodes + cells.binary_search(&i).expect("an island cell"))
+            }
+            e => e,
+        };
+        let sub = Network {
+            volumes: net.volumes[..nodes]
+                .iter()
+                .chain(cells.iter().map(|&i| &net.volumes[i]))
+                .cloned()
+                .collect(),
+            conduits: Vec::new(),
+            structures: Vec::new(),
+            // Advection along a face reaches the faces beyond the island through their known
+            // flows (`beyond`, set before each step); the cross terms see none there.
+            faces: faces
+                .iter()
+                .map(|&k| {
+                    let mut f = net.faces[k].clone();
+                    (f.from, f.to) = (map_end(f.from), map_end(f.to));
+                    f.prev = map_face(f.prev);
+                    f.next = map_face(f.next);
+                    f.side = f.side.map(map_face);
+                    f.corner = f.corner.map(|c| c.map(map_face));
+                    f
+                })
+                .collect(),
+        };
+        Ok(Self {
+            surface,
+            opts,
+            nodes,
+            cells,
+            faces,
+            outer,
+            sub,
+        })
+    }
+
+    /// Copies the model's conduits and structures into the network step, with their ends
+    /// among its volumes.
+    fn refresh(&mut self, net: &Network) {
+        let (nodes, cells) = (self.nodes, &self.cells);
+        let map = |e: End| match e {
+            End::Volume(i) if i >= nodes => End::Volume(
+                nodes
+                    + cells
+                        .binary_search(&i)
+                        .expect("every link end is a network-step cell"),
+            ),
+            e => e,
+        };
+        self.sub.conduits.clone_from(&net.conduits);
+        for c in &mut self.sub.conduits {
+            (c.from, c.to) = (map(c.from), map(c.to));
+        }
+        self.sub.structures.clone_from(&net.structures);
+        for s in &mut self.sub.structures {
+            (s.from, s.to) = (map(s.from), map(s.to));
+        }
+    }
+
+    fn sub_state(&self, state: &State) -> State {
+        let links = self.sub.conduits.len() + self.sub.structures.len();
+        let nl0 = links;
+        State {
+            eta: state.eta[..self.nodes]
+                .iter()
+                .chain(self.cells.iter().map(|&i| &state.eta[i]))
+                .copied()
+                .collect(),
+            q: state.q[..links]
+                .iter()
+                .chain(self.faces.iter().map(|&k| &state.q[nl0 + k]))
+                .copied()
+                .collect(),
+            face_area: Vec::new(),
+            conduit_area: state.conduit_area.clone(),
+        }
+    }
+
+    /// The network step's Courant limit: the surface outside the islands sets none (its
+    /// local steps keep it stable within any sync step).
+    fn stable_dt(&mut self, net: &Network, state: &State, opts: &StepOptions, courant: f64) -> f64 {
+        self.refresh(net);
+        stable_dt(&self.sub, &self.sub_state(state), opts, courant)
+    }
+
+    fn step(
+        &mut self,
+        net: &Network,
+        state: &mut State,
+        sources: &[f64],
+        dt: f64,
+        opts: &StepOptions,
+    ) -> Result<(inundate_hydraulics::step::StepReport, ExplicitReport), String> {
+        self.refresh(net);
+        let links = self.sub.conduits.len() + self.sub.structures.len();
+        for (f, out) in self.sub.faces.iter_mut().zip(&self.outer) {
+            f.beyond = out.map(|k| k.map(|k| state.q[links + k]));
+        }
+        let mut s = self.sub_state(state);
+        let sub_sources: Vec<f64> = sources[..self.nodes]
+            .iter()
+            .copied()
+            .chain(self.cells.iter().map(|_| 0.0))
+            .collect();
+        let mut r = step(&self.sub, &mut s, &sub_sources, dt, opts).map_err(|e| e.to_string())?;
+        state.eta[..self.nodes].copy_from_slice(&s.eta[..self.nodes]);
+        for (k, &i) in self.cells.iter().enumerate() {
+            state.eta[i] = s.eta[self.nodes + k];
+        }
+        state.q[..links].copy_from_slice(&s.q[..links]);
+        for (k, &f) in self.faces.iter().enumerate() {
+            state.q[links + f] = s.q[links + k];
+        }
+        state.conduit_area = s.conduit_area;
+        let e = self.surface.advance(
+            &mut state.eta,
+            &mut state.q,
+            &sources[self.nodes..],
+            dt,
+            opts.g,
+            &ExplicitOptions {
+                threads: opts.newton.threads,
+                ..self.opts
+            },
+        );
+        r.boundary_inflow += e.boundary_inflow - e.boundary_outflow;
+        r.boundary_outflow += e.boundary_outflow;
+        r.mass_error += e.unmet_sinks;
+        r.limited_links += e.limited;
+        Ok((r, e))
+    }
 }
 
 #[cfg(test)]

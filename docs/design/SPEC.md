@@ -256,6 +256,10 @@ The user sets the maximum step (CLI `--dt-max`, default 10 s; 30 s for a `.inp` 
 - **Conduits count only where they advect.** A conduit whose mean depth is under `SD_FILM_DEPTH` carries no advection (Section 4.3), so it sets no limit, in `stable_dt` or in the check below; this matches 2D faces, where a film sets none either. Measured on the Bellinge network (`docs/results/conduit-film-courant.md`): a head-of-line pipe with a free drop held a film 3.2e-13 m deep carrying 2.6e-9 m³/s. `Q/A` at that depth was 7e10 m/s, the step was cut to 2.8e-9 s, and the run stopped at t = 94,068 s.
 - A single step that would exceed Courant number 1 under full momentum, for a conduit or for any cell's summed faces, is refused, not taken.
 
+### 4.5 Explicit surface (prototype, off by default)
+
+`inundate couple --explicit-surface` advances the 2D surface explicitly instead: local inertial faces with local time steps, coupled to the implicit network by one network step per sync step (Godunov splitting), in which the cells that links touch, and an island of cells around each exchange with a node, are solved implicitly with the network. Every exchange law of Section 7 is unchanged. The design and its open questions are in `docs/design/explicit-surface.md`; results in `docs/results/explicit-surface.md`. The implicit surface above remains the default, and its results do not change.
+
 ## 5. Solvers
 
 ### 5.1 Linear systems

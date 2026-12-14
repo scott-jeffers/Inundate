@@ -2,7 +2,7 @@
 """Time OpenSWMM 6 and Inundate on the small coupled 1D/2D models (``make_models.py``).
 
 usage: bench.py MODELS_DIR WORK_DIR --inundate BIN [--models plane_h20,plane_h10,plane_h5]
-                [--threads 1,4] [--repeat 1] [--quick]
+                [--threads 1,4] [--repeat 1] [--quick] [--explicit] [--explicit-only]
 
 Each model ``MODELS_DIR/NAME`` is copied to ``WORK_DIR/NAME`` (all outputs go there), and it runs, one after the other (never two at once:
 OpenSWMM's threads spin-wait and slow down badly when another job holds a core):
@@ -13,6 +13,9 @@ OpenSWMM's threads spin-wait and slow down badly when another job holds a core):
   y = 100 m falls mid-cell), each cell one subgrid pixel;
 - Inundate ``couple`` coupled, then on the surface alone (no manholes), and ``run`` on the
   pipes alone, with ``--threads`` set to each ``--threads``.
+
+With ``--explicit`` it also runs ``couple --explicit-surface`` (spec 4.5); with
+``--explicit-only`` only OpenSWMM and that.
 
 It prints a Markdown table of wall times (best of ``--repeat``) and Inundate's work counts,
 and writes it to ``WORK_DIR/bench.md``. ``--quick`` runs only the coupled cases.
@@ -82,6 +85,8 @@ def main():
     ap.add_argument("--threads", default="1,4")
     ap.add_argument("--repeat", type=int, default=1)
     ap.add_argument("--quick", action="store_true")
+    ap.add_argument("--explicit", action="store_true")
+    ap.add_argument("--explicit-only", action="store_true")
     a = ap.parse_args()
     exe = os.path.abspath(a.inundate)
     threads = [int(t) for t in a.threads.split(",")]
@@ -107,12 +112,18 @@ def main():
         json.dump(surf, open(os.path.join(out, "surface_only.json"), "w"), indent=1)
         for t in threads:
             ow, osteps = openswmm(inp, t, a.repeat)
-            iw, iwork = inundate([exe, "couple", "coupling.json", "--threads", str(t),
-                                  "--out", "coupled.csv"], out, a.repeat)
             row = {"model": name, "triangles": ntri, "cells": ncell, "cell_m": cell,
-                   "threads": t, "openswmm_s": ow, "openswmm_steps": osteps,
-                   "inundate_s": iw, **{f"coupled_{k}": v for k, v in iwork.items()}}
-            if not a.quick:
+                   "threads": t, "openswmm_s": ow, "openswmm_steps": osteps}
+            if not a.explicit_only:
+                iw, iwork = inundate([exe, "couple", "coupling.json", "--threads", str(t),
+                                      "--out", "coupled.csv"], out, a.repeat)
+                row.update({"inundate_s": iw, **{f"coupled_{k}": v for k, v in iwork.items()}})
+            if a.explicit or a.explicit_only:
+                ew, ework = inundate([exe, "couple", "coupling.json", "--threads", str(t),
+                                      "--explicit-surface", "--out", "explicit.csv"],
+                                     out, a.repeat)
+                row.update({"explicit_s": ew, "explicit_steps": ework.get("steps")})
+            if not (a.quick or a.explicit_only):
                 sw, swork = inundate([exe, "couple", "surface_only.json", "--threads", str(t),
                                       "--out", "surface.csv"], out, a.repeat)
                 pw, pwork = inundate([exe, "run", "network.inp", "--threads", str(t),
@@ -122,17 +133,22 @@ def main():
             rows.append(row)
             print(json.dumps(row), flush=True)
     lines = ["| model | triangles / cells | threads | OpenSWMM s | Inundate coupled s | ratio "
+             "| Inundate explicit s | ratio "
              "| Inundate surface only s | Inundate pipes only s | Inundate steps "
              "| linear solves coupled / surface | CG iterations coupled / surface |",
-             "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]
+             "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: "
+             "| ---: | ---: |"]
     for r in rows:
         f = lambda k: f"{r[k]:.2f}" if r.get(k) is not None else ""  # noqa: E731
+        ratio = lambda k: (f"{r[k] / r['openswmm_s']:.2f}x"  # noqa: E731
+                           if r.get(k) is not None else "")
         lines.append(
             f"| {r['model']} | {r['triangles']:,} / {r['cells']:,} | {r['threads']} "
-            f"| {f('openswmm_s')} | {f('inundate_s')} | {r['inundate_s'] / r['openswmm_s']:.1f}x "
-            f"| {f('surface_s')} | {f('pipes_s')} | {r.get('coupled_steps')} "
-            f"| {r.get('coupled_linear')} / {r.get('surface_linear', '')} "
-            f"| {r.get('coupled_cg')} / {r.get('surface_cg', '')} |")
+            f"| {f('openswmm_s')} | {f('inundate_s')} | {ratio('inundate_s')} "
+            f"| {f('explicit_s')} | {ratio('explicit_s')} "
+            f"| {f('surface_s')} | {f('pipes_s')} | {r.get('coupled_steps', '')} "
+            f"| {r.get('coupled_linear', '')} / {r.get('surface_linear', '')} "
+            f"| {r.get('coupled_cg', '')} / {r.get('surface_cg', '')} |")
     table = "\n".join(lines) + "\n"
     print(table)
     open(os.path.join(a.work, "bench.md"), "w").write(table)

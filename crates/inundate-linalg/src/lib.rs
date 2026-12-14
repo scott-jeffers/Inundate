@@ -359,6 +359,10 @@ pub struct CgStats {
 /// Jacobi iterations [`pcg`] takes on a large system before it turns to multigrid.
 pub const JACOBI_FIRST: usize = 30;
 
+/// Iterations a kept multigrid hierarchy is given before one is built for the matrix at hand
+/// (spec 5.1). A hierarchy built for the matrix takes about 15 on the systems measured.
+pub const KEPT_MULTIGRID_ITERATIONS: usize = 30;
+
 /// Conjugate gradients over the active rows from the current `x` and its residual `r`, with
 /// preconditioner `m`, for at most `limit` iterations; returns the iterations taken.
 #[allow(clippy::too_many_arguments)]
@@ -427,6 +431,8 @@ pub struct Multigrid {
     pub builds: usize,
     /// Solves that used a kept hierarchy.
     pub reuses: usize,
+    /// Kept hierarchies replaced because they no longer fitted the matrix.
+    pub stale: usize,
 }
 
 /// [`pcg`], keeping its multigrid in `mg` for the next solve: a later solve whose coupled rows
@@ -523,27 +529,49 @@ pub fn pcg_reusing(
         );
     }
     if let Some(Some(m)) = m {
-        let m = mg.amg.insert(m);
-        let (mut rk, mut zk) = (vec![0.0; active.len()], vec![0.0; active.len()]);
-        let multigrid = |r: &[f64], z: &mut [f64]| {
-            for (k, &i) in active.iter().enumerate() {
-                rk[k] = r[i];
+        mg.amg = Some(m);
+        // A kept hierarchy was built for an earlier matrix. If it has not finished the solve
+        // within KEPT_MULTIGRID_ITERATIONS, it no longer fits this one: one built for this
+        // matrix finishes it (spec 5.1).
+        let mut fresh = !kept;
+        loop {
+            let m = mg.amg.as_ref().expect("a multigrid");
+            let (mut rk, mut zk) = (vec![0.0; active.len()], vec![0.0; active.len()]);
+            let multigrid = |r: &[f64], z: &mut [f64]| {
+                for (k, &i) in active.iter().enumerate() {
+                    rk[k] = r[i];
+                }
+                m.apply(&rk, &mut zk);
+                for (k, &i) in active.iter().enumerate() {
+                    z[i] = zk[k];
+                }
+            };
+            let limit = if fresh {
+                opts.max_iter - it
+            } else {
+                KEPT_MULTIGRID_ITERATIONS.min(opts.max_iter - it)
+            };
+            it += cg_phase(
+                &active,
+                &mul_active,
+                &dot_active,
+                multigrid,
+                x,
+                &mut r,
+                target,
+                limit,
+            );
+            if fresh || it >= opts.max_iter || dot_active(&r, &r).sqrt() <= target {
+                break;
             }
-            m.apply(&rk, &mut zk);
-            for (k, &i) in active.iter().enumerate() {
-                z[i] = zk[k];
+            mg.builds += 1;
+            mg.stale += 1;
+            match amg::Amg::new(a, &active) {
+                Some(m) => mg.amg = Some(m),
+                None => break,
             }
-        };
-        it += cg_phase(
-            &active,
-            &mul_active,
-            &dot_active,
-            multigrid,
-            x,
-            &mut r,
-            target,
-            opts.max_iter - it,
-        );
+            fresh = true;
+        }
     }
     // Report the true residual over every row, not the recurrence.
     a.mul_vec(x, &mut r);

@@ -1,5 +1,7 @@
 # The serial share of a threaded step: isolated volumes
 
+> **Correction (2026-12-14).** The OpenSWMM time here, 553.6 s, came from a run driven step by step from Python (`Solver.steps()`, see `exton2d-short-run.md`). Its own runner, `openswmm.engine.run`, takes 14.1 s for the same 2 hours on the same kind of machine. Inundate is about 20 times slower, not 2 times faster. See `openswmm-timing.md`.
+
 After PR 90, the 2-hour Exton_2D storm ran in about 698 s on 4 threads. A callgrind run with one profile per thread (6 steps from t = 4,200 s, 4 threads) showed the worker threads doing only 1.6 × 10⁹ of the step's 5 × 10⁹ instructions. The rest ran on the main thread.
 
 Timers around the parts of a step, in a scratch build (80 steps from the snapshot, 4 threads), placed most of the main thread's share in `newton::solve` before the group solves, in two pieces:

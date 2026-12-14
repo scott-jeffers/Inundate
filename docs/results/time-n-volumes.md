@@ -1,5 +1,7 @@
 # Start-of-step volumes, computed once per step
 
+> **Correction (2026-12-14).** The OpenSWMM time here, 553.6 s, came from a run driven step by step from Python (`Solver.steps()`, see `exton2d-short-run.md`). Its own runner, `openswmm.engine.run`, takes 14.1 s for the same 2 hours on the same kind of machine. Inundate is about 20 times slower, not 2 times faster. See `openswmm-timing.md`.
+
 ## What changed
 
 A step solves the water-level system several times: the first solve, then re-solves for pressure, regime, culvert and pass-B changes (32,954 solves in the 3,296 steps of the 2-hour Exton_2D storm). Each solve, and the limiter and mass terms around it, evaluated every volume's start-of-step water `V_i(η_i^n)` again from its level, over every volume, dry ones included. That water does not change within a step.

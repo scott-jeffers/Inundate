@@ -1,6 +1,6 @@
 # Each group of connected volumes solved on its own, and across threads
 
-> **Correction (2026-12-14).** The OpenSWMM time here, 553.6 s, came from a run driven step by step from Python (`Solver.steps()`, see `exton2d-short-run.md`). Its own runner, `openswmm.engine.run`, takes 14.1 s for the same 2 hours on the same kind of machine. Inundate is about 20 times slower, not 2 times faster. See `openswmm-timing.md`.
+> **Correction (2026-12-14).** The OpenSWMM time here, 553.6 s, was measured while Inundate ran on the same 4-CPU machine. OpenSWMM's 4 OpenMP threads (the deck's `THREADS 4`) slow down badly when any core is busy. Run alone, it takes 11 to 14 s for the same 2 hours. Inundate is about 20 times slower, not 2 times faster. See `openswmm-timing.md`.
 
 Spec 5.2.1, step 4. The water-level system is block diagonal over the groups of volumes joined by conducting links. On Exton_2D, a typical solve 0 to 10 steps after the t = 4,200 s snapshot has about 2,265 connected volumes in about 140 groups. The largest group holds 560 to 600 of them, and the next few 50 to 90 each.
 

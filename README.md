@@ -21,7 +21,7 @@ Three real models, each run on Inundate and on the engine it was built for. Ever
 | model | what it is | Inundate | reference | agreement |
 | :--- | :--- | ---: | ---: | :--- |
 | **Drexel campus** (1D, 30 h) | 117 junctions, 114 pipes, runoff from 97 subcatchments; EPA SWMM `.inp` read as is | 1.06–1.11 s | EPA SWMM 5.2.4: 1.32 s | runoff identical to the bit; storm peak depths 0.018 ft from a 0.25 s run on average, where EPA SWMM's are 0.0085 ft from its own ([step-error-control](docs/results/step-error-control.md)) |
-| **Exton_2D** (1D–2D, first 2 h of a 100-year storm) | 1,782 nodes, 236 joined to 21,306 surface cells on lidar | 280–283 s, 1 thread | OpenSWMM 6: 14.1 s, 4 threads ([correction](docs/results/openswmm-timing.md)) | node depths 0.036 m apart on average, surface levels 0.18 m where both are wet ([steep-entrance](docs/results/steep-entrance.md)) |
+| **Exton_2D** (1D–2D, first 2 h of a 100-year storm) | 1,782 nodes, 236 joined to 21,306 surface cells on lidar | 280–283 s, 1 thread | OpenSWMM 6: 11–14 s, 4 threads, run alone ([correction](docs/results/openswmm-timing.md)) | node depths 0.036 m apart on average, surface levels 0.18 m where both are wet ([steep-entrance](docs/results/steep-entrance.md)) |
 | **Bellinge 1D/2D** (6 h, rain ×30 on the whole mesh) | OpenSWMM 6's own example: 1,020 nodes, all joined to a 34.9 km² surface | pipes alone: 65 s; coupled: 3,094 s for the first 3 h, then stopped | EPA SWMM 5.2.4 pipes alone: 8.6 s; OpenSWMM 6 coupled: 357 s (1 thread), 266 s (3 threads) | pipe peaks 0.043 m from EPA SWMM's on average; surface water within 1 %, levels 0.1–0.24 m apart where both are wet ([bellinge-1d2d](docs/results/bellinge-1d2d.md)) |
 
 What works:
@@ -30,7 +30,7 @@ What works:
 - The QA/QC dashboard (`tools/qaqc`) runs EPA SWMM, OpenSWMM and Inundate on one model and compares them on a map.
 
 What doesn't yet:
-- Coupled runs are slow: 20 times OpenSWMM 6 on Exton_2D, and more on Bellinge, where each network re-solve inside a step re-solves the whole surface.
+- Coupled runs are slow: 20 to 25 times OpenSWMM 6 on Exton_2D, and more on Bellinge, where each network re-solve inside a step re-solves the whole surface.
 - Water quality, evaporation in routing, flap gates on orifices and weirs, outlet ratings that fall, and OpenSWMM's mesh used directly (it is resampled to a grid).
 - EXTRAN Example 1 is still outside the 1 % parity gate with EPA SWMM ([stage1b-extran](docs/results/stage1b-extran.md)).
 

@@ -1473,6 +1473,10 @@ pub struct StepReport {
     pub max_courant: f64,
     /// Links whose explicit flux the outflow limiter scaled down this step.
     pub limited_links: usize,
+    /// Volumes whose explicit outflow the limiter scaled down in the step's last solve, in
+    /// increasing order. Such a volume holds what the step left it, an amount that scales with
+    /// the step, so its level does not measure the step's error (spec 4.4).
+    pub limited_volumes: Vec<usize>,
     /// Times the step was solved again because a one-way link reversed (spec 6.1).
     pub one_way_resolves: usize,
     /// Times the step was solved again to bring the conduits' pressure areas to the new
@@ -2378,6 +2382,7 @@ fn step_once(
             mass_error,
             max_courant,
             limited_links: sol.limited,
+            limited_volumes: sol.limited_volumes,
             one_way_resolves: sol.resolves,
             pressure_resolves: 0,
             work: sol.work,
@@ -2395,6 +2400,7 @@ struct Solved {
     newton: NewtonStats,
     work: SolverWork,
     limited: usize,
+    limited_volumes: Vec<usize>,
     resolves: usize,
     /// Links closed in the final solve: by the user, or one-way links that reversed.
     closed: Vec<bool>,
@@ -2757,6 +2763,7 @@ fn solve_links(
                 }
             }
         }
+        let limited_volumes: Vec<usize> = (0..nv).filter(|&i| factor[i] < 1.0).collect();
         let mut limited = 0;
         for (j, &(from, to)) in live.iter().map(|&j| (j, &ends[j])) {
             let e = outflow_of(j, &big_g, &q_old);
@@ -3172,6 +3179,7 @@ fn solve_links(
             newton,
             work,
             limited,
+            limited_volumes,
             resolves,
             closed,
         });

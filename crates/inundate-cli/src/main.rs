@@ -5,7 +5,8 @@
 //!                             [--local-inertial] [--damped-advection] [--end-area-advection] [--partial-damping] [--mean-areas] [--entrance]
 //!                             [--wave-courant C] [--theta T] [--threads N] [--max-segment M|none] [--swmm5] [--routing-step-cap] [--out results.csv]
 //! inundate couple <coupling.json> [--dt-max S] [--courant C] [--local-inertial]
-//!                             [--damped-advection] [--end-area-advection] [--mean-areas] [--entrance] [--wave-courant C] [--theta T] [--threads N] [--out results.csv]
+//!                             [--damped-advection] [--end-area-advection] [--mean-areas] [--entrance] [--wave-courant C] [--theta T] [--threads N]
+//!                             [--explicit-surface [--lts-levels M] [--surface-cfl A] [--island-area M2]] [--out results.csv]
 //! inundate couple <coupling.json> --save-at T --save-state snapshot.txt [options]
 //! inundate couple <coupling.json> --state snapshot.txt [--for S | --steps N] [--final-state final.txt] [--out results.csv] [options]
 //! inundate run <model.inp> --save-at T --save-state snapshot.txt [options]
@@ -47,6 +48,7 @@
 
 #![forbid(unsafe_code)]
 
+use inundate_hydraulics::explicit::ExplicitOptions;
 use inundate_hydraulics::newton::NewtonOptions;
 use inundate_hydraulics::step::{ConduitAdvection, FaceAdvection, Momentum, State, StepOptions};
 use inundate_io::coupled::{parse_coupling_in, simulate_coupled_span};
@@ -62,7 +64,7 @@ const DT_MAX: f64 = 10.0;
 
 const USAGE: &str = "usage: inundate run <network.json | model.inp> [--duration S] \
 [--dt-max S] [--courant C] [--local-inertial] [--damped-advection] [--end-area-advection] [--partial-damping] [--mean-areas] [--entrance] [--wave-courant C] [--theta T] [--threads N] [--max-segment M|none] [--swmm5] [--routing-step-cap] [--level-tol M] [--out results.csv]\n       inundate couple <coupling.json> \
-[--dt-max S] [--courant C] [--local-inertial] [--damped-advection] [--end-area-advection] [--mean-areas] [--entrance] [--wave-courant C] [--theta T] [--threads N] [--out results.csv]\n       inundate couple <coupling.json> --save-at T --save-state snapshot.txt [options]\n       inundate couple <coupling.json> --state snapshot.txt [--for S | --steps N] [--final-state final.txt] [--out results.csv] [options]\n       inundate run <model.inp> --save-at T --save-state snapshot.txt [options]\n       inundate bench <model.inp> --state snapshot.txt (--steps N | --for S) [--out final-state.txt] [--bottoms bottoms.txt] [options]";
+[--dt-max S] [--courant C] [--local-inertial] [--damped-advection] [--end-area-advection] [--mean-areas] [--entrance] [--wave-courant C] [--theta T] [--threads N] [--explicit-surface [--lts-levels M] [--surface-cfl A] [--island-area M2]] [--out results.csv]\n       inundate couple <coupling.json> --save-at T --save-state snapshot.txt [options]\n       inundate couple <coupling.json> --state snapshot.txt [--for S | --steps N] [--final-state final.txt] [--out results.csv] [options]\n       inundate run <model.inp> --save-at T --save-state snapshot.txt [options]\n       inundate bench <model.inp> --state snapshot.txt (--steps N | --for S) [--out final-state.txt] [--bottoms bottoms.txt] [options]";
 
 struct Args {
     coupled: bool,
@@ -99,6 +101,14 @@ struct Args {
     bottoms: Option<String>,
     /// Where `couple` writes the state it stops at.
     final_state: Option<String>,
+    /// `couple --explicit-surface`: the explicit surface prototype (spec 4.5).
+    explicit_surface: bool,
+    /// `--lts-levels`: its number of local time-step tiers.
+    lts_levels: Option<u32>,
+    /// `--surface-cfl`: its Courant number.
+    surface_cfl: Option<f64>,
+    /// `--island-area`: its implicit islands' least plan area around exchanges, m².
+    island_area: Option<f64>,
 }
 
 fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
@@ -137,6 +147,10 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
         out: None,
         bottoms: None,
         final_state: None,
+        explicit_surface: false,
+        lts_levels: None,
+        surface_cfl: None,
+        island_area: None,
     };
     let num = |v: Option<String>, flag: &str| -> Result<f64, String> {
         v.ok_or(format!("{flag} needs a value"))?
@@ -163,6 +177,31 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
             "--stelling-duinmeijer" => a.damped = false,
             "--wave-courant" => a.wave_courant = Some(num(it.next(), "--wave-courant")?),
             "--swmm5" => a.swmm5 = true,
+            "--explicit-surface" => a.explicit_surface = true,
+            "--lts-levels" => {
+                let v = num(it.next(), "--lts-levels")?;
+                if !(v >= 1.0 && v.fract() == 0.0 && v <= 16.0) {
+                    return Err("--lts-levels needs a whole number from 1 to 16".into());
+                }
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                {
+                    a.lts_levels = Some(v as u32);
+                }
+            }
+            "--island-area" => {
+                let v = num(it.next(), "--island-area")?;
+                if !(v >= 0.0 && v.is_finite()) {
+                    return Err("--island-area needs a number of square metres, 0 or more".into());
+                }
+                a.island_area = Some(v);
+            }
+            "--surface-cfl" => {
+                let v = num(it.next(), "--surface-cfl")?;
+                if !(v > 0.0 && v <= 1.0) {
+                    return Err("--surface-cfl needs a number in (0, 1]".into());
+                }
+                a.surface_cfl = Some(v);
+            }
             "--theta" => a.theta = num(it.next(), "--theta")?,
             "--threads" => {
                 let v = num(it.next(), "--threads")?;
@@ -247,6 +286,19 @@ fn couple(a: &Args) -> Result<(), String> {
         .parent()
         .unwrap_or_else(|| std::path::Path::new("."));
     let mut cm = parse_coupling_in(&text, base).map_err(|e| e.to_string())?;
+    if a.explicit_surface {
+        let d = ExplicitOptions::default();
+        cm.explicit_surface = Some(ExplicitOptions {
+            levels: a.lts_levels.unwrap_or(d.levels),
+            cfl: a.surface_cfl.unwrap_or(d.cfl),
+            threads: a.threads,
+            island_area: a.island_area.unwrap_or(d.island_area),
+        });
+    } else if a.lts_levels.is_some() || a.surface_cfl.is_some() || a.island_area.is_some() {
+        return Err(
+            "--lts-levels, --surface-cfl and --island-area apply with --explicit-surface".into(),
+        );
+    }
     if a.duration.is_some() {
         return Err("couple takes its duration from the file".into());
     }
@@ -297,6 +349,12 @@ surface {:.6})",
         network,
         surface
     );
+    if a.explicit_surface {
+        eprintln!(
+            "inundate explicit surface: {} base steps, {} face updates ({} over their stable step)",
+            sum.surface_work.0, sum.surface_work.1, sum.surface_work.2
+        );
+    }
     let w = sum.work;
     eprintln!(
         "inundate work: {} solves, {} outer, {} linear solves, {} cg iterations",

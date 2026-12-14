@@ -1,0 +1,113 @@
+# Explicit 2D surface prototype on the small 1D/2D models (2026-12-14)
+
+**The explicit surface (`inundate couple --explicit-surface`, spec 4.5, design `docs/design/explicit-surface.md`) runs the three small MeshKit models in 0.15, 0.69 and 3.11 s on one thread, against 0.80, 5.40 and 27.87 s for the implicit surface and 0.14, 0.58 and 3.77 s for OpenSWMM 6 on one thread. So on one thread it is 5 to 9 times faster than the implicit surface, level with OpenSWMM on the two smaller models (1.07 and 1.20 times its time) and faster on the largest (0.82 times). Its manhole depths are as close to the implicit surface at 0.5 s steps as the implicit surface's own default run: worst root-mean-square difference 0.028, 0.024 and 0.025 m, against 0.035, 0.025 and 0.024 m. The explicit surface does not use threads yet, so against OpenSWMM on four threads it is 1.1 to 1.9 times slower.** The implicit surface stays the default and its results are unchanged (byte-identical output on plane_h20 and plane_h10).
+
+## Update: stability fixes, re-timing and a threads experiment
+
+A second pull request (branch `explicit-surface-fixes`, from main `8e2be46`) makes three changes, design Sections 1, 2 and 4:
+
+- **Friction implicit in |Q|.** The friction term now uses the new discharge's magnitude, Q = 2P / (1 + √(1 + 4c|P|)). With friction lagged on the old discharge, the first update from rest is frictionless, and a 0.17 mm film could reach 1 m/s; 21,714 updates ran at 5.5 times their stable step.
+- **A dry-face limit.** A face between dry or nearly dry cells now takes its stable step from the depth its cells can reach within the sync step (current depth plus inflow), not from the current depth.
+- **The network step runs on one thread.** It is small; splitting it among threads only cost time.
+
+PR 131 (merged just before PR 132) regenerated the small models with orifice-only manholes, which put main's explicit-against-implicit test at 0.061 m RMS on plane_h20 M5, over its 0.06 m limit. With these fixes it is 0.050 m (M1 to M5: 0.008, 0.009, 0.030, 0.036, 0.050); the limit is unchanged. The accuracy tables below were measured on the weir-plus-orifice decks before PR 131.
+
+Updates over their stable step, at 10 s sync steps: 73, 451 and 1,381 (of 25.1 million on plane_h5). Mass error stays at most 2 × 10⁻⁸ m³. Worst manhole RMS difference from the 0.5 s reference at 10 s: 0.028, 0.024 and 0.025 m on plane_h20, h10 and h5, unchanged from the tables below.
+
+Re-timed in one session, same bench command, idle 4-CPU container, best of 2 (timings vary by about ±15 % between runs):
+
+| model | threads | OpenSWMM s | Inundate implicit s | Inundate explicit s | explicit / OpenSWMM |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| plane_h20 | 1 | 0.16 | 0.55 | 0.16 | 0.96x |
+| plane_h20 | 4 | 0.18 | 0.72 | 0.15 | 0.83x |
+| plane_h10 | 1 | 0.62 | 6.08 | 0.55 | 0.87x |
+| plane_h10 | 4 | 0.55 | 7.11 | 0.60 | 1.10x |
+| plane_h5 | 1 | 4.02 | 45.85 | 3.53 | 0.88x |
+| plane_h5 | 4 | 2.25 | 38.43 | 2.98 | 1.32x |
+
+On one thread the explicit surface is level with or slightly faster than OpenSWMM on all three models. On four threads OpenSWMM is still 1.3 times faster on plane_h5, because the explicit surface passes still run serially.
+
+**Threads tried, not adopted.** Branch `experiment/explicit-threads` runs the face and cell passes on threads, with results bit-identical at 1, 2 and 4 threads. On plane_h5 four threads took 2.81 s against 2.93 s serial; the two smaller models were slower with threads, and the gather form it needs is 20 to 25 % slower on one thread. Per-tier passes are too short to share among threads. The next attempt is a subdomain split (design Section 4).
+
+## Speed (first version, PR 132)
+
+`scripts/small1d2d/bench.py crates/inundate-io/tests/decks/small1d2d WORK --inundate target/release/inundate --quick --explicit --threads 1,4 --repeat 2`, on an otherwise idle 4-CPU container, one run at a time, best of 2. Branch `explicit-surface` from main `fdc0b96`. OpenSWMM is `openswmm==6.0.0a4.dev3` `engine.run`, timed inside its process, with `THREADS` in `[OPTIONS]`. Both Inundate runs are `couple` with the default 10 s maximum (sync) step and `--threads`; the explicit run adds `--explicit-surface` with its defaults (4 tiers, Courant number 0.7, islands of at least two rings and 300 m²). All three write the same one-minute output.
+
+| model | triangles / cells | threads | OpenSWMM s | Inundate implicit s | ratio | Inundate explicit s | ratio |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| plane_h20 | 735 / 722 | 1 | 0.14 | 0.80 | 5.88x | 0.15 | 1.07x |
+| plane_h20 | 735 / 722 | 4 | 0.14 | 1.04 | 7.44x | 0.15 | 1.06x |
+| plane_h10 | 2,885 / 3,042 | 1 | 0.58 | 5.40 | 9.33x | 0.69 | 1.20x |
+| plane_h10 | 2,885 / 3,042 | 4 | 0.42 | 6.22 | 14.91x | 0.52 | 1.25x |
+| plane_h5 | 11,340 / 11,250 | 1 | 3.77 | 27.87 | 7.38x | 3.11 | 0.82x |
+| plane_h5 | 11,340 / 11,250 | 4 | 2.01 | 36.85 | 18.30x | 3.88 | 1.93x |
+
+These OpenSWMM times are 20 to 30 % below those of `docs/results/small1d2d.md` (0.21, 0.80, 5.51 s on one thread), on a container of the same size: run-to-run machine variation, which is why every ratio here compares runs from the same session.
+
+The explicit surface's 4-thread times differ from its 1-thread times only through the network step, whose solve splits its groups among threads; the surface passes run on one thread. Spreading them across cores is the next step (design Section 4).
+
+**Where the explicit run's time goes** (callgrind, plane_h5 at 5 s sync steps, before the islands): the explicit surface 67 %, writing the one-minute CSV rows 27 %, the network step 4 %. The CSV writer costs the implicit run the same absolute time; it is now a quarter of the explicit run, and a faster writer (or a binary output) is worth doing for both. On plane_h5 the surface made 21.2 million face updates in an hour, against 73.4 million with one tier (a global step): local time steps do a third of the work. A face update costs about 100 ns, everything included.
+
+## Accuracy
+
+Manhole depths M1 to M5 at each minute against the implicit surface at 0.5 s steps (`--dt-max 0.5`, full momentum, the default otherwise), by `scripts/small1d2d/compare.py REF RUN... --openswmm MODEL.out`. Each cell: peak depth (root-mean-square / largest difference from the reference), m. "explicit" is `--explicit-surface --dt-max S`, S the sync step.
+
+**plane_h20 (722 cells of 110 m²).** Reference peaks 2.131, 2.057, 1.739, 1.030, 1.009.
+
+| run | M1 | M2 | M3 | M4 | M5 | worst RMS | worst max |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| implicit, 10 s (default) | 2.132 (0.026/0.176) | 2.066 (0.020/0.105) | 1.902 (0.035/0.166) | 1.153 (0.032/0.127) | 1.071 (0.017/0.062) | 0.035 | 0.176 |
+| explicit, 2 s | 2.132 (0.004/0.027) | 2.057 (0.003/0.017) | 1.741 (0.008/0.051) | 1.032 (0.019/0.149) | 1.008 (0.010/0.072) | 0.019 | 0.149 |
+| explicit, 5 s | 2.132 (0.014/0.082) | 2.057 (0.010/0.049) | 1.751 (0.010/0.056) | 1.042 (0.015/0.111) | 1.015 (0.010/0.068) | 0.015 | 0.111 |
+| explicit, 10 s | 2.132 (0.028/0.176) | 2.058 (0.020/0.105) | 1.778 (0.019/0.071) | 1.078 (0.020/0.065) | 1.045 (0.013/0.038) | 0.028 | 0.176 |
+| OpenSWMM 6 | 2.049 (0.307/1.369) | 1.952 (0.321/1.330) | 1.832 (0.188/0.826) | 0.546 (0.207/0.495) | 0.739 (0.124/0.340) | 0.321 | 1.369 |
+
+**plane_h10 (3,042 cells of 27 m²).** Reference peaks 2.127, 2.087, 2.076, 1.492, 1.409.
+
+| run | M1 | M2 | M3 | M4 | M5 | worst RMS | worst max |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| implicit, 10 s (default) | 2.126 (0.025/0.176) | 2.086 (0.017/0.105) | 2.076 (0.011/0.037) | 1.491 (0.007/0.038) | 1.408 (0.005/0.023) | 0.025 | 0.176 |
+| explicit, 2 s | 2.126 (0.009/0.065) | 2.085 (0.011/0.067) | 2.074 (0.011/0.065) | 1.442 (0.021/0.053) | 1.373 (0.015/0.038) | 0.021 | 0.067 |
+| explicit, 5 s | 2.127 (0.012/0.082) | 2.086 (0.009/0.049) | 2.076 (0.009/0.040) | 1.454 (0.020/0.075) | 1.383 (0.014/0.042) | 0.020 | 0.082 |
+| explicit, 10 s | 2.127 (0.024/0.176) | 2.086 (0.016/0.105) | 2.076 (0.010/0.043) | 1.452 (0.021/0.087) | 1.381 (0.014/0.051) | 0.024 | 0.176 |
+| OpenSWMM 6 | 2.110 (0.132/0.727) | 2.069 (0.147/0.606) | 2.054 (0.223/0.923) | 1.907 (0.228/0.943) | 1.672 (0.224/0.723) | 0.228 | 0.943 |
+
+**plane_h5 (11,250 cells of 7 m²).** Reference peaks 2.108, 2.082, 2.082, 1.152, 1.208.
+
+| run | M1 | M2 | M3 | M4 | M5 | worst RMS | worst max |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| implicit, 10 s (default) | 2.108 (0.024/0.176) | 2.082 (0.014/0.105) | 2.082 (0.007/0.032) | 1.152 (0.003/0.014) | 1.208 (0.003/0.016) | 0.024 | 0.176 |
+| explicit, 2 s | 2.107 (0.004/0.027) | 2.083 (0.004/0.018) | 2.082 (0.004/0.019) | 1.151 (0.002/0.011) | 1.207 (0.002/0.013) | 0.004 | 0.027 |
+| explicit, 5 s | 2.107 (0.012/0.082) | 2.083 (0.009/0.049) | 2.083 (0.011/0.068) | 1.150 (0.006/0.031) | 1.206 (0.005/0.019) | 0.012 | 0.082 |
+| explicit, 10 s | 2.107 (0.025/0.176) | 2.083 (0.015/0.105) | 2.083 (0.012/0.068) | 1.150 (0.007/0.031) | 1.206 (0.005/0.019) | 0.025 | 0.176 |
+| OpenSWMM 6 | 2.195 (0.112/0.727) | 2.065 (0.107/0.569) | 2.026 (0.124/0.534) | 1.195 (0.150/0.733) | 1.349 (0.115/0.510) | 0.150 | 0.733 |
+
+Reading these:
+
+- **The two Inundate surfaces agree.** At its default 10 s, the explicit surface is as close to the 0.5 s reference as the implicit default is, and it converges as the sync step falls (plane_h5: 0.025, 0.012, 0.004 m at 10, 5, 2 s). Both share the largest single error, 0.176 m at M1, which is the manhole's first surcharge sampled at a 10 s step.
+- **The explicit surface is local inertial; the reference has full momentum.** The two models give nearly the same manhole depths here, which says advection matters little on this sheet flow. It may matter elsewhere; adding it is open (design Section 1).
+- **OpenSWMM differs from both** by 0.15 to 0.32 m RMS, much more than the two Inundate surfaces differ from each other. That is the model difference the small-model thread is chasing (M4/M5 drain-in), not a property of either Inundate surface.
+- **Mass.** Every explicit run balances: total absolute step mass error at most 2 × 10⁻⁸ m³ over the hour (the network step's solver tolerance; the surface's transfers are exact).
+
+### Coupling without islands
+
+The first version put only the cells that links touch into the network step (`--island-area 0`). At 5 s sync steps, its worst manhole RMS difference from the reference was 0.019, 0.109 and 0.303 m on plane_h20, h10 and h5: the error grew as the cells shrank, because a surcharging manhole could raise only its own cell within the step (0.3 m³/s over 5 s is 0.2 m on a 7 m² cell). Islands of two or more rings bring it to 0.015, 0.020 and 0.012 m. One ring did not help (0.037 m on plane_h20, 0.095 m on plane_h10). With island areas of 300 and 1,000 m², plane_h10 gave 0.020 and 0.013 m and plane_h5 0.012 and 0.013 m; the default is 300 m². The islands cost time: on plane_h5 at 5 s, 3.0 s with them against 2.0 s without.
+
+## Commands
+
+```
+cargo build --release -p inundate-cli
+cd crates/inundate-io/tests/decks/small1d2d/plane_h5/inundate   # a copy, outside the repository
+inundate couple coupling.json --threads 1 --dt-max 0.5 --out ref05.csv               # reference
+inundate couple coupling.json --threads 1 --out implicit.csv
+inundate couple coupling.json --threads 1 --explicit-surface --dt-max 5 --out explicit.csv
+python3 -c "import openswmm.engine as e; e.run('../plane_h5.inp', '../plane_h5.rpt', '../plane_h5.out')"
+python3 scripts/small1d2d/compare.py ref05.csv implicit.csv explicit.csv --openswmm ../plane_h5.out
+```
+
+## Next
+
+1. Threads for the surface passes by subdomain (design Section 4), timed against OpenSWMM's 4 threads; the per-pass attempt did not pay.
+2. A faster results writer: a quarter of the explicit run is formatting CSV.
+3. Explicit advection, if a case shows local inertial is not enough.
+4. The Benchmark1D2D 2D and coupled cases under `--explicit-surface`, before it could be a default anywhere.

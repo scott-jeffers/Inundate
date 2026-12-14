@@ -293,6 +293,7 @@ fn couple(a: &Args) -> Result<(), String> {
             cfl: a.surface_cfl.unwrap_or(d.cfl),
             threads: a.threads,
             island_area: a.island_area.unwrap_or(d.island_area),
+            advection: !a.local_inertial,
         });
     } else if a.lts_levels.is_some() || a.surface_cfl.is_some() || a.island_area.is_some() {
         return Err(

@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 
 use inundate_geom::{Pixels, VolumeFn};
 
-use crate::step::{End, Network};
+use crate::step::{End, Network, SD_FILM_DEPTH};
 
 /// Settings of the explicit surface.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -25,6 +25,9 @@ pub struct ExplicitOptions {
     /// In a coupled run, the least plan area of the island of cells, around each cell that
     /// exchanges with a network node, that the network step solves with it, m² (spec 4.5).
     pub island_area: f64,
+    /// Advection of momentum in the face update (spec 4.3's Stelling-Duinmeijer form, design
+    /// Section 1); `false`: local inertial.
+    pub advection: bool,
 }
 
 impl Default for ExplicitOptions {
@@ -34,6 +37,7 @@ impl Default for ExplicitOptions {
             cfl: 0.7,
             threads: 1,
             island_area: 300.0,
+            advection: true,
         }
     }
 }
@@ -117,6 +121,18 @@ struct EFace {
     length: f64,
     n2: f64,
     section: Geom,
+    /// The neighbours advection reads (spec 4.3): the faces beyond the `from` and `to` cells
+    /// on the same axis, the known flows beyond them where there is no face, the parallel
+    /// faces on either side, and the transverse faces of the momentum control volume.
+    prev: Option<usize>,
+    next: Option<usize>,
+    beyond: [Option<f64>; 2],
+    side: [Option<usize>; 2],
+    corner: [[Option<usize>; 2]; 2],
+    /// The face's own ends and section, kept for a face another solver moves (whose `from`,
+    /// `to` and `section` above are empty), so that its velocity can be found for advection.
+    ends: (Side, Side),
+    real: Geom,
 }
 
 /// What one call of [`ExplicitSurface::advance`] did.
@@ -218,6 +234,13 @@ impl ExplicitSurface {
                     length: f.length,
                     n2: 0.0,
                     section: Geom::One(0.0, 0.0),
+                    prev: None,
+                    next: None,
+                    beyond: [None, None],
+                    side: [None, None],
+                    corner: [[None, None], [None, None]],
+                    ends: (from, to),
+                    real: Geom::new(&f.section),
                 });
                 continue;
             }
@@ -232,6 +255,13 @@ impl ExplicitSurface {
                 length: f.length,
                 n2: f.n * f.n,
                 section: Geom::new(&f.section),
+                prev: f.prev,
+                next: f.next,
+                beyond: f.beyond,
+                side: f.side,
+                corner: f.corner,
+                ends: (from, to),
+                real: Geom::new(&f.section),
             });
         }
         for c in 0..cells.len() {
@@ -330,6 +360,15 @@ impl ExplicitSurface {
             sh.face_dt.set(k, f64::INFINITY);
             sh.inflow.set(k, 0.0);
             sh.outflow.set(k, 0.0);
+            // What advection reads of each face: its flow and its velocity at the start.
+            let f = &geo.faces[k];
+            let lev = |s: Side| match s {
+                Side::Cell(c) => eta[c],
+                Side::Head(h) => h,
+            };
+            let (a, w) = f.real.volume_slope(lev(f.ends.0).max(lev(f.ends.1)));
+            sh.qs.set(k, x);
+            sh.us.set(k, advecting_velocity(x, a, w));
         }
         let job = Job { dt, g, opts: *opts };
         sh.post(Some(job), &plan.workers);
@@ -374,6 +413,71 @@ impl ExplicitSurface {
 }
 
 impl Geo {
+    /// The advective acceleration of face `f` (flow `q`, area `a`), m/s²: spec 4.3's
+    /// Stelling-Duinmeijer form, normal and cross terms, from the neighbours' flows and
+    /// velocities at the end of the last base step (`sh.qs`, `sh.us`) and the cells' volumes.
+    fn advection(&self, f: &EFace, q: f64, a: f64, sh: &Shared) -> f64 {
+        let u = q / a;
+        // Beyond the last face: a fixed head continues this face's flow (zero gradient); a
+        // known edge inflow enters at this face's area; a wall carries nothing.
+        let beyond = |side: usize, end: Side| match (end, f.beyond[side]) {
+            (Side::Head(_), _) => (q, u),
+            (Side::Cell(_), Some(b)) => (b, b / a),
+            (Side::Cell(_), None) => (0.0, 0.0),
+        };
+        let (q_prev, u_prev) = f
+            .prev
+            .map_or_else(|| beyond(0, f.from), |k| (sh.qs.get(k), sh.us.get(k)));
+        let (q_next, u_next) = f
+            .next
+            .map_or_else(|| beyond(1, f.to), |k| (sh.qs.get(k), sh.us.get(k)));
+        let qbar_from = 0.5 * (q_prev + q);
+        let qbar_to = 0.5 * (q + q_next);
+        let flux_from = qbar_from * if qbar_from >= 0.0 { u_prev } else { u };
+        let flux_to = qbar_to * if qbar_to >= 0.0 { u } else { u_next };
+        // The mass of the momentum control volume: the mean of the two cells' cross-sections
+        // along the face (a fixed head has none; the face's area stands in).
+        let cross_section = |s: Side| match s {
+            Side::Cell(c) => sh.vol.get(c) / f.length,
+            Side::Head(_) => a,
+        };
+        let hbar = 0.5 * (cross_section(f.from) + cross_section(f.to));
+        let (u_up, accelerating) = if q >= 0.0 {
+            (u_prev, u > u_prev)
+        } else {
+            (u_next, u < u_next)
+        };
+        let normal = if accelerating {
+            // A contraction: the energy-head form u ∂u/∂x, upwind.
+            if q >= 0.0 {
+                u * (u - u_up) / f.length
+            } else {
+                u * (u_up - u) / f.length
+            }
+        } else if hbar > 0.0 {
+            ((flux_to - flux_from) - u * (qbar_to - qbar_from)) / (f.length * hbar)
+        } else {
+            0.0
+        };
+        let corner_q = |s: usize| {
+            f.corner[s]
+                .iter()
+                .flatten()
+                .map(|&c| 0.5 * sh.qs.get(c))
+                .sum::<f64>()
+        };
+        let side_u = |s: usize| f.side[s].map_or(0.0, |k| sh.us.get(k));
+        let (q_lo, q_hi) = (corner_q(0), corner_q(1));
+        let cross = if (q_lo == 0.0 && q_hi == 0.0) || hbar <= 0.0 {
+            0.0
+        } else {
+            let u_lo = if q_lo > 0.0 { side_u(0) } else { u };
+            let u_hi = if q_hi >= 0.0 { u } else { side_u(1) };
+            ((q_hi * u_hi - q_lo * u_lo) - u * (q_hi - q_lo)) / (f.length * hbar)
+        };
+        normal + cross
+    }
+
     /// One block's part of [`Self::advance`]. Every block of the split runs it at once, on
     /// the same `sh`, so that the barriers match.
     #[allow(clippy::too_many_lines)]
@@ -417,31 +521,49 @@ impl Geo {
         let mut cells_by_tier: Vec<Vec<usize>> = vec![Vec::new(); levels as usize];
         let mut out = vec![0.0; b.cells.len()];
         let base = b.cells.start;
-        let (mut touched, mut was_touched, mut changed) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut touched, mut was_touched) = (Vec::new(), Vec::new());
+        let levels_n = opts.levels.clamp(1, 16) as usize;
+        // Each own cell's transfers and sources since its own step began, applied when that
+        // step ends (Sanders 2008): within its step a cell's level holds still, as the faces
+        // of lower tiers beside it see it. `changed[m]`: the cells of tier `m` with some.
+        let mut pending = vec![0.0; b.cells.len()];
+        let mut changed: Vec<Vec<usize>> = vec![Vec::new(); levels_n];
         let mut dirty = vec![false; b.cells.len()];
         let (mut fell, mut visit, mut seen) = (Vec::new(), Vec::new(), vec![false; b.cells.len()]);
-        let add_sources = |m_max: usize,
-                           delta: f64,
-                           cells_by_tier: &[Vec<usize>],
-                           changed: &mut Vec<usize>,
-                           dirty: &mut [bool]| {
+        // The end of the steps of tiers 0 to `m_max`: each such cell takes its source over its
+        // step and its pending transfers, and its new level.
+        let end_steps = |m_max: usize,
+                         delta: f64,
+                         cells_by_tier: &[Vec<usize>],
+                         changed: &mut [Vec<usize>],
+                         pending: &mut [f64],
+                         dirty: &mut [bool]| {
             for (m, cells) in cells_by_tier.iter().enumerate().take(m_max + 1) {
                 #[allow(clippy::cast_precision_loss)]
                 let dtm = delta * (1u64 << m) as f64;
                 for &c in cells {
-                    let add = sources.get(c) * dtm;
-                    let v = vol.get(c);
-                    if v + add < 0.0 {
-                        sh.unmet.set(c, sh.unmet.get(c) - (v + add));
-                        vol.set(c, 0.0);
-                    } else {
-                        vol.set(c, v + add);
-                    }
+                    pending[c - base] += sources.get(c) * dtm;
                     if !dirty[c - base] {
                         dirty[c - base] = true;
-                        changed.push(c);
+                        changed[m].push(c);
                     }
                 }
+            }
+            for list in changed.iter_mut().take(m_max + 1) {
+                for &c in list.iter() {
+                    let mut v = vol.get(c) + pending[c - base];
+                    if v < 0.0 {
+                        // A sink the cell could not supply (the limiter keeps transfers
+                        // within what a cell holds).
+                        sh.unmet.set(c, sh.unmet.get(c) - v);
+                        v = 0.0;
+                    }
+                    vol.set(c, v);
+                    eta.set(c, self.cells[c].level(v));
+                    pending[c - base] = 0.0;
+                    dirty[c - base] = false;
+                }
+                list.clear();
             }
         };
         let mut t = 0.0;
@@ -585,19 +707,6 @@ impl Geo {
                     cells_by_tier[tier(c) as usize].push(c);
                 }
             }
-            // Sources over each cell's own step, for the tiers that step first.
-            add_sources(
-                levels as usize - 1,
-                delta,
-                &cells_by_tier,
-                &mut changed,
-                &mut dirty,
-            );
-            for &c in &changed {
-                eta.set(c, self.cells[c].level(vol.get(c)));
-                dirty[c - base] = false;
-            }
-            changed.clear();
             for step in 0..cycle {
                 sh.barrier.wait();
                 // Tiers 0 to `due` step now.
@@ -622,9 +731,16 @@ impl Geo {
                         let f = &self.faces[k];
                         let mut qk = get_q(fr, &local);
                         let (a, w) = f.section.volume_slope(lvl(f.from).max(lvl(f.to)));
+                        if fr.primary() {
+                            sh.fa.set(k, a);
+                            sh.fw.set(k, w);
+                        }
                         if a > 0.0 && w > 0.0 {
                             let r = a / w;
                             let grad = (lvl(f.to) - lvl(f.from)) / f.length;
+                            if opts.advection && r >= SD_FILM_DEPTH {
+                                qk -= dtm * a * self.advection(f, qk, a, sh);
+                            }
                             // Friction implicit in the new flow's magnitude,
                             // `Q + c Q |Q| = P` with `P` the flow after inertia and gravity,
                             // solved exactly. It holds a face at its friction balance at
@@ -664,7 +780,7 @@ impl Geo {
                 // Limiter: no cell gives more than it holds.
                 for &c in &touched {
                     let o = out[c - base];
-                    let v = vol.get(c);
+                    let v = (vol.get(c) + pending[c - base]).max(0.0);
                     sh.factor.set(c, if o > v { v / o } else { 1.0 });
                 }
                 sh.barrier.wait();
@@ -693,10 +809,10 @@ impl Geo {
                         for (s, sign) in [(f.from, -1.0), (f.to, 1.0)] {
                             match s {
                                 Side::Cell(c) if mine(c) => {
-                                    vol.set(c, (vol.get(c) + sign * v).max(0.0));
+                                    pending[c - base] += sign * v;
                                     if !dirty[c - base] {
                                         dirty[c - base] = true;
-                                        changed.push(c);
+                                        changed[tiers[c].load(Relaxed) as usize].push(c);
                                     }
                                 }
                                 Side::Cell(_) => {}
@@ -712,20 +828,38 @@ impl Geo {
                         }
                     }
                 }
+                // What advection reads of the faces just stepped, for the next base step.
+                if opts.advection {
+                    for fr in by_tier[..=due].iter().flatten().filter(|r| r.primary()) {
+                        let k = fr.k as usize;
+                        let q_end = q.get(k);
+                        sh.qs.set(k, q_end);
+                        sh.us
+                            .set(k, advecting_velocity(q_end, sh.fa.get(k), sh.fw.get(k)));
+                    }
+                }
                 for &c in &touched {
                     out[c - base] = 0.0;
                 }
                 std::mem::swap(&mut touched, &mut was_touched);
-                // Sources of the tiers due at the next step, then the new levels.
-                if step + 1 < cycle {
-                    let next = ((step + 1).trailing_zeros() as usize).min(levels as usize - 1);
-                    add_sources(next, delta, &cells_by_tier, &mut changed, &mut dirty);
-                }
-                for &c in &changed {
-                    eta.set(c, self.cells[c].level(vol.get(c)));
-                    dirty[c - base] = false;
-                }
-                changed.clear();
+                // The cells whose own step ends now take their transfers and sources. Applied
+                // at once instead, as each face stepped, a cell's level moved within its step:
+                // a steady inflow left its cell's reported level low by about the source's
+                // volume over half a step, and a tier boundary biased the levels beside it
+                // (A1F-001: 3 cm at the inflow, 6 mm downstream; `docs/results/explicit-surface.md`).
+                let ending = if step + 1 == cycle {
+                    levels_n - 1
+                } else {
+                    ((step + 1).trailing_zeros() as usize).min(levels_n - 1)
+                };
+                end_steps(
+                    ending,
+                    delta,
+                    &cells_by_tier,
+                    &mut changed,
+                    &mut pending,
+                    &mut dirty,
+                );
                 rep.base_steps += 1;
             }
             sh.barrier.wait();
@@ -790,6 +924,13 @@ struct Shared {
     unmet: Floats,
     inflow: Floats,
     outflow: Floats,
+    /// Each face's flow and advecting velocity at the end of the last base step: what
+    /// advection reads of a neighbour, so that it reads the same in every block.
+    qs: Floats,
+    us: Floats,
+    /// The flow area and wet width of each face at its last update.
+    fa: Floats,
+    fw: Floats,
     dmin: Floats,
     barrier: SpinBarrier,
     /// The call the block threads are to run (`None`: end).
@@ -928,6 +1069,10 @@ impl Plan {
             factor: Floats::filled(nc, 1.0),
             unmet: Floats::filled(nc, 0.0),
             inflow: Floats::filled(nf, 0.0),
+            qs: Floats::filled(nf, 0.0),
+            us: Floats::filled(nf, 0.0),
+            fa: Floats::filled(nf, 0.0),
+            fw: Floats::filled(nf, 0.0),
             outflow: Floats::filled(nf, 0.0),
             dmin: Floats::filled(threads, f64::INFINITY),
             barrier: SpinBarrier::new(threads),
@@ -1045,6 +1190,16 @@ impl SpinBarrier {
                 }
             }
         }
+    }
+}
+
+/// The velocity a face carries into its neighbours' advection: its flow over its area, or
+/// zero on a dry face or a film (spec 4.3, `SD_FILM_DEPTH`).
+fn advecting_velocity(q: f64, area: f64, width: f64) -> f64 {
+    if area > 0.0 && width > 0.0 && area / width >= SD_FILM_DEPTH {
+        q / area
+    } else {
+        0.0
     }
 }
 

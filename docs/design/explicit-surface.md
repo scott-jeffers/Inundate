@@ -10,20 +10,24 @@ On the small MeshKit models (`docs/results/small1d2d.md`) coupled Inundate is 5 
 
 Only the surface's time integration in a coupled run. The mesh (cells, faces, pixels), the network, its implicit step (Sections 4.1 to 6) and every exchange law (Section 7) are reused unchanged.
 
-### 1. The surface scheme: explicit local inertial
+### 1. The surface scheme: explicit momentum with implicit friction
 
 On every 2D face, with `η_l`, `η_r` the levels of its two cells (or a fixed head), `A` its flow area and `W` its wet width at the higher of the two levels (as now, Section 3.2), `R = A / W`, `L` the distance between cell centres:
 
-    Q^{k+1} + c Q^{k+1} |Q^{k+1}| = P,   P = Q^k − g A δt (η_r − η_l) / L,   c = g δt n² / (A R^{4/3})
+    Q^{k+1} + c Q^{k+1} |Q^{k+1}| = P,   P = Q^k − δt A a_u − g A δt (η_r − η_l) / L,   c = g δt n² / (A R^{4/3})
     Q^{k+1} = 2 P / (1 + √(1 + 4 c |P|))
 
-This is the local inertial scheme of Bates et al. (2010), written for discharge `Q` rather than unit discharge, on Inundate's subgrid faces, with its friction implicit in the new flow's magnitude: the quadratic is solved exactly, so a face reaches its friction balance at any step.
+Without `a_u` this is the local inertial scheme of Bates et al. (2010), written for discharge `Q` rather than unit discharge, on Inundate's subgrid faces, with its friction implicit in the new flow's magnitude: the quadratic is solved exactly, so a face reaches its friction balance at any step.
 - *Why not Bates's semi-implicit friction* (`|Q^k|` lagged, `Q^{k+1} = P / (1 + c |Q^k|)`). A face whose `c |Q^k|` exceeds 1 alternates about its balance, and the mean of the alternation exceeds the balance flow. Shallow sheet flow in high tiers (below) has large `c |Q|`, and the 11,250-cell model drained too fast: it ended the hour holding 43.2 m³ with four tiers and 38.0 m³ with eight, against 52.7 m³ with one and 52.9 m³ for the implicit surface at 0.5 s. The weight `w` the implicit engine gives conduits (spec 4.1) cured that (51.9 m³ with four tiers; PR 132), but any lagged form has no friction at all on the first step of a face that starts from rest. When rain wet a dry plane, each face's first step was frictionless: at a 10 s top-tier step a 0.17 mm film reached 1 m/s, and 21,714 updates on that model ran at 5.5 times their stable step. With the friction implicit in `|Q|`, the same film moves at its Manning speed.
 - It is the same momentum equation as the implicit surface under `--local-inertial`, with the gravity term explicit instead of implicit. A face whose flow area is zero carries no flow.
 
 Each cell's volume changes by the face transfers `Q^{k+1} δt` and its sources; its level is the inverse of its pixel volume function (piecewise linear, so exact).
 
-*Not in the prototype:* advection (OpenSWMM's surface solves the full shallow-water equations with a Riemann solver). Local inertial is the simplest stable explicit scheme on this staggered grid and is valid at the low Froude numbers of sheet flow (de Almeida & Bates 2013 discuss its limits). Adding the explicit upwind advection of Section 4.3 is the next step if accuracy needs it. The `θ`-weighted diffusion of de Almeida et al. (2012) is also left out until a case needs it.
+**Advection `a_u`** is spec 4.3's Stelling–Duinmeijer form for faces, normal and cross terms, evaluated explicitly. Where the speed rises towards the face from upstream, it is the energy-head form `u Δu / L`. Elsewhere it is the momentum-conservative form `[Δ(q̄ u*) − u Δq̄] / (L h̄)`, plus the transverse terms. It uses the same edge rules: beyond a fixed head the face's own flow, beyond an inflow edge the inflow, a wall nothing. It is active on faces at least `SD_FILM_DEPTH` deep. Two choices make it explicit and deterministic:
+- *Neighbours from the last base step.* A face reads its neighbours' flows and velocities as they stood at the end of the previous base step (`qs`, `us`, written by each face's block after the transfers). It never reads a value written in the same phase, so every block reads the same values, and a face shared by two blocks steps identically in both.
+- *Velocity `Q / A`* at the face's current area. The implicit surface keeps the velocity itself as its state (`u = Q^n / A^{n−1}`), which matters at a dry-bed front. The explicit surface does not carry face areas between sync steps, so it uses the discharge's velocity.
+
+`--local-inertial` turns advection off (`ExplicitOptions::advection`), giving Bates et al.'s local inertial scheme with implicit friction. Without advection, Benchmark1D2D's MacDonald cases failed by `Fr²`-sized model errors that did not fall with refinement (`docs/results/explicit-surface.md`). The `θ`-weighted diffusion of de Almeida et al. (2012) was not needed: the frictionless bump (A1F-040), which oscillated, became steady once cells updated at the end of their own steps (Section 2).
 
 ### 2. Time step and local time stepping
 
@@ -31,11 +35,13 @@ A face is stable for `δt ≤ α L / (√(g h) + |u|)`, `h = A / W` its hydrauli
 
 A dry face can wet within its step. Its limit is therefore taken at the deepest water that could reach it before its next update: the depth of either cell, plus the rain on that cell over the rest of the sync step, with no velocity. The engine counts the updates whose new limit falls below the step they took (`over their stable step` in the run summary). The flow changed faster within a cycle than the tiers allowed for there, and the next cycle's tiers use the new limit. On the 11,250-cell model that is 1,381 of 25.1 million updates at 10 s sync steps.
 
-Cells are put in tiers by their limit, in the manner of Sanders (2008): with `δ` the base step, tier `m ∈ {0, …, M − 1}` steps at `2^m δ`, and a cell sits in the highest tier its limit allows. A cell's tier exceeds no neighbour's by more than one. A face steps with the lower tier of its two cells. One cycle is `2^{M−1}` base steps; at base step `k` of a cycle, the faces of tier `m` with `k mod 2^m = 0` update, using the current levels, and move their volume `Q δt_m` at once. Tiers are assigned again at the start of every cycle, and `δ` is chosen then so that whole cycles end exactly at the next sync time. `M = 4` by default (OpenSWMM's default too; `--lts-levels`, 1 for a global step).
+Cells are put in tiers by their limit, in the manner of Sanders (2008): with `δ` the base step, tier `m ∈ {0, …, M − 1}` steps at `2^m δ`, and a cell sits in the highest tier its limit allows. A cell's tier exceeds no neighbour's by more than one. A face steps with the lower tier of its two cells. One cycle is `2^{M−1}` base steps; at base step `k` of a cycle, the faces of tier `m` with `k mod 2^m = 0` update, using the current levels, and move their volume `Q δt_m`.
+
+**A cell's level changes only at the end of its own step** (Sanders 2008). Transfers into and out of a cell, and its source over its step, accumulate. They are applied when the cell's step ends: at base step `k` for tier `m` with `(k + 1) mod 2^m = 0`, and for every tier at the end of the cycle. Within its step a cell's level holds still, as the lower-tier faces beside it see it. In a steady state every level is then constant and every face flow equal, and the steady state is the one-tier scheme's, whatever the tiers. The first version moved each face's volume into its cells at once, and added sources at the start of a step. The levels then moved within a cell's step, and the reported levels (at the end of a step) were biased. On MacDonald's 1D backwater (A1F-001, 40 m cells, Fr ≈ 0.1), the inflow cell sat 3 cm low and the rest of the profile 6 mm low, and the error did not fall with the cell size. The frictionless bump (A1F-040) oscillated at its outlet. Now A1F-001 at 10 s sync steps with four tiers matches the implicit surface to 0.1 mm. Tiers are assigned again at the start of every cycle, and `δ` is chosen then so that whole cycles end exactly at the next sync time. `M = 4` by default (OpenSWMM's default too; `--lts-levels`, 1 for a global step).
 
 **Mass.** Each face transfer takes the same volume from one cell and gives it to the other, so the surface conserves mass exactly in exact arithmetic, whatever the tiers.
 
-**Positivity.** Before the transfers of a base step, each cell's outgoing volume over the faces updating then is compared with what it holds; if it exceeds it, those outflows are scaled to it (as the explicit-outflow limiter of Section 4.2, without counting inflows). Levels never fall below a cell's lowest pixel.
+**Positivity.** Before the transfers of a base step, each cell's outgoing volume over the faces updating then is compared with what it holds, pending transfers included; if it exceeds it, those outflows are scaled to it (as the explicit-outflow limiter of Section 4.2, without counting inflows). Levels never fall below a cell's lowest pixel.
 
 ### 3. Coupling: one network step per sync step, then the surface
 

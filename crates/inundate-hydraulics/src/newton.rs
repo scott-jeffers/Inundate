@@ -609,6 +609,20 @@ fn solve_known_beds<V: std::borrow::Borrow<VolumeFn>>(
                 &mut sub_eta,
                 opts,
             );
+            if std::env::var_os("NEWTON_DEBUG").is_some() {
+                if let Ok(st) = &r {
+                    eprintln!(
+                        "NWT {} {} {} {} {}",
+                        set.len(),
+                        st.outer,
+                        st.inner,
+                        st.plain_linear_solves,
+                        st.linear_solves
+                    );
+                } else {
+                    eprintln!("NWT {} ERR", set.len());
+                }
+            }
             (sub_eta, r)
         };
         let ng = members.len();

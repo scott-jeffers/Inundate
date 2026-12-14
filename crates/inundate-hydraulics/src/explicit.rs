@@ -637,9 +637,8 @@ impl Geo {
             let tiers = &sh.tier;
             for c in b.cells.clone() {
                 let r = sh.cell_dt.get(c) / delta;
-                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
                 let m = if r.is_finite() {
-                    (r.log2().floor().max(0.0) as u32).min(levels - 1)
+                    floor_log2(r).min(levels - 1)
                 } else {
                     levels - 1
                 };
@@ -730,14 +729,16 @@ impl Geo {
                         let k = fr.k as usize;
                         let f = &self.faces[k];
                         let mut qk = get_q(fr, &local);
-                        let (a, w) = f.section.volume_slope(lvl(f.from).max(lvl(f.to)));
+                        // Each level read once: they are atomics, whose loads are not merged.
+                        let (l_from, l_to) = (lvl(f.from), lvl(f.to));
+                        let (a, w) = f.section.volume_slope(l_from.max(l_to));
                         if fr.primary() {
                             sh.fa.set(k, a);
                             sh.fw.set(k, w);
                         }
                         if a > 0.0 && w > 0.0 {
                             let r = a / w;
-                            let grad = (lvl(f.to) - lvl(f.from)) / f.length;
+                            let grad = (l_to - l_from) / f.length;
                             if opts.advection && r >= SD_FILM_DEPTH {
                                 qk -= dtm * a * self.advection(f, qk, a, sh);
                             }
@@ -869,6 +870,20 @@ impl Geo {
             }
         }
         rep
+    }
+}
+
+/// `⌊log₂ r⌋` for a finite `r`, and 0 below 2: the exponent of `r`'s binary form, exact
+/// (a tier, Section 2 of `docs/design/explicit-surface.md`). The library `log2` costs far
+/// more, and within an ulp below a power of two could round up to it.
+fn floor_log2(r: f64) -> u32 {
+    if r < 2.0 {
+        0
+    } else {
+        // `r` is at least 2, so normal, with a biased exponent of at least 1024.
+        #[allow(clippy::cast_possible_truncation)]
+        let biased = (r.to_bits() >> 52) as u32 & 0x7ff;
+        biased - 1023
     }
 }
 
@@ -1360,6 +1375,19 @@ mod tests {
             );
             assert_eq!(one.2, other.2, "reports differ at {threads} threads");
         }
+    }
+
+    #[test]
+    fn floor_log2_is_exact() {
+        for k in 1..60_u32 {
+            let p = 2.0_f64.powi(i32::try_from(k).unwrap());
+            assert_eq!(floor_log2(p), k);
+            assert_eq!(floor_log2(p * (1.0 + f64::EPSILON)), k);
+            assert_eq!(floor_log2(p * (1.0 - f64::EPSILON / 2.0)), k - 1);
+        }
+        assert_eq!(floor_log2(0.0), 0);
+        assert_eq!(floor_log2(1.999), 0);
+        assert_eq!(floor_log2(3.0), 1);
     }
 
     #[test]

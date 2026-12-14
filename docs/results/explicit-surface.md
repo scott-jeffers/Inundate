@@ -2,6 +2,15 @@
 
 **The explicit surface (`inundate couple --explicit-surface`, spec 4.5, design `docs/design/explicit-surface.md`) runs the three small MeshKit models in 0.15, 0.69 and 3.11 s on one thread, against 0.80, 5.40 and 27.87 s for the implicit surface and 0.14, 0.58 and 3.77 s for OpenSWMM 6 on one thread. So on one thread it is 5 to 9 times faster than the implicit surface, level with OpenSWMM on the two smaller models (1.07 and 1.20 times its time) and faster on the largest (0.82 times). Its manhole depths are as close to the implicit surface at 0.5 s steps as the implicit surface's own default run: worst root-mean-square difference 0.028, 0.024 and 0.025 m, against 0.035, 0.025 and 0.024 m. The explicit surface does not use threads yet, so against OpenSWMM on four threads it is 1.1 to 1.9 times slower.** The implicit surface stays the default and its results are unchanged (byte-identical output on plane_h20 and plane_h10).
 
+## Update 7: a leaner surface step after advection (2026-12-14)
+
+A profile of plane_h10 (explicit, 1 thread) shows why the surface's planning matters: the sync step (5.7 s) is shorter than eight times the smallest stable step (about 1.9 s), so most faces step once per sync, and each cycle's planning (face limits, tiers) costs about as much as the stepping. Two changes, with no change in the method:
+
+1. A cell's tier, `⌊log₂(limit / δ)⌋`, comes from the exponent of the ratio's binary form instead of the library `log2`. That is exact; the library value could only differ within an ulp below a power of two.
+2. A face's update reads each cell level once. The levels are atomics (shared between blocks), and the compiler does not merge two loads of one.
+
+Output is byte-identical on plane_h20, plane_h10 and plane_h5 (explicit, 1 thread), and Benchmark1D2D under `--explicit-surface` still scores 13 of 13 (A1F-010's volume front unchanged at −58.8 m). Callgrind on plane_h10: surface blocks 3.79e9 → 3.56e9 instructions (−6 %), whole run 6.87e9 → 6.62e9 (−3.5 %). Wall time on plane_h5, 1 thread, the two binaries alternated five times: best 6.85 → 6.36 s. This VM was slower and noisier this session than earlier in the day (the same build took 4.9 s then), so only the instruction counts are firm.
+
 ## Update 6: the results writer formats each cell's fixed text once (2026-12-14)
 
 A cell's row in the results (`t,c{c},cell,x,y,h,u,v,0,z,,`) was formatted whole at every output time, though its coordinates and bed never change. They are now formatted once per run, and the time once per output time. The output is byte-identical (explicit plane_h20, plane_h10 and plane_h5 at 1 thread; implicit plane_h20 and plane_h5 at 2 threads, against the binary of PR 142). Callgrind on plane_h10, explicit surface, 1 thread: 7.58e9 → 6.86e9 instructions (−9.5 %). Wall time on plane_h5, 1 thread, the two binaries alternated five times: best 5.22 → 4.94 s (−5 %). This VM was noisier than usual in this session (the five runs of each spread over 15 to 20 %), so the instruction count is the measure to go by; it applies to the implicit surface's output too.

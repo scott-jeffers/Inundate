@@ -1164,6 +1164,8 @@ pub fn simulate_coupled_span(
         csv.push_str(&cm.rows(state, 0.0, &sum));
     }
     let mut t = span.start;
+    let threads = opts.newton.threads.max(1);
+    let mut pending: Vec<(State, f64, CoupledSummary)> = Vec::new();
     // The first output time after the start.
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let mut k_out = (span.start / cm.output_interval_s + 1e-9).floor() as u32 + 1;
@@ -1234,17 +1236,9 @@ pub fn simulate_coupled_span(
         t += dt;
         if t >= next_out - 1e-9 {
             t = next_out;
-            let rows = cm.rows(state, t, &sum);
-            if strip {
-                csv.push_str(&cm.strip_rows(state, t));
-            } else if surface_only {
-                // Cells only, without the element columns.
-                for line in rows.lines().filter(|l| l.split(',').nth(2) == Some("cell")) {
-                    let f: Vec<&str> = line.split(',').collect();
-                    let _ = writeln!(csv, "{},{}", f[0], f[3..10].join(","));
-                }
-            } else {
-                csv.push_str(&rows);
+            pending.push((state.clone(), t, sum.clone()));
+            if pending.len() >= 4 * threads {
+                write_outputs(cm, &mut pending, &mut csv, threads);
             }
             k_out += 1;
             if span.save_at.is_some_and(|s| t >= s - 1e-9)
@@ -1254,7 +1248,57 @@ pub fn simulate_coupled_span(
             }
         }
     }
+    write_outputs(cm, &mut pending, &mut csv, threads);
     Ok((csv, sum, t))
+}
+
+/// The output rows of each pending output time, appended to `csv` in order. Formatting them
+/// is a large share of a fast run, so with threads they are formatted a few at a time, split
+/// among the threads; the text is the same either way.
+fn write_outputs(
+    cm: &CoupledModel,
+    pending: &mut Vec<(State, f64, CoupledSummary)>,
+    csv: &mut String,
+    threads: usize,
+) {
+    let one = |(state, t, sum): &(State, f64, CoupledSummary)| -> String {
+        let surface_only = cm.nodes == 0 && cm.exchanges.is_empty();
+        if surface_only && cm.grid.ny == 1 {
+            return cm.strip_rows(state, *t);
+        }
+        let rows = cm.rows(state, *t, sum);
+        if !surface_only {
+            return rows;
+        }
+        // Cells only, without the element columns.
+        let mut out = String::new();
+        for line in rows.lines().filter(|l| l.split(',').nth(2) == Some("cell")) {
+            let f: Vec<&str> = line.split(',').collect();
+            let _ = writeln!(out, "{},{}", f[0], f[3..10].join(","));
+        }
+        out
+    };
+    if threads <= 1 || pending.len() <= 1 {
+        for p in pending.iter() {
+            csv.push_str(&one(p));
+        }
+    } else {
+        let per = pending.len().div_ceil(threads);
+        let parts: Vec<Vec<String>> = std::thread::scope(|s| {
+            let handles: Vec<_> = pending
+                .chunks(per)
+                .map(|c| s.spawn(move || c.iter().map(one).collect::<Vec<_>>()))
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("an output thread"))
+                .collect()
+        });
+        for p in parts.iter().flatten() {
+            csv.push_str(p);
+        }
+    }
+    pending.clear();
 }
 
 /// Least number of rings of face neighbours in an island (spec 4.5): one ring (the cell and

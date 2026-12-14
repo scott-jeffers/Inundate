@@ -5,6 +5,10 @@
 //!
 //! A prototype, off by default: the implicit surface of [`crate::step`] is the engine's own.
 
+use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize};
+use std::sync::{Arc, Mutex};
+
 use inundate_geom::{Pixels, VolumeFn};
 
 use crate::step::{End, Network};
@@ -139,17 +143,40 @@ pub struct ExplicitReport {
 }
 
 /// The surface cells and faces of a [`Network`], for explicit stepping.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct ExplicitSurface {
     /// Index of the first surface cell among the network's volumes.
     pub first: usize,
     /// Index of the first face among the network's links.
     pub first_link: usize,
+    geo: Arc<Geo>,
+    /// The split into blocks, its threads and the state they share, for the last thread
+    /// count used.
+    plan: Mutex<Option<Box<Plan>>>,
+}
+
+impl Clone for ExplicitSurface {
+    fn clone(&self) -> Self {
+        Self {
+            first: self.first,
+            first_link: self.first_link,
+            geo: Arc::clone(&self.geo),
+            plan: Mutex::new(None),
+        }
+    }
+}
+
+/// The surface's cells and faces.
+#[derive(Debug)]
+struct Geo {
     cells: Vec<Geom>,
     faces: Vec<EFace>,
     /// Per cell, the faces that touch it: `adj[adj_start[c]..adj_start[c + 1]]`.
     adj_start: Vec<usize>,
     adj: Vec<usize>,
+    /// Per cell, the cells that share a face with it: `nbr[adj_start[c]..]` as for `adj`,
+    /// `usize::MAX` where the face's other side is a fixed head.
+    nbr: Vec<usize>,
 }
 
 impl ExplicitSurface {
@@ -221,26 +248,50 @@ impl ExplicitSurface {
                 }
             }
         }
+        let nbr = (0..cells.len())
+            .flat_map(|c| {
+                let faces = &faces;
+                adj[adj_start[c]..adj_start[c + 1]].iter().map(move |&k| {
+                    match (faces[k].from, faces[k].to) {
+                        (Side::Cell(x), Side::Cell(y)) => {
+                            if x == c {
+                                y
+                            } else {
+                                x
+                            }
+                        }
+                        _ => usize::MAX,
+                    }
+                })
+            })
+            .collect();
         Ok(Self {
             first,
             first_link: net.conduits.len() + net.structures.len(),
-            cells,
-            faces,
-            adj_start,
-            adj,
+            geo: Arc::new(Geo {
+                cells,
+                faces,
+                adj_start,
+                adj,
+                nbr,
+            }),
+            plan: Mutex::new(None),
         })
     }
 
     /// Number of surface cells.
     #[must_use]
     pub fn cells(&self) -> usize {
-        self.cells.len()
+        self.geo.cells.len()
     }
 
     /// Advances the surface over `dt` from the levels in `eta` (the whole network's, cells
     /// from [`Self::first`]) and the face flows in `q` (the whole network's links, faces from
-    /// [`Self::first_link`]), with `sources[c]` m³/s on surface cell `c` held over the step.
-    #[allow(clippy::too_many_lines)]
+    /// [`Self::first_link`]), with `sources.get(c)` m³/s on surface cell `c` held over the step.
+    ///
+    /// With `opts.threads` above one, the cells are split into that many contiguous blocks,
+    /// each stepped by its own thread (design Section 4). The levels and flows it leaves do not
+    /// depend on the number of threads, bit for bit.
     pub fn advance(
         &self,
         eta: &mut [f64],
@@ -250,47 +301,171 @@ impl ExplicitSurface {
         g: f64,
         opts: &ExplicitOptions,
     ) -> ExplicitReport {
-        let nc = self.cells.len();
+        let geo = &*self.geo;
+        let nc = geo.cells.len();
+        let nf = geo.faces.len();
         let eta = &mut eta[self.first..self.first + nc];
-        let q = &mut q[self.first_link..self.first_link + self.faces.len()];
-        let mut vol: Vec<f64> = (0..nc).map(|c| self.cells[c].volume(eta[c])).collect();
+        let q = &mut q[self.first_link..self.first_link + nf];
+        // Blocks of fewer cells cost more in meeting than they save.
+        let threads = opts.threads.clamp(1, (nc / MIN_BLOCK_CELLS).max(1));
+        let mut guard = self
+            .plan
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.as_ref().is_none_or(|p| p.threads != threads) {
+            *guard = None; // its threads end first
+            *guard = Some(Box::new(Plan::new(&self.geo, threads)));
+        }
+        let plan = guard.as_deref().expect("a plan");
+        let sh = &*plan.sh;
+        for (c, &e) in eta.iter().enumerate() {
+            sh.eta.set(c, e);
+            sh.vol.set(c, geo.cells[c].volume(e));
+            sh.src.set(c, sources[c]);
+            sh.factor.set(c, 1.0);
+            sh.unmet.set(c, 0.0);
+        }
+        for (k, &x) in q.iter().enumerate() {
+            sh.q.set(k, x);
+            sh.face_dt.set(k, f64::INFINITY);
+            sh.inflow.set(k, 0.0);
+            sh.outflow.set(k, 0.0);
+        }
+        let job = Job { dt, g, opts: *opts };
+        sh.post(Some(job), &plan.workers);
+        let mut reports = vec![ExplicitReport::default(); threads];
+        reports[0] = geo.block(
+            sh,
+            &Block {
+                me: 0,
+                cells: plan.bounds[0]..plan.bounds[1],
+                faces: &plan.faces_of[0],
+            },
+            &job,
+        );
+        while sh.done.load(Acquire) + 1 < threads {
+            std::hint::spin_loop();
+        }
+        for (me, r) in reports.iter_mut().enumerate().skip(1) {
+            *r = *sh.reports[me]
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        let mut rep = reports[0];
+        for r in &reports[1..] {
+            rep.face_updates += r.face_updates;
+            rep.limited += r.limited;
+            rep.over_limit += r.over_limit;
+        }
+        rep.unmet_sinks = (0..nc).map(|c| sh.unmet.get(c)).sum();
+        for k in 0..nf {
+            rep.boundary_inflow += sh.inflow.get(k);
+            rep.boundary_outflow += sh.outflow.get(k);
+        }
+        for (c, e) in eta.iter_mut().enumerate() {
+            *e = sh.eta.get(c);
+        }
+        for (k, x) in q.iter_mut().enumerate() {
+            *x = sh.q.get(k);
+        }
+        rep
+    }
+}
+
+impl Geo {
+    /// One block's part of [`Self::advance`]. Every block of the split runs it at once, on
+    /// the same `sh`, so that the barriers match.
+    #[allow(clippy::too_many_lines)]
+    fn block(&self, sh: &Shared, b: &Block, job: &Job) -> ExplicitReport {
+        let (dt, g, opts, sources) = (job.dt, job.g, &job.opts, &sh.src);
+        let (eta, q, vol, face_dt) = (&sh.eta, &sh.q, &sh.vol, &sh.face_dt);
+        let mine = |c: usize| b.cells.contains(&c);
+        let lvl = |s: Side| match s {
+            Side::Cell(c) => eta.get(c),
+            Side::Head(h) => h,
+        };
+        // A copy of the flows of the faces this block shares but is not primary for: it
+        // steps them as the primary does, from the same values, so the two copies agree.
+        let mut local: Vec<f64> = b
+            .faces
+            .iter()
+            .filter(|r| !r.primary())
+            .map(|r| q.get(r.k as usize))
+            .collect();
+        let get_q = |r: FaceRef, local: &[f64]| {
+            if r.primary() {
+                q.get(r.k as usize)
+            } else {
+                local[r.copy as usize]
+            }
+        };
+        let set_q = |r: FaceRef, v: f64, local: &mut [f64]| {
+            if r.primary() {
+                q.set(r.k as usize, v);
+            } else {
+                local[r.copy as usize] = v;
+            }
+        };
         let mut rep = ExplicitReport {
             min_base_dt: f64::INFINITY,
             ..ExplicitReport::default()
         };
         let levels = opts.levels.clamp(1, 16);
         let cycle = 1usize << (levels - 1);
-        let mut face_dt = vec![f64::INFINITY; self.faces.len()];
-        let mut cell_dt = vec![0.0; nc];
-        let mut tier = vec![0u32; nc];
-        let mut by_tier: Vec<Vec<usize>> = vec![Vec::new(); levels as usize];
+        let mut by_tier: Vec<Vec<FaceRef>> = vec![Vec::new(); levels as usize];
         let mut cells_by_tier: Vec<Vec<usize>> = vec![Vec::new(); levels as usize];
-        let mut out = vec![0.0; nc];
-        let mut factor = vec![1.0; nc];
-        let mut dirty = vec![false; nc];
-        let (mut touched, mut changed) = (Vec::new(), Vec::new());
+        let mut out = vec![0.0; b.cells.len()];
+        let base = b.cells.start;
+        let (mut touched, mut was_touched, mut changed) = (Vec::new(), Vec::new(), Vec::new());
+        let mut dirty = vec![false; b.cells.len()];
+        let add_sources = |m_max: usize,
+                           delta: f64,
+                           cells_by_tier: &[Vec<usize>],
+                           changed: &mut Vec<usize>,
+                           dirty: &mut [bool]| {
+            for (m, cells) in cells_by_tier.iter().enumerate().take(m_max + 1) {
+                #[allow(clippy::cast_precision_loss)]
+                let dtm = delta * (1u64 << m) as f64;
+                for &c in cells {
+                    let add = sources.get(c) * dtm;
+                    let v = vol.get(c);
+                    if v + add < 0.0 {
+                        sh.unmet.set(c, sh.unmet.get(c) - (v + add));
+                        vol.set(c, 0.0);
+                    } else {
+                        vol.set(c, v + add);
+                    }
+                    if !dirty[c - base] {
+                        dirty[c - base] = true;
+                        changed.push(c);
+                    }
+                }
+            }
+        };
         let mut t = 0.0;
         while t < dt * (1.0 - 1e-12) {
-            // Face limits: from the current state in the first cycle, and for faces that were
-            // dry; otherwise each face's limit from its last update.
-            for (k, f) in self.faces.iter().enumerate() {
-                if t > 0.0 && face_dt[k].is_finite() {
+            // Face limits: from the current state in the first cycle, and for faces that
+            // were dry; otherwise each face's limit from its last update.
+            for &r in b.faces {
+                let k = r.k as usize;
+                if !r.primary() || (t > 0.0 && face_dt.get(k).is_finite()) {
                     continue;
                 }
-                let (a, w) = self.face_geometry(f, eta);
-                face_dt[k] = if a > 0.0 && w > 0.0 {
+                let f = &self.faces[k];
+                let (a, w) = f.section.volume_slope(lvl(f.from).max(lvl(f.to)));
+                let lim = if a > 0.0 && w > 0.0 {
                     let h = a / w;
-                    opts.cfl * f.length / ((g * h).sqrt() + (q[k] / a).abs())
+                    opts.cfl * f.length / ((g * h).sqrt() + (q.get(k) / a).abs())
                 } else {
-                    // A dry face may wet before its next update: by the water of a cell beside
-                    // it, or the rain on one over the rest of the sync step. Its limit is taken
-                    // at the deepest either could bring.
+                    // A dry face may wet before its next update: by the water of a cell
+                    // beside it, or the rain on one over the rest of the sync step. Its
+                    // limit is taken at the deepest either could bring.
                     let mut h = 0.0_f64;
                     for s in [f.from, f.to] {
                         if let Side::Cell(c) = s {
                             let cell = &self.cells[c];
-                            let rain = sources[c].max(0.0) * (dt - t) / cell.area();
-                            h = h.max((eta[c] - cell.bottom()).max(0.0) + rain);
+                            let rain = sources.get(c).max(0.0) * (dt - t) / cell.area();
+                            h = h.max((eta.get(c) - cell.bottom()).max(0.0) + rain);
                         }
                     }
                     if h > 0.0 {
@@ -299,14 +474,23 @@ impl ExplicitSurface {
                         f64::INFINITY
                     }
                 };
+                face_dt.set(k, lim);
             }
-            for c in 0..nc {
-                cell_dt[c] = self.adj[self.adj_start[c]..self.adj_start[c + 1]]
+            sh.barrier.wait();
+            let mut my_min = f64::INFINITY;
+            for c in b.cells.clone() {
+                let d = self.adj[self.adj_start[c]..self.adj_start[c + 1]]
                     .iter()
-                    .map(|&k| face_dt[k])
+                    .map(|&k| face_dt.get(k))
                     .fold(f64::INFINITY, f64::min);
+                sh.cell_dt.set(c, d);
+                my_min = my_min.min(d);
             }
-            let dmin = cell_dt.iter().copied().fold(f64::INFINITY, f64::min);
+            sh.dmin.set(b.me, my_min);
+            sh.barrier.wait();
+            let dmin = (0..sh.barrier.n)
+                .map(|i| sh.dmin.get(i))
+                .fold(f64::INFINITY, f64::min);
             let left = dt - t;
             #[allow(clippy::cast_precision_loss)]
             let span = cycle as f64;
@@ -318,152 +502,176 @@ impl ExplicitSurface {
             let delta = left / (cycles * span);
             rep.min_base_dt = rep.min_base_dt.min(delta);
             // Tiers: the highest each cell's limit allows, then no more than one above any
-            // neighbour's.
-            for c in 0..nc {
-                let r = cell_dt[c] / delta;
+            // neighbour's. The second is the fixed point `m_c = min_d (m*_d + dist(c, d))`,
+            // reached by `levels - 1` Jacobi sweeps (a tier never exceeds `levels - 1`).
+            let mut cur = 0;
+            for c in b.cells.clone() {
+                let r = sh.cell_dt.get(c) / delta;
                 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
                 let m = if r.is_finite() {
                     (r.log2().floor().max(0.0) as u32).min(levels - 1)
                 } else {
                     levels - 1
                 };
-                tier[c] = m;
+                sh.tier[0][c].store(m, Relaxed);
             }
             for _ in 1..levels {
-                let mut changed = false;
-                for f in &self.faces {
-                    if let (Side::Cell(a), Side::Cell(b)) = (f.from, f.to) {
-                        if tier[a] > tier[b] + 1 {
-                            tier[a] = tier[b] + 1;
-                            changed = true;
-                        } else if tier[b] > tier[a] + 1 {
-                            tier[b] = tier[a] + 1;
-                            changed = true;
+                sh.barrier.wait();
+                let (from, to) = (&sh.tier[cur], &sh.tier[1 - cur]);
+                for c in b.cells.clone() {
+                    let mut m = from[c].load(Relaxed);
+                    for &n in &self.nbr[self.adj_start[c]..self.adj_start[c + 1]] {
+                        if n != usize::MAX {
+                            m = m.min(from[n].load(Relaxed) + 1);
                         }
                     }
+                    to[c].store(m, Relaxed);
                 }
-                if !changed {
-                    break;
-                }
+                cur = 1 - cur;
             }
+            sh.barrier.wait();
+            let tier = |c: usize| sh.tier[cur][c].load(Relaxed);
             for v in &mut by_tier {
                 v.clear();
             }
             for v in &mut cells_by_tier {
                 v.clear();
             }
-            for (k, f) in self.faces.iter().enumerate() {
+            for &r in b.faces {
+                let f = &self.faces[r.k as usize];
                 let m = match (f.from, f.to) {
-                    (Side::Cell(a), Side::Cell(b)) => tier[a].min(tier[b]),
-                    (Side::Cell(a), Side::Head(_)) | (Side::Head(_), Side::Cell(a)) => tier[a],
+                    (Side::Cell(a), Side::Cell(c)) => tier(a).min(tier(c)),
+                    (Side::Cell(a), Side::Head(_)) | (Side::Head(_), Side::Cell(a)) => tier(a),
                     (Side::Head(_), Side::Head(_)) => continue,
                 };
-                by_tier[m as usize].push(k);
+                by_tier[m as usize].push(r);
             }
-            for c in 0..nc {
-                if sources[c] != 0.0 {
-                    cells_by_tier[tier[c] as usize].push(c);
+            for c in b.cells.clone() {
+                if sources.get(c) != 0.0 {
+                    cells_by_tier[tier(c) as usize].push(c);
                 }
             }
+            // Sources over each cell's own step, for the tiers that step first.
+            add_sources(
+                levels as usize - 1,
+                delta,
+                &cells_by_tier,
+                &mut changed,
+                &mut dirty,
+            );
+            for &c in &changed {
+                eta.set(c, self.cells[c].level(vol.get(c)));
+                dirty[c - base] = false;
+            }
+            changed.clear();
             for step in 0..cycle {
+                sh.barrier.wait();
                 // Tiers 0 to `due` step now.
                 let due = if step == 0 {
                     levels as usize - 1
                 } else {
                     (step.trailing_zeros() as usize).min(levels as usize - 1)
                 };
-                // Sources over each cell's own step.
-                for m in 0..=due {
-                    #[allow(clippy::cast_precision_loss)]
-                    let dtm = delta * (1u64 << m) as f64;
-                    for &c in &cells_by_tier[m] {
-                        let add = sources[c] * dtm;
-                        if vol[c] + add < 0.0 {
-                            rep.unmet_sinks += -(vol[c] + add);
-                            vol[c] = 0.0;
-                        } else {
-                            vol[c] += add;
-                        }
-                        eta[c] = self.cells[c].level(vol[c]);
-                    }
+                // The limiter's factors of the last step go back to one (no other block
+                // reads them in this phase).
+                for &c in &was_touched {
+                    sh.factor.set(c, 1.0);
                 }
-                // New flows of the faces due, from the current levels, and each cell's
+                was_touched.clear();
+                // New flows of the faces due, from the current levels, and each own cell's
                 // outflow over them.
                 for m in 0..=due {
                     #[allow(clippy::cast_precision_loss)]
                     let dtm = delta * (1u64 << m) as f64;
-                    for &k in &by_tier[m] {
+                    for &fr in &by_tier[m] {
+                        let k = fr.k as usize;
                         let f = &self.faces[k];
-                        let (a, w) = self.face_geometry(f, eta);
+                        let mut qk = get_q(fr, &local);
+                        let (a, w) = f.section.volume_slope(lvl(f.from).max(lvl(f.to)));
                         if a > 0.0 && w > 0.0 {
                             let r = a / w;
-                            let grad = (level(f.to, eta) - level(f.from, eta)) / f.length;
-                            // Friction implicit in the new flow's magnitude, `Q + c Q |Q| = P`
-                            // with `P` the flow after inertia and gravity, solved exactly. It
-                            // holds a face at its friction balance at any step, and it acts on
-                            // the first step of a face that starts from rest, where friction
-                            // lagged from `|Q^k| = 0` is none at all.
+                            let grad = (lvl(f.to) - lvl(f.from)) / f.length;
+                            // Friction implicit in the new flow's magnitude,
+                            // `Q + c Q |Q| = P` with `P` the flow after inertia and gravity,
+                            // solved exactly. It holds a face at its friction balance at
+                            // any step, and it acts on the first step of a face that starts
+                            // from rest, where friction lagged from `|Q^k| = 0` is none.
                             let c = g * dtm * f.n2 / (a * r * r.cbrt());
-                            let p = q[k] - g * a * dtm * grad;
-                            q[k] = 2.0 * p / (1.0 + (1.0 + 4.0 * c * p.abs()).sqrt());
-                            face_dt[k] = opts.cfl * f.length / ((g * r).sqrt() + (q[k] / a).abs());
-                            if face_dt[k] < dtm {
-                                rep.over_limit += 1;
+                            let p = qk - g * a * dtm * grad;
+                            qk = 2.0 * p / (1.0 + (1.0 + 4.0 * c * p.abs()).sqrt());
+                            if fr.primary() {
+                                let lim = opts.cfl * f.length / ((g * r).sqrt() + (qk / a).abs());
+                                face_dt.set(k, lim);
+                                if lim < dtm {
+                                    rep.over_limit += 1;
+                                }
                             }
                         } else {
-                            q[k] = 0.0;
-                            face_dt[k] = f64::INFINITY;
+                            qk = 0.0;
+                            if fr.primary() {
+                                face_dt.set(k, f64::INFINITY);
+                            }
                         }
-                        let v = q[k] * dtm;
-                        if let Side::Cell(c) = upwind(f, v) {
-                            if out[c] == 0.0 {
+                        set_q(fr, qk, &mut local);
+                        let v = qk * dtm;
+                        if let Side::Cell(c) = upwind(f, v)
+                            && mine(c)
+                        {
+                            if out[c - base] == 0.0 {
                                 touched.push(c);
                             }
-                            out[c] += v.abs();
+                            out[c - base] += v.abs();
+                        }
+                        if fr.primary() {
+                            rep.face_updates += 1;
                         }
                     }
-                    rep.face_updates += by_tier[m].len();
                 }
                 // Limiter: no cell gives more than it holds.
                 for &c in &touched {
-                    factor[c] = if out[c] > vol[c] {
-                        vol[c] / out[c]
-                    } else {
-                        1.0
-                    };
+                    let o = out[c - base];
+                    let v = vol.get(c);
+                    sh.factor.set(c, if o > v { v / o } else { 1.0 });
                 }
-                // Transfers.
+                sh.barrier.wait();
+                // Transfers, into and out of this block's cells.
                 for m in 0..=due {
                     #[allow(clippy::cast_precision_loss)]
                     let dtm = delta * (1u64 << m) as f64;
-                    for &k in &by_tier[m] {
+                    for &fr in &by_tier[m] {
+                        let k = fr.k as usize;
                         let f = &self.faces[k];
-                        let mut v = q[k] * dtm;
+                        let qk = get_q(fr, &local);
+                        let mut v = qk * dtm;
                         if v == 0.0 {
                             continue;
                         }
-                        if let Side::Cell(c) = upwind(f, v)
-                            && factor[c] < 1.0
-                        {
-                            q[k] *= factor[c];
-                            v *= factor[c];
-                            rep.limited += 1;
+                        if let Side::Cell(c) = upwind(f, v) {
+                            let fc = sh.factor.get(c);
+                            if fc < 1.0 {
+                                set_q(fr, qk * fc, &mut local);
+                                v *= fc;
+                                if fr.primary() {
+                                    rep.limited += 1;
+                                }
+                            }
                         }
                         for (s, sign) in [(f.from, -1.0), (f.to, 1.0)] {
                             match s {
-                                Side::Cell(c) => {
-                                    vol[c] = (vol[c] + sign * v).max(0.0);
-                                    if !dirty[c] {
-                                        dirty[c] = true;
+                                Side::Cell(c) if mine(c) => {
+                                    vol.set(c, (vol.get(c) + sign * v).max(0.0));
+                                    if !dirty[c - base] {
+                                        dirty[c - base] = true;
                                         changed.push(c);
                                     }
                                 }
+                                Side::Cell(_) => {}
                                 Side::Head(_) => {
                                     let into = -sign * v;
                                     if into > 0.0 {
-                                        rep.boundary_inflow += into;
+                                        sh.inflow.set(k, sh.inflow.get(k) + into);
                                     } else {
-                                        rep.boundary_outflow -= into;
+                                        sh.outflow.set(k, sh.outflow.get(k) - into);
                                     }
                                 }
                             }
@@ -471,17 +679,22 @@ impl ExplicitSurface {
                     }
                 }
                 for &c in &touched {
-                    factor[c] = 1.0;
-                    out[c] = 0.0;
+                    out[c - base] = 0.0;
                 }
-                touched.clear();
+                std::mem::swap(&mut touched, &mut was_touched);
+                // Sources of the tiers due at the next step, then the new levels.
+                if step + 1 < cycle {
+                    let next = ((step + 1).trailing_zeros() as usize).min(levels as usize - 1);
+                    add_sources(next, delta, &cells_by_tier, &mut changed, &mut dirty);
+                }
                 for &c in &changed {
-                    eta[c] = self.cells[c].level(vol[c]);
-                    dirty[c] = false;
+                    eta.set(c, self.cells[c].level(vol.get(c)));
+                    dirty[c - base] = false;
                 }
                 changed.clear();
                 rep.base_steps += 1;
             }
+            sh.barrier.wait();
             #[allow(clippy::cast_precision_loss)]
             {
                 t += delta * cycle as f64;
@@ -489,18 +702,295 @@ impl ExplicitSurface {
         }
         rep
     }
+}
 
-    /// A face's flow area and wet width at the higher of its two levels (spec 3.2).
-    fn face_geometry(&self, f: &EFace, eta: &[f64]) -> (f64, f64) {
-        let top = level(f.from, eta).max(level(f.to, eta));
-        f.section.volume_slope(top)
+/// Floats that the blocks of [`ExplicitSurface::advance`] share, as relaxed atomics: each is
+/// written by one block and read by others only across a [`SpinBarrier`].
+#[derive(Debug)]
+struct Floats(Vec<AtomicU64>);
+
+impl Floats {
+    fn filled(n: usize, v: f64) -> Self {
+        Self((0..n).map(|_| AtomicU64::new(v.to_bits())).collect())
+    }
+
+    #[inline]
+    fn get(&self, i: usize) -> f64 {
+        f64::from_bits(self.0[i].load(Relaxed))
+    }
+
+    #[inline]
+    fn set(&self, i: usize, v: f64) {
+        self.0[i].store(v.to_bits(), Relaxed);
     }
 }
 
-fn level(s: Side, eta: &[f64]) -> f64 {
-    match s {
-        Side::Cell(c) => eta[c],
-        Side::Head(h) => h,
+impl From<&[f64]> for Floats {
+    fn from(v: &[f64]) -> Self {
+        Self(v.iter().map(|x| AtomicU64::new(x.to_bits())).collect())
+    }
+}
+
+impl FromIterator<f64> for Floats {
+    fn from_iter<I: IntoIterator<Item = f64>>(it: I) -> Self {
+        Self(
+            it.into_iter()
+                .map(|x| AtomicU64::new(x.to_bits()))
+                .collect(),
+        )
+    }
+}
+
+/// The state the blocks of one [`ExplicitSurface::advance`] share.
+#[derive(Debug)]
+struct Shared {
+    eta: Floats,
+    q: Floats,
+    vol: Floats,
+    /// Each cell's source over the call, m³/s.
+    src: Floats,
+    face_dt: Floats,
+    cell_dt: Floats,
+    tier: [Vec<AtomicU32>; 2],
+    factor: Floats,
+    unmet: Floats,
+    inflow: Floats,
+    outflow: Floats,
+    dmin: Floats,
+    barrier: SpinBarrier,
+    /// The call the block threads are to run (`None`: end).
+    job: Mutex<Option<Job>>,
+    /// Calls posted so far.
+    epoch: AtomicUsize,
+    /// Block threads done with the current call.
+    done: AtomicUsize,
+    reports: Vec<Mutex<ExplicitReport>>,
+}
+
+impl Shared {
+    /// Posts a call (or the end) to the block threads.
+    fn post(&self, job: Option<Job>, threads: &[std::thread::JoinHandle<()>]) {
+        *self
+            .job
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = job;
+        self.done.store(0, Relaxed);
+        self.epoch.fetch_add(1, Release);
+        for h in threads {
+            h.thread().unpark();
+        }
+    }
+
+    /// The next call posted after call `seen`, for a block thread: it spins for a while first,
+    /// since calls come every sync step, then sleeps until woken.
+    fn next_job(&self, seen: &mut usize) -> Option<Job> {
+        let start = std::time::Instant::now();
+        let mut spins = 0u32;
+        loop {
+            let e = self.epoch.load(Acquire);
+            if e != *seen {
+                *seen = e;
+                return *self
+                    .job
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+            spins = spins.wrapping_add(1);
+            if !spins.is_multiple_of(256) || start.elapsed() < SPIN_BEFORE_SLEEP {
+                std::hint::spin_loop();
+            } else {
+                std::thread::park();
+            }
+        }
+    }
+}
+
+/// The fewest cells a block takes.
+const MIN_BLOCK_CELLS: usize = 1000;
+
+/// How long a block thread waits for the next call before it sleeps.
+const SPIN_BEFORE_SLEEP: std::time::Duration = std::time::Duration::from_millis(5);
+
+/// One block of cells: its thread, its cells, and the faces that touch them.
+struct Block<'a> {
+    me: usize,
+    cells: std::ops::Range<usize>,
+    faces: &'a [FaceRef],
+}
+
+/// A face a block steps: its number, and where the block keeps its own copy of the face's
+/// flow (`u32::MAX`: the block is the face's primary and steps the shared flow).
+#[derive(Debug, Clone, Copy)]
+struct FaceRef {
+    k: u32,
+    copy: u32,
+}
+
+impl FaceRef {
+    #[inline]
+    fn primary(self) -> bool {
+        self.copy == u32::MAX
+    }
+}
+
+/// A split of the surface into blocks, with the state they share and a thread for each block
+/// but the first (which the caller's thread steps).
+#[derive(Debug)]
+struct Plan {
+    threads: usize,
+    bounds: Vec<usize>,
+    faces_of: Arc<Vec<Vec<FaceRef>>>,
+    sh: Arc<Shared>,
+    workers: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl Plan {
+    /// The split into `threads` blocks of contiguous cells. Each face belongs to the block of
+    /// its first cell side (its primary), and is also stepped, on a private copy of its flow,
+    /// by the block of its other side if that differs.
+    fn new(geo: &Arc<Geo>, threads: usize) -> Self {
+        let (nc, nf) = (geo.cells.len(), geo.faces.len());
+        let bounds: Vec<usize> = (0..=threads).map(|i| i * nc / threads).collect();
+        let block = |c: usize| bounds.partition_point(|&b| b <= c) - 1;
+        let mut faces_of: Vec<Vec<FaceRef>> = vec![Vec::new(); threads];
+        let mut copies = vec![0u32; threads];
+        for (k, f) in geo.faces.iter().enumerate() {
+            let sides: Vec<usize> = [f.from, f.to]
+                .into_iter()
+                .filter_map(|s| match s {
+                    Side::Cell(c) => Some(block(c)),
+                    Side::Head(_) => None,
+                })
+                .collect();
+            #[allow(clippy::cast_possible_truncation)]
+            let k32 = k as u32;
+            if let Some(&p) = sides.first() {
+                faces_of[p].push(FaceRef {
+                    k: k32,
+                    copy: u32::MAX,
+                });
+                if let Some(&o) = sides.get(1)
+                    && o != p
+                {
+                    faces_of[o].push(FaceRef {
+                        k: k32,
+                        copy: copies[o],
+                    });
+                    copies[o] += 1;
+                }
+            }
+        }
+        let sh = Arc::new(Shared {
+            eta: Floats::filled(nc, 0.0),
+            q: Floats::filled(nf, 0.0),
+            vol: Floats::filled(nc, 0.0),
+            src: Floats::filled(nc, 0.0),
+            face_dt: Floats::filled(nf, f64::INFINITY),
+            cell_dt: Floats::filled(nc, 0.0),
+            tier: [
+                (0..nc).map(|_| AtomicU32::new(0)).collect(),
+                (0..nc).map(|_| AtomicU32::new(0)).collect(),
+            ],
+            factor: Floats::filled(nc, 1.0),
+            unmet: Floats::filled(nc, 0.0),
+            inflow: Floats::filled(nf, 0.0),
+            outflow: Floats::filled(nf, 0.0),
+            dmin: Floats::filled(threads, f64::INFINITY),
+            barrier: SpinBarrier::new(threads),
+            job: Mutex::new(None),
+            epoch: AtomicUsize::new(0),
+            done: AtomicUsize::new(0),
+            reports: (0..threads)
+                .map(|_| Mutex::new(ExplicitReport::default()))
+                .collect(),
+        });
+        let faces_of = Arc::new(faces_of);
+        let workers = (1..threads)
+            .map(|me| {
+                let (geo, sh, faces_of) = (Arc::clone(geo), Arc::clone(&sh), Arc::clone(&faces_of));
+                let cells = bounds[me]..bounds[me + 1];
+                std::thread::spawn(move || {
+                    let mut seen = 0;
+                    while let Some(job) = sh.next_job(&mut seen) {
+                        let b = Block {
+                            me,
+                            cells: cells.clone(),
+                            faces: &faces_of[me],
+                        };
+                        let r = geo.block(&sh, &b, &job);
+                        *sh.reports[me]
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) = r;
+                        sh.done.fetch_add(1, AcqRel);
+                    }
+                })
+            })
+            .collect();
+        Self {
+            threads,
+            bounds,
+            faces_of,
+            sh,
+            workers,
+        }
+    }
+}
+
+impl Drop for Plan {
+    fn drop(&mut self) {
+        // No job (`None`) ends the threads.
+        self.sh.post(None, &self.workers);
+        for h in self.workers.drain(..) {
+            let _ = h.join();
+        }
+    }
+}
+
+/// One call of [`ExplicitSurface::advance`], as the block threads receive it.
+#[derive(Debug, Clone, Copy)]
+struct Job {
+    dt: f64,
+    g: f64,
+    opts: ExplicitOptions,
+}
+
+/// A barrier that spins: the blocks meet twice per base step, too often to sleep. Its
+/// acquire and release order the relaxed accesses of [`Floats`] between phases.
+#[derive(Debug)]
+struct SpinBarrier {
+    n: usize,
+    count: AtomicUsize,
+    generation: AtomicUsize,
+}
+
+impl SpinBarrier {
+    fn new(n: usize) -> Self {
+        Self {
+            n,
+            count: AtomicUsize::new(0),
+            generation: AtomicUsize::new(0),
+        }
+    }
+
+    fn wait(&self) {
+        if self.n == 1 {
+            return;
+        }
+        let now = self.generation.load(Acquire);
+        if self.count.fetch_add(1, AcqRel) + 1 == self.n {
+            self.count.store(0, Relaxed);
+            self.generation.fetch_add(1, Release);
+        } else {
+            let mut spins = 0u32;
+            while self.generation.load(Acquire) == now {
+                spins = spins.saturating_add(1);
+                if spins < 1 << 14 {
+                    std::hint::spin_loop();
+                } else {
+                    std::thread::yield_now();
+                }
+            }
+        }
     }
 }
 
@@ -554,6 +1044,98 @@ mod tests {
                 (eta[0] - 0.5).abs() < 1e-3 && (eta[1] - 0.5).abs() < 1e-3,
                 "{eta:?}"
             );
+        }
+    }
+
+    /// A 64 × 64 grid of 1 m² cells on a slope, a mound of water in one corner.
+    fn grid() -> Network {
+        let n = 64;
+        let cell = |z: f64| VolumeFn::Pixels(Pixels::new(&[(z, 1.0)]));
+        let mut volumes = Vec::new();
+        for j in 0..n {
+            for i in 0..n {
+                #[allow(clippy::cast_precision_loss)]
+                volumes.push(cell(0.01 * (i + j) as f64));
+            }
+        }
+        let face = |a: usize, b: usize, z: f64| Face {
+            from: End::Volume(a),
+            to: End::Volume(b),
+            length: 1.0,
+            n: 0.03,
+            section: Pixels::new(&[(z, 1.0)]),
+            prev: None,
+            next: None,
+            beyond: [None, None],
+            side: [None, None],
+            corner: [[None, None], [None, None]],
+        };
+        let mut faces = Vec::new();
+        for j in 0..n {
+            for i in 0..n {
+                #[allow(clippy::cast_precision_loss)]
+                let z = 0.01 * (i + j + 1) as f64;
+                if i + 1 < n {
+                    faces.push(face(j * n + i, j * n + i + 1, z));
+                }
+                if j + 1 < n {
+                    faces.push(face(j * n + i, (j + 1) * n + i, z));
+                }
+            }
+        }
+        Network {
+            volumes,
+            faces,
+            ..Network::default()
+        }
+    }
+
+    #[test]
+    fn threads_do_not_change_the_result() {
+        let net = grid();
+        let s = ExplicitSurface::new(&net, 0, &[]).unwrap();
+        let start: Vec<f64> = (0..64 * 64)
+            .map(|c| {
+                let (i, j) = (c % 64, c / 64);
+                #[allow(clippy::cast_precision_loss)]
+                let z = 0.01 * (i + j) as f64;
+                if i < 16 && j < 16 { z + 0.5 } else { z }
+            })
+            .collect();
+        let mut rain = vec![0.0; 64 * 64];
+        rain[64 * 40 + 40] = 0.2;
+        rain[64 * 10 + 50] = -0.05;
+        let run = |threads: usize| {
+            let opts = ExplicitOptions {
+                threads,
+                ..ExplicitOptions::default()
+            };
+            let (mut eta, mut q) = (start.clone(), vec![0.0; net.faces.len()]);
+            let mut reps = Vec::new();
+            for _ in 0..30 {
+                reps.push(s.advance(&mut eta, &mut q, &rain, 2.0, 9.81, &opts));
+            }
+            (eta, q, reps)
+        };
+        let one = run(1);
+        assert!(one.2.iter().map(|r| r.face_updates).sum::<usize>() > 0);
+        for threads in [2, 3, 4] {
+            let other = run(threads);
+            assert!(
+                one.0
+                    .iter()
+                    .zip(&other.0)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()),
+                "levels differ at {threads} threads"
+            );
+            assert!(
+                one.1
+                    .iter()
+                    .zip(&other.1)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()),
+                "flows differ at {threads} threads"
+            );
+            assert_eq!(one.2, other.2, "reports differ at {threads} threads");
         }
     }
 

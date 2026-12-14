@@ -2,6 +2,25 @@
 
 **The explicit surface (`inundate couple --explicit-surface`, spec 4.5, design `docs/design/explicit-surface.md`) runs the three small MeshKit models in 0.15, 0.69 and 3.11 s on one thread, against 0.80, 5.40 and 27.87 s for the implicit surface and 0.14, 0.58 and 3.77 s for OpenSWMM 6 on one thread. So on one thread it is 5 to 9 times faster than the implicit surface, level with OpenSWMM on the two smaller models (1.07 and 1.20 times its time) and faster on the largest (0.82 times). Its manhole depths are as close to the implicit surface at 0.5 s steps as the implicit surface's own default run: worst root-mean-square difference 0.028, 0.024 and 0.025 m, against 0.035, 0.025 and 0.024 m. The explicit surface does not use threads yet, so against OpenSWMM on four threads it is 1.1 to 1.9 times slower.** The implicit surface stays the default and its results are unchanged (byte-identical output on plane_h20 and plane_h10).
 
+## Update 2: multi-core blocks (2026-12-14)
+
+The surface now runs on threads, as blocks of cells (design Section 4). Its results are bit-identical at any thread count: plane_h5's output CSV is byte-identical at 1, 2, 3 and 4 threads, and identical to main `c43da7d`. With more than one thread, the output rows are also formatted on all threads, a few output times at a time. The text is the same, and the default implicit output is byte-identical to main at 1 and 4 threads (checked on plane_h10).
+
+Same-session timing, `bench.py ... --quick --explicit --threads 1,4 --repeat 2`, idle 4-CPU container, best of 2:
+
+| model | threads | OpenSWMM s | Inundate implicit s | Inundate explicit s | explicit / OpenSWMM |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| plane_h20 | 1 | 0.14 | 0.56 | 0.16 | 1.13x |
+| plane_h20 | 4 | 0.14 | 0.73 | 0.15 | 1.02x |
+| plane_h10 | 1 | 0.63 | 5.40 | 0.62 | 0.98x |
+| plane_h10 | 4 | 0.43 | 5.79 | 0.44 | 1.02x |
+| plane_h5 | 1 | 3.91 | 38.39 | 3.85 | 0.98x |
+| plane_h5 | 4 | 2.00 | 39.42 | 2.12 | 1.06x |
+
+The explicit surface is now level with OpenSWMM at four threads as well as at one, within the ±15 % run-to-run noise of this machine. In an earlier run in the same session, plane_h5 on four threads took 2.17 s, against 2.34 s for OpenSWMM. plane_h20 has 722 cells, under one 1,000-cell block, so it stays on one thread.
+
+Where plane_h5's time goes, measured inside the program: on one thread, the surface takes 1.7 s of 3.4 s. On four threads it takes 1.0 to 1.15 s, of which about 0.2 s per thread is spent waiting at barriers. Since the threads were kept alive between sync steps, thread start-up no longer costs about 0.3 s. Before the output change, the serial rest was the network step (about 1 s, 29 % by callgrind on one thread) and the output rows (17 %). The network step is now the largest serial part.
+
 ## Update: stability fixes, re-timing and a threads experiment
 
 A second pull request (branch `explicit-surface-fixes`, from main `8e2be46`) makes three changes, design Sections 1, 2 and 4:
@@ -107,7 +126,7 @@ python3 scripts/small1d2d/compare.py ref05.csv implicit.csv explicit.csv --opens
 
 ## Next
 
-1. Threads for the surface passes by subdomain (design Section 4), timed against OpenSWMM's 4 threads; the per-pass attempt did not pay.
+1. The network step (with its islands) is now the largest serial part: about 1 s of plane_h5's run.
 2. A faster results writer: a quarter of the explicit run is formatting CSV.
 3. Explicit advection, if a case shows local inertial is not enough.
 4. The Benchmark1D2D 2D and coupled cases under `--explicit-surface`, before it could be a default anywhere.

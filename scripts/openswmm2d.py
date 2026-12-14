@@ -46,8 +46,9 @@ Mapping, and the choices it makes where OpenSWMM's own law is not documented:
   With the orifice alone it warns: a manhole exchanges with one cell, and with the orifice
   alone the result depends strongly on that cell's size (on the small 1D/2D model, M4 and M5
   peak at about 2.05 m on 10.5 to 2.6 m cells, 1.38 m on 1.3 m cells and 0.5 m on 0.64 m
-  cells; ``docs/results/small1d2d-grid-study.md``). The weir and orifice holds within 0.2 m
-  from 10.5 m to 2.6 m cells.
+  cells; ``docs/results/small1d2d-grid-study.md``). ``--inlet-footprint`` spreads each manhole's
+  exchange over the cells under its opening (spec 7), which holds M4 and M5 within about 0.2 m
+  from 10.5 m to 1.3 m cells with either law; with it the warning is not given.
 - Outfalls named in a node map, or whose coordinates lie inside the mesh, discharge onto the
   surface (OpenSWMM's tailwater coupling): the cell holding the point is their tailwater.
 - Rain on the surface (``[2D_OPTIONS] RAINFALL_MODE`` other than ``NONE``): each gage of the
@@ -271,6 +272,8 @@ def main():
     ap.add_argument("--every", type=float, default=60.0)
     ap.add_argument("--output-interval", type=float, default=300.0)
     ap.add_argument("--runoff", choices=["swmm5", "inundate"], default="swmm5")
+    ap.add_argument("--inlet-footprint", action="store_true",
+                    help="spread each manhole's exchange over the cells under its opening (spec 7)")
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
     secs = sections(a.inp)
@@ -528,6 +531,8 @@ def main():
         "duration_s": dur,
         "output_interval_s": a.output_interval,
     }
+    if a.inlet_footprint:
+        coupling["inlet_footprint"] = True
     if surface_outfalls:
         coupling["surface_outfalls"] = surface_outfalls
     if rain:
@@ -547,11 +552,12 @@ def main():
               f" -> {depth * w.sum() * (cell * U) ** 2:.0f} m³")
     if changes:
         print(f"{len(changes)} changes to the network, listed in network_changes.txt")
-    if manholes and law == "ORIFICE":
+    if manholes and law == "ORIFICE" and not a.inlet_footprint:
         print(f"warning: COUPLING_LAW ORIFICE (the orifice alone): each manhole exchanges with one "
               f"{cell * U:.2f} m cell, and with the orifice alone the capture of shallow street "
               "flow depends strongly on the cell size (docs/results/small1d2d-grid-study.md). "
-              "COUPLING_LAW WEIR_ORIFICE on cells of a few metres is the grid-stable choice.",
+              "--inlet-footprint spreads it over the cells under the opening, which is "
+              "grid-stable there.",
               file=sys.stderr)
 
 

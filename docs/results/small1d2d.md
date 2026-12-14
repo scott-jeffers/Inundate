@@ -2,6 +2,8 @@
 
 **On three small coupled models, a street on a sloped plane meshed by OpenSWMM's mesher MeshKit at 735, 2,885 and 11,340 triangles, both engines run in seconds. Inundate is 5 to 8 times slower than OpenSWMM 6 on one thread each. Against OpenSWMM on 4 threads it is 10 to 17 times slower, because Inundate gets slower, not faster, with more threads. Coupling doubles Inundate's cost over its surface alone. Its surface alone is still about 3 times slower than OpenSWMM's whole coupled run, because Inundate pays for an implicit solve on every step but its steps are still capped at an advective Courant number of 1.**
 
+> **Later (2026-12-14).** The converter's exchange law was wrong for these decks (weir and orifice instead of OpenSWMM's default orifice alone), which caused the M4/M5 gap below and changed the work. See `small1d2d-exchange-law.md`. The timings here predate that fix.
+
 These models replace Exton and Bellinge as the fast loop for coupled speed work: a full run of the largest takes under a minute.
 
 ## The models

@@ -38,9 +38,11 @@ Mapping, and the choices it makes where OpenSWMM's own law is not documented:
   vertex, ``[2D_TRIANGLE_NODE_MAP]`` rows at the triangle's centroid, and
   ``[2D_NODE_COUPLING]`` ``MANHOLE`` rows for nodes no map joins at the node's own
   coordinates with the file's ``COUPLING_CD``: crest = the node's rim (invert plus full depth plus surcharge depth),
-  orifice coefficient = CD, weir coefficient 0.5, area = AREA in the file's units squared, or
+  orifice coefficient = CD, area = AREA in the file's units squared, or
   the file's MIN_SURFAREA (12.566 ft², a 4 ft manhole, if absent) where AREA is absent
-  (OpenSWMM's ``COUPLING_AREA AUTO``), and the perimeter of a circle of that area.
+  (OpenSWMM's ``COUPLING_AREA AUTO``), and the perimeter of a circle of that area. The law
+  follows ``[2D_OPTIONS] COUPLING_LAW``: the orifice alone for ``ORIFICE``, OpenSWMM's default
+  (no ``cw``), or the lesser of the orifice and a weir of coefficient 0.5 for ``WEIR_ORIFICE``.
 - Outfalls named in a node map, or whose coordinates lie inside the mesh, discharge onto the
   surface (OpenSWMM's tailwater coupling): the cell holding the point is their tailwater.
 - Rain on the surface (``[2D_OPTIONS] RAINFALL_MODE`` other than ``NONE``): each gage of the
@@ -420,6 +422,12 @@ def main():
     xy = {r[0]: (float(r[1]), float(r[2])) for r in rows(sec.get("COORDINATES", [""]))}
     auto = float(opts.get("MIN_SURFAREA", "12.566" if us else "1.167"))
     cd0 = float(opts2d.get("COUPLING_CD", "0.65"))
+    # OpenSWMM's default exchange law is the orifice alone (``COUPLING_LAW ORIFICE``, "legacy"
+    # in its GUI); ``WEIR_ORIFICE`` is its regime-aware weir and orifice, approximated here by
+    # Inundate's lesser of the two with weir coefficient 0.5.
+    law = opts2d.get("COUPLING_LAW", "ORIFICE").upper()
+    if law not in ("ORIFICE", "WEIR_ORIFICE"):
+        sys.exit(f"[2D_OPTIONS] COUPLING_LAW {law} is not converted")
     vtx = lambda k: tags[k] if k in tags else int(k)  # noqa: E731
     pts_maps = [(verts[vtx(v), :2], node, cd, area) for v, node, cd, area in nmap]
     tri_ix = {}
@@ -453,7 +461,7 @@ def main():
         area_m2 = (area if area is not None else auto) * U * U
         manholes.append({"id": node, "x": x, "y": y, "crest": rim[node],
                          "perimeter": 2.0 * math.sqrt(math.pi * area_m2), "area": area_m2,
-                         "cw": 0.5, "co": cd})
+                         "co": cd, **({"cw": 0.5} if law == "WEIR_ORIFICE" else {})})
 
     # Outfalls inside the mesh discharge onto the surface.
     for r in rows(sec.get("OUTFALLS", [""])):

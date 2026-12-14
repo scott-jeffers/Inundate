@@ -87,7 +87,7 @@ Inundate's peaks are from its one-minute output. OpenSWMM's report-file peaks (`
 
 - **With the footprint, both laws settle as the cells shrink.** From 2.6 m to 1.3 m cells, M4 and M5 move by less than 0.06 m RMS with either law, and their intakes by less than 20 m³ of about 400 (orifice) and 250 (weir and orifice). Single-cell exchange lost a third of M4's intake over the same step.
 - **The orifice alone still over-captures on coarse cells,** by its nature: it draws from a cell many metres wide as if all that water stood over the inlet. The footprint cannot change that, since on cells wider than the opening it is the single cell. The weir and orifice holds within 0.1 m RMS at M4 and M5 from 10.5 m to 1.3 m cells.
-- **The two laws differ** by about 0.9 m at M4 and M5 on every grid. Which is right is a question about the inlet, not the grid: it needs a measured or resolved inlet, not a finer mesh.
+- **The two laws differ** by 0.75 to 1.0 m at M4 and M5 on 1.3 m cells. Which is right is a question about the inlet, not the grid: it needs a measured or resolved inlet, not a finer mesh.
 - **For OpenSWMM,** the flat-pond probe (`openswmm-exchange-probe.md`) stands as a reading of its outputs: its intake stays well below its own orifice. Its plane_h5 peaks at M4 and M5 at one-minute reports (1.20 and 1.35 m) are closer to Inundate's weir runs than to its orifice runs.
 - **Consequence.** The option stays off by default (defaults unchanged, benchmark gate 13/13 as on main) until the inlet law itself is checked. The converter keeps OpenSWMM's law and writes the option when asked (`--inlet-footprint`); without it, it warns when it writes the orifice alone.
 

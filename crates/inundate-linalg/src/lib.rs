@@ -30,19 +30,28 @@ pub struct SymmetricCsr {
 /// sort. Values are added in the same order as `from_entries` adds them, so the matrix is
 /// identical, bit for bit.
 ///
-/// Up to [`CSR_PATTERNS`] patterns are kept, found by a hash of their positions and then
-/// compared in full: a time step alternates between a few (with and without its free
-/// structures, spec 6.1), and a solve over separate groups has one per group, more than a
-/// hundred on a wet surface (spec 5.2.1, step 4). When the limit is reached they are all
-/// dropped and found again as they recur.
+/// Up to [`CSR_PATTERNS`] patterns, holding at most [`CSR_PATTERN_ENTRIES`] positions in all,
+/// are kept, found by a hash of their positions and then compared in full: a time step
+/// alternates between a few (with and without its free structures, spec 6.1), and a solve
+/// over separate groups has one per group, more than a hundred on a wet surface (spec 5.2.1,
+/// step 4). When either limit would be passed they are all dropped and found again as they
+/// recur. The bound on positions keeps the memory bounded on a large grid, where each change
+/// of the wet set is a new pattern of up to millions of positions: with the count alone, a
+/// 190,000-cell surface kept growing by about 1 GB a minute.
 #[derive(Debug, Clone, Default)]
 pub struct CsrBuilder {
     patterns: std::collections::HashMap<u64, Vec<Pattern>>,
     kept: usize,
+    kept_entries: usize,
 }
 
 /// Patterns a [`CsrBuilder`] keeps.
 pub const CSR_PATTERNS: usize = 2048;
+
+/// Positions, summed over its patterns, that a [`CsrBuilder`] keeps: about 250 MB (each costs
+/// up to about 64 bytes in the sorted pattern). A single pattern larger than this is kept
+/// alone.
+pub const CSR_PATTERN_ENTRIES: usize = 1 << 22;
 
 /// One sorted pattern of a [`CsrBuilder`].
 #[derive(Debug, Clone, Default)]
@@ -82,13 +91,17 @@ impl CsrBuilder {
         let k = if let Some(k) = found {
             k
         } else {
-            if self.kept == CSR_PATTERNS {
+            if self.kept == CSR_PATTERNS
+                || (self.kept > 0 && self.kept_entries + entries.len() > CSR_PATTERN_ENTRIES)
+            {
                 self.patterns.clear();
                 self.kept = 0;
+                self.kept_entries = 0;
             }
             let bucket = self.patterns.entry(key).or_default();
             bucket.push(Pattern::new(n, entries));
             self.kept += 1;
+            self.kept_entries += entries.len();
             bucket.len() - 1
         };
         let p = &self.patterns[&key][k];
@@ -751,6 +764,30 @@ mod tests {
         for e in [&a[..], &b[..], &c[..], &a[..]] {
             assert_eq!(builder.build(3, e), SymmetricCsr::from_entries(3, e));
         }
+    }
+
+    #[test]
+    fn a_builder_keeps_a_bounded_number_of_positions() {
+        // Patterns of a quarter of the limit each, all different: the builder never holds
+        // more than the limit, and every matrix is still `from_entries`'s.
+        let n = 1000;
+        let len = CSR_PATTERN_ENTRIES / 4;
+        let mut builder = CsrBuilder::new();
+        for k in 0..9 {
+            let e: Vec<(usize, usize, f64)> = (0..len).map(|i| ((i + k) % n, i % n, 1.0)).collect();
+            let m = builder.build(n, &e);
+            assert!(builder.kept_entries <= CSR_PATTERN_ENTRIES);
+            assert_eq!(builder.kept_entries, (k % 4 + 1) * len);
+            if k == 8 {
+                assert_eq!(m, SymmetricCsr::from_entries(n, &e));
+            }
+        }
+        // One pattern larger than the limit is kept alone.
+        let big: Vec<(usize, usize, f64)> = (0..=CSR_PATTERN_ENTRIES)
+            .map(|i| (i % n, i % n, 1.0))
+            .collect();
+        let _ = builder.build(n, &big);
+        assert_eq!((builder.kept, builder.kept_entries), (1, big.len()));
     }
 
     #[test]

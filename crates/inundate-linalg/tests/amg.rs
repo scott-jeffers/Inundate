@@ -204,3 +204,57 @@ fn diagonal_and_coupled_rows_match_a_row_scan() {
     assert_eq!(coupled, scan);
     assert!(!coupled.contains(&(n - 1)) && !coupled.contains(&(n - 3)));
 }
+
+/// A hierarchy kept from one matrix is tried on the next for at most
+/// `KEPT_MULTIGRID_ITERATIONS`; if it does not finish there, one built for the new matrix
+/// does (spec 5.1). On a matrix far from the kept one's, the solve still converges, within the
+/// Jacobi iterations, the kept hierarchy's trial and a fresh solve's iterations.
+#[test]
+fn a_kept_multigrid_that_no_longer_fits_is_rebuilt() {
+    use inundate_linalg::{JACOBI_FIRST, KEPT_MULTIGRID_ITERATIONS, Multigrid, pcg_reusing};
+    let a1 = surface(80, 60, 0);
+    let n = a1.dim();
+    // The same pattern, its conductances reversed in size (strong links weak and weak strong),
+    // so the first matrix's aggregates no longer fit.
+    let rows: Vec<Vec<(usize, f64)>> = (0..n).map(|i| a1.row(i).collect()).collect();
+    let mut e = Vec::new();
+    for (i, row) in rows.iter().enumerate() {
+        for &(j, v) in row {
+            if j > i {
+                let w = 1.0 / -v;
+                e.extend([(i, i, w), (j, j, w), (i, j, -w)]);
+            } else if j == i {
+                e.push((i, i, 1e-3));
+            }
+        }
+    }
+    let a2 = SymmetricCsr::from_entries(n, &e);
+    #[allow(clippy::cast_precision_loss)]
+    let b: Vec<f64> = (0..n).map(|i| ((i * 7919) % 101) as f64 - 50.0).collect();
+    let opts = CgOptions {
+        rtol: 1e-10,
+        ..CgOptions::default()
+    };
+    let mut mg = Multigrid::default();
+    let mut x = vec![0.0; n];
+    assert!(pcg_reusing(&a1, &b, &mut x, opts, &mut mg).converged);
+    assert_eq!(mg.builds, 1);
+    let mut fresh = Multigrid::default();
+    let mut x_fresh = vec![0.0; n];
+    let alone = pcg_reusing(&a2, &b, &mut x_fresh, opts, &mut fresh);
+    assert!(alone.converged, "{alone:?}");
+    let mut x = vec![0.0; n];
+    let s = pcg_reusing(&a2, &b, &mut x, opts, &mut mg);
+    assert!(s.converged, "{s:?}");
+    assert_eq!(
+        (mg.reuses, mg.stale, mg.builds),
+        (1, 1, 2),
+        "the kept one tried, then rebuilt"
+    );
+    assert!(
+        s.iterations <= JACOBI_FIRST + KEPT_MULTIGRID_ITERATIONS + alone.iterations,
+        "{} iterations, {} for a fresh hierarchy; {mg:?}",
+        s.iterations,
+        alone.iterations
+    );
+}

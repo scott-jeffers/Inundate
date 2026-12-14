@@ -67,4 +67,6 @@ This is not a verification. Peak manhole depths (m, rims at 2.0) for M1 to M5:
 
 Both surcharge M1 to M3 to the rim. They differ at M4 and M5, which fill from water draining in off the street: OpenSWMM brings them to or near the rim, and Inundate 0.3 to 0.8 m lower. OpenSWMM's own peaks move with the mesh (M4 0.55 m at H = 20, 2.00 m at H = 10). These models are small enough to chase that difference quickly.
 
+Later: the gap was mostly the converter's exchange law (`small1d2d-exchange-law.md`), then a 1D node-flux bug (`node-flux-lateral.md`). What remains at M3 to M5 is OpenSWMM capturing far less than its specified orifice (`openswmm-exchange-probe.md`).
+
 `--local-inertial` ran plane_h10 in 4.7 s against 7.5 s (one thread), but it ended with 2 m³ stored against 59 m³. It needs checking before it is used for timing.

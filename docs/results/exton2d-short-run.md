@@ -1,5 +1,7 @@
 # Exton_2D on Inundate's grid: first 2 hours against OpenSWMM 6
 
+> **Correction (2026-12-14).** The OpenSWMM time here, 553.6 s, was measured while Inundate ran on the same 4-CPU machine. OpenSWMM's 4 OpenMP threads (the deck's `THREADS 4`) slow down badly when any core is busy. Run alone, it takes 11 to 14 s for the same 2 hours. Inundate is about 20 times slower, not 2 times faster. See `openswmm-timing.md`.
+
 ## Why
 
 This is the first run of a real 1D-2D model on both engines. The model is Saturday-SWMM's Exton_2D demo: Valley Creek and its storm sewers in downtown Exton, under a 100-year 1-hour cloudburst. It has 1,782 nodes, 236 of them joined to a surface of 11,269 triangles.

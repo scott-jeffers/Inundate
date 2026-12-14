@@ -301,3 +301,25 @@ def test_import_inundate_run(tmp_path):
     assert ws.results(key, run).series("link", "C1", "flow").tolist() == pytest.approx([1.5, 1.8], rel=1e-6)
     with pytest.raises(ValueError):
         ws.import_run(key, "hec-ras", f)
+
+
+def test_coupled_results_take_a_us_models_units(tmp_path):
+    """`inundate couple` writes SI; read against a US .inp its depths become feet and its
+    flows the file's flow units, while `inundate run` rows (already in the file's units) stay."""
+    from qaqc import inp as inp_mod
+    from qaqc.results import from_inundate_csv
+
+    us = tmp_path / "us.inp"
+    us.write_text((DATA / "tiny.inp").read_text().replace("FLOW_UNITS           CMS", "FLOW_UNITS           CFS"))
+    net = inp_mod.parse(us)
+    coupled = tmp_path / "c.csv"
+    coupled.write_text("t,element_id,element_type,x,y,h,u,v,p,z,Q,V\n60,J1,node,0,0,0.3048,,,,,,\n60,C1,link,0,0,,,,,,1.0,\n")
+    r = from_inundate_csv(coupled, net)
+    assert r.series("node", "J1", "depth").tolist() == pytest.approx([1.0])
+    assert r.series("node", "J1", "head").tolist() == pytest.approx([11.0])
+    assert r.series("link", "C1", "flow").tolist() == pytest.approx([35.31467])
+    plain = tmp_path / "r.csv"
+    plain.write_text("t,element_id,element_type,h,Q\n60,J1,node,0.5,\n60,C1,link,,1.5\n")
+    r = from_inundate_csv(plain, net)
+    assert r.series("node", "J1", "depth").tolist() == pytest.approx([0.5])
+    assert r.series("link", "C1", "flow").tolist() == pytest.approx([1.5])

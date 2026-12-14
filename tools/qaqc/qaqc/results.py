@@ -107,10 +107,18 @@ def from_swmm_out(path: str | Path, start: datetime | None) -> Results:
     return Results(t, o.node_ids, o.link_ids, dict(o.node), dict(o.link))
 
 
+# Model flow units per m³/s, for results written in SI (EPA SWMM 5's Qcf over its 1/35.31467).
+PER_CMS = {"CFS": 35.31467, "GPM": 15850.32, "MGD": 22.82447, "CMS": 1.0, "LPS": 1000.0, "MLD": 86.4}
+
+
 def from_inundate_csv(path: str | Path, net: Network) -> Results:
     """Results from Inundate's results contract (``t,element_id,element_type,h,Q`` from
-    ``inundate run``, or the longer rows of ``inundate couple``). Node head is the node's
-    invert from the ``.inp`` plus its depth."""
+    ``inundate run``, or the longer rows of ``inundate couple``), in ``net``'s units. Node head
+    is the node's invert from the ``.inp`` plus its depth.
+
+    ``inundate run`` writes an ``.inp``'s results in the file's own units. ``inundate couple``
+    always writes SI (metres, m³/s), so a coupled run read against a US ``.inp`` is converted
+    to its feet and flow units here."""
     times: list[float] = []
     tindex: dict[float, int] = {}
     nodes: dict[str, int] = {}
@@ -122,6 +130,7 @@ def from_inundate_csv(path: str | Path, net: Network) -> Results:
         head = next(rd)
         col = {name: i for i, name in enumerate(head)}
         ih, iq = col.get("h"), col.get("Q")
+        si = "x" in col  # the longer rows of `inundate couple`, always SI
         for row in rd:
             if len(row) < 3:
                 continue
@@ -144,6 +153,9 @@ def from_inundate_csv(path: str | Path, net: Network) -> Results:
         depth[ti, ni] = v
     for ti, li, v in qv:
         flow[ti, li] = v
+    if si and net.flow_units != "CMS":
+        depth /= 0.3048 if net.us_units else 1.0
+        flow *= PER_CMS.get(net.flow_units, 1.0)
     order = np.argsort(times)
     node_ids = list(nodes)
     inv = np.array([net.nodes[n].invert if n in net.nodes else np.nan for n in node_ids])

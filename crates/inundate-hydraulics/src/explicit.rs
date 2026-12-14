@@ -81,6 +81,22 @@ impl Geom {
         }
     }
 
+    /// The lowest pixel level.
+    fn bottom(&self) -> f64 {
+        match self {
+            Self::One(z, _) => *z,
+            Self::Many(p) => p.bottom(),
+        }
+    }
+
+    /// The whole plan area.
+    fn area(&self) -> f64 {
+        match self {
+            Self::One(_, a) => *a,
+            Self::Many(p) => p.slope(f64::INFINITY),
+        }
+    }
+
     #[inline]
     fn level(&self, v: f64) -> f64 {
         match self {
@@ -116,6 +132,10 @@ pub struct ExplicitReport {
     pub unmet_sinks: f64,
     /// Face transfers the outflow limiter scaled down.
     pub limited: usize,
+    /// Face updates whose new stable step fell below the step they took: the flow changed
+    /// faster within a cycle than the tiers allowed for (the next cycle's tiers use the new
+    /// limit).
+    pub over_limit: usize,
 }
 
 /// The surface cells and faces of a [`Network`], for explicit stepping.
@@ -262,7 +282,22 @@ impl ExplicitSurface {
                     let h = a / w;
                     opts.cfl * f.length / ((g * h).sqrt() + (q[k] / a).abs())
                 } else {
-                    f64::INFINITY
+                    // A dry face may wet before its next update: by the water of a cell beside
+                    // it, or the rain on one over the rest of the sync step. Its limit is taken
+                    // at the deepest either could bring.
+                    let mut h = 0.0_f64;
+                    for s in [f.from, f.to] {
+                        if let Side::Cell(c) = s {
+                            let cell = &self.cells[c];
+                            let rain = sources[c].max(0.0) * (dt - t) / cell.area();
+                            h = h.max((eta[c] - cell.bottom()).max(0.0) + rain);
+                        }
+                    }
+                    if h > 0.0 {
+                        opts.cfl * f.length / (g * h).sqrt()
+                    } else {
+                        f64::INFINITY
+                    }
                 };
             }
             for c in 0..nc {
@@ -363,14 +398,18 @@ impl ExplicitSurface {
                         if a > 0.0 && w > 0.0 {
                             let r = a / w;
                             let grad = (level(f.to, eta) - level(f.from, eta)) / f.length;
-                            // Friction `γ ((1 + w) Q^{k+1} − w Q^k)`, as conduits take it
-                            // (spec 4.1): `w = 1 − 1/(δt γ)` once `δt γ > 1`, so a stiff
-                            // face reaches its friction balance without alternating about it.
-                            let z = g * dtm * f.n2 * q[k].abs() / (a * r * r.cbrt());
-                            let w = if z > 1.0 { 1.0 - 1.0 / z } else { 0.0 };
-                            q[k] =
-                                ((1.0 + w * z) * q[k] - g * a * dtm * grad) / (1.0 + (1.0 + w) * z);
+                            // Friction implicit in the new flow's magnitude, `Q + c Q |Q| = P`
+                            // with `P` the flow after inertia and gravity, solved exactly. It
+                            // holds a face at its friction balance at any step, and it acts on
+                            // the first step of a face that starts from rest, where friction
+                            // lagged from `|Q^k| = 0` is none at all.
+                            let c = g * dtm * f.n2 / (a * r * r.cbrt());
+                            let p = q[k] - g * a * dtm * grad;
+                            q[k] = 2.0 * p / (1.0 + (1.0 + 4.0 * c * p.abs()).sqrt());
                             face_dt[k] = opts.cfl * f.length / ((g * r).sqrt() + (q[k] / a).abs());
+                            if face_dt[k] < dtm {
+                                rep.over_limit += 1;
+                            }
                         } else {
                             q[k] = 0.0;
                             face_dt[k] = f64::INFINITY;

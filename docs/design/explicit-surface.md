@@ -14,10 +14,12 @@ Only the surface's time integration in a coupled run. The mesh (cells, faces, pi
 
 On every 2D face, with `η_l`, `η_r` the levels of its two cells (or a fixed head), `A` its flow area and `W` its wet width at the higher of the two levels (as now, Section 3.2), `R = A / W`, `L` the distance between cell centres:
 
-    Q^{k+1} = ((1 + w z) Q^k − g A δt (η_r − η_l) / L) / (1 + (1 + w) z),
-    z = g δt n² |Q^k| / (A R^{4/3}),   w = max(0, 1 − 1/z)
+    Q^{k+1} + c Q^{k+1} |Q^{k+1}| = P,   P = Q^k − g A δt (η_r − η_l) / L,   c = g δt n² / (A R^{4/3})
+    Q^{k+1} = 2 P / (1 + √(1 + 4 c |P|))
 
-This is the local inertial scheme of Bates et al. (2010), written for discharge `Q` rather than unit discharge, on Inundate's subgrid faces. Its friction is semi-implicit, with the weight `w` the implicit engine gives conduits (spec 4.1): with Bates's `w = 0`, a face whose `z` exceeds 1 alternates about its friction balance, and the mean of the alternation exceeds the balance flow. Shallow sheet flow in high tiers (below) has large `z`, and with `w = 0` the 11,250-cell model drained too fast: it ended the hour holding 43.2 m³ with four tiers and 38.0 m³ with eight, against 52.7 m³ with one and 52.9 m³ for the implicit surface at 0.5 s. With `w` it holds 51.9 m³ with four tiers. It is the same momentum equation as the implicit surface under `--local-inertial`, with the gravity term explicit instead of implicit. A face whose flow area is zero carries no flow.
+This is the local inertial scheme of Bates et al. (2010), written for discharge `Q` rather than unit discharge, on Inundate's subgrid faces, with its friction implicit in the new flow's magnitude: the quadratic is solved exactly, so a face reaches its friction balance at any step.
+- *Why not Bates's semi-implicit friction* (`|Q^k|` lagged, `Q^{k+1} = P / (1 + c |Q^k|)`). A face whose `c |Q^k|` exceeds 1 alternates about its balance, and the mean of the alternation exceeds the balance flow. Shallow sheet flow in high tiers (below) has large `c |Q|`, and the 11,250-cell model drained too fast: it ended the hour holding 43.2 m³ with four tiers and 38.0 m³ with eight, against 52.7 m³ with one and 52.9 m³ for the implicit surface at 0.5 s. The weight `w` the implicit engine gives conduits (spec 4.1) cured that (51.9 m³ with four tiers; PR 132), but any lagged form has no friction at all on the first step of a face that starts from rest. When rain wet a dry plane, each face's first step was frictionless: at a 10 s top-tier step a 0.17 mm film reached 1 m/s, and 21,714 updates on that model ran at 5.5 times their stable step. With the friction implicit in `|Q|`, the same film moves at its Manning speed.
+- It is the same momentum equation as the implicit surface under `--local-inertial`, with the gravity term explicit instead of implicit. A face whose flow area is zero carries no flow.
 
 Each cell's volume changes by the face transfers `Q^{k+1} δt` and its sources; its level is the inverse of its pixel volume function (piecewise linear, so exact).
 
@@ -26,6 +28,8 @@ Each cell's volume changes by the face transfers `Q^{k+1} δt` and its sources; 
 ### 2. Time step and local time stepping
 
 A face is stable for `δt ≤ α L / (√(g h) + |u|)`, `h = A / W` its hydraulic depth and `u = Q / A`, with `α = 0.7` (Bates et al. 2010; `--surface-cfl`). Each cell takes the least of its faces' limits. The limits are computed from the state at the start of each sync step; after that each face keeps the limit of its own last update, and a face that was dry is computed again at the start of each cycle.
+
+A dry face can wet within its step. Its limit is therefore taken at the deepest water that could reach it before its next update: the depth of either cell, plus the rain on that cell over the rest of the sync step, with no velocity. The engine counts the updates whose new limit falls below the step they took (`over their stable step` in the run summary). The flow changed faster within a cycle than the tiers allowed for there, and the next cycle's tiers use the new limit. On the 11,250-cell model that is 1,381 of 25.1 million updates at 10 s sync steps.
 
 Cells are put in tiers by their limit, in the manner of Sanders (2008): with `δ` the base step, tier `m ∈ {0, …, M − 1}` steps at `2^m δ`, and a cell sits in the highest tier its limit allows. A cell's tier exceeds no neighbour's by more than one. A face steps with the lower tier of its two cells. One cycle is `2^{M−1}` base steps; at base step `k` of a cycle, the faces of tier `m` with `k mod 2^m = 0` update, using the current levels, and move their volume `Q δt_m` at once. Tiers are assigned again at the start of every cycle, and `δ` is chosen then so that whole cycles end exactly at the next sync time. `M = 4` by default (OpenSWMM's default too; `--lts-levels`, 1 for a global step).
 
@@ -44,9 +48,9 @@ A coupled run advances in **sync steps** `Δt_s`, the steps of the present coupl
 
 *Why this split.* It keeps every exchange law and its regimes as they are (no explicit re-implementation of Section 7), it conserves mass exactly, and it cannot drain a dry cell. Solving the network once per sync step is OpenSWMM's arrangement too; the islands are Inundate's, to keep the exchange implicit where it is stiff.
 
-### 4. Parallel execution (next; the first prototype is serial)
+### 4. Parallel execution (tried; not adopted yet)
 
-Each base step has three data-parallel passes: faces (new `Q`, from the current levels), cells (outflow limiter), and cells again (gather the faces' transfers, then the level). Each is split into fixed contiguous blocks of faces or cells, and each cell gathers its faces in a fixed order, so results do not depend on the number of threads. `--threads` sets the count; below a size threshold the passes run on the calling thread, since spawning costs more than the work on small meshes.
+The surface runs on one thread. A deterministic parallel version was built and measured on the small models (branch `experiment/explicit-threads`). Each base step had three data-parallel passes: faces (new `Q`, from the current levels), cells (outflow limiter), and cells again (gather the faces' transfers, then the level). Each pass was split into fixed contiguous blocks, with spin barriers between passes, and cycle planning was parallel too. Results were bit-identical at 1, 2 and 4 threads. It did not pay. On the 11,250-cell model, four threads took 2.81 s against 2.93 s for the serial surface, and the smaller models ran slower with threads. A base step there updates about 3,000 faces, so each thread's share of a pass (tens of microseconds) is close to the cost of a barrier. The gather form also visits each face from both of its cells, which makes it 20 to 25 % slower on one thread. To pay, threads need more work per synchronisation, for example subdomains that each advance a whole cycle and exchange only their boundary faces. That is the next design question. It matters for meshes of 10⁵ cells and more, not for these.
 
 ## How it is judged
 

@@ -2,7 +2,32 @@
 
 **The explicit surface (`inundate couple --explicit-surface`, spec 4.5, design `docs/design/explicit-surface.md`) runs the three small MeshKit models in 0.15, 0.69 and 3.11 s on one thread, against 0.80, 5.40 and 27.87 s for the implicit surface and 0.14, 0.58 and 3.77 s for OpenSWMM 6 on one thread. So on one thread it is 5 to 9 times faster than the implicit surface, level with OpenSWMM on the two smaller models (1.07 and 1.20 times its time) and faster on the largest (0.82 times). Its manhole depths are as close to the implicit surface at 0.5 s steps as the implicit surface's own default run: worst root-mean-square difference 0.028, 0.024 and 0.025 m, against 0.035, 0.025 and 0.024 m. The explicit surface does not use threads yet, so against OpenSWMM on four threads it is 1.1 to 1.9 times slower.** The implicit surface stays the default and its results are unchanged (byte-identical output on plane_h20 and plane_h10).
 
-## Speed
+## Update: stability fixes, re-timing and a threads experiment
+
+A second pull request (branch `explicit-surface-fixes`, from main `8e2be46`) makes three changes, design Sections 1, 2 and 4:
+
+- **Friction implicit in |Q|.** The friction term now uses the new discharge's magnitude, Q = 2P / (1 + √(1 + 4c|P|)). With friction lagged on the old discharge, the first update from rest is frictionless, and a 0.17 mm film could reach 1 m/s; 21,714 updates ran at 5.5 times their stable step.
+- **A dry-face limit.** A face between dry or nearly dry cells now takes its stable step from the depth its cells can reach within the sync step (current depth plus inflow), not from the current depth.
+- **The network step runs on one thread.** It is small; splitting it among threads only cost time.
+
+Updates over their stable step, at 10 s sync steps: 73, 451 and 1,381 (of 25.1 million on plane_h5). Mass error stays at most 2 × 10⁻⁸ m³. Worst manhole RMS difference from the 0.5 s reference at 10 s: 0.028, 0.024 and 0.025 m on plane_h20, h10 and h5, unchanged from the tables below.
+
+Re-timed in one session, same bench command, idle 4-CPU container, best of 2 (timings vary by about ±15 % between runs):
+
+| model | threads | OpenSWMM s | Inundate implicit s | Inundate explicit s | explicit / OpenSWMM |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| plane_h20 | 1 | 0.16 | 0.55 | 0.16 | 0.96x |
+| plane_h20 | 4 | 0.18 | 0.72 | 0.15 | 0.83x |
+| plane_h10 | 1 | 0.62 | 6.08 | 0.55 | 0.87x |
+| plane_h10 | 4 | 0.55 | 7.11 | 0.60 | 1.10x |
+| plane_h5 | 1 | 4.02 | 45.85 | 3.53 | 0.88x |
+| plane_h5 | 4 | 2.25 | 38.43 | 2.98 | 1.32x |
+
+On one thread the explicit surface is level with or slightly faster than OpenSWMM on all three models. On four threads OpenSWMM is still 1.3 times faster on plane_h5, because the explicit surface passes still run serially.
+
+**Threads tried, not adopted.** Branch `experiment/explicit-threads` runs the face and cell passes on threads, with results bit-identical at 1, 2 and 4 threads. On plane_h5 four threads took 2.81 s against 2.93 s serial; the two smaller models were slower with threads, and the gather form it needs is 20 to 25 % slower on one thread. Per-tier passes are too short to share among threads. The next attempt is a subdomain split (design Section 4).
+
+## Speed (first version, PR 132)
 
 `scripts/small1d2d/bench.py crates/inundate-io/tests/decks/small1d2d WORK --inundate target/release/inundate --quick --explicit --threads 1,4 --repeat 2`, on an otherwise idle 4-CPU container, one run at a time, best of 2. Branch `explicit-surface` from main `fdc0b96`. OpenSWMM is `openswmm==6.0.0a4.dev3` `engine.run`, timed inside its process, with `THREADS` in `[OPTIONS]`. Both Inundate runs are `couple` with the default 10 s maximum (sync) step and `--threads`; the explicit run adds `--explicit-surface` with its defaults (4 tiers, Courant number 0.7, islands of at least two rings and 300 m²). All three write the same one-minute output.
 
@@ -80,7 +105,7 @@ python3 scripts/small1d2d/compare.py ref05.csv implicit.csv explicit.csv --opens
 
 ## Next
 
-1. Threads for the surface passes (design Section 4), timed against OpenSWMM's 4 threads.
+1. Threads for the surface passes by subdomain (design Section 4), timed against OpenSWMM's 4 threads; the per-pass attempt did not pay.
 2. A faster results writer: a quarter of the explicit run is formatting CSV.
 3. Explicit advection, if a case shows local inertial is not enough.
 4. The Benchmark1D2D 2D and coupled cases under `--explicit-surface`, before it could be a default anywhere.

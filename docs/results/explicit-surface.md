@@ -2,6 +2,37 @@
 
 **The explicit surface (`inundate couple --explicit-surface`, spec 4.5, design `docs/design/explicit-surface.md`) runs the three small MeshKit models in 0.15, 0.69 and 3.11 s on one thread, against 0.80, 5.40 and 27.87 s for the implicit surface and 0.14, 0.58 and 3.77 s for OpenSWMM 6 on one thread. So on one thread it is 5 to 9 times faster than the implicit surface, level with OpenSWMM on the two smaller models (1.07 and 1.20 times its time) and faster on the largest (0.82 times). Its manhole depths are as close to the implicit surface at 0.5 s steps as the implicit surface's own default run: worst root-mean-square difference 0.028, 0.024 and 0.025 m, against 0.035, 0.025 and 0.024 m. The explicit surface does not use threads yet, so against OpenSWMM on four threads it is 1.1 to 1.9 times slower.** The implicit surface stays the default and its results are unchanged (byte-identical output on plane_h20 and plane_h10).
 
+## Update 5: advection and end-of-step cell updates; Benchmark1D2D 13 of 13 (2026-12-14)
+
+Two changes to the explicit surface (design Sections 1 and 2):
+
+1. **Explicit Stelling–Duinmeijer advection** on every face deeper than the film depth, the same term the implicit surface uses (spec 4.3). A face reads its neighbours' flows from a snapshot taken at the end of the previous base step, so the result does not depend on the order or the thread in which faces are stepped. `--local-inertial` turns it off.
+2. **A cell's level changes only at the end of its own step** (Sanders 2008). Face transfers and sources wait in the cell until its tier's step ends. Before, a slow cell beside fast faces moved several times inside one of its own steps, which biased the levels it reported. On A1F-001 the inflow cell sat 3 cm low and the rest of the profile 6 mm low, whatever the cell size; now the run at 10 s sync steps with four tiers matches the implicit surface to 0.1 mm.
+
+Benchmark1D2D under `--explicit-surface` (`COUPLE_FLAGS=--explicit-surface SKIP_SLOW=1`, benchmark pinned at `ee4ac22`): **13 of 13 expected passes**, the same as the implicit default.
+
+| case | before (Update 4) | now |
+| :--- | :--- | :--- |
+| A2A-010 MacDonald 2D | fail (L1 0.076 m, volume 4.1 %) | pass: L1 1.45e-4 m, volume 0.016 %, order 1.04 |
+| A1F-001 MacDonald 1D | fail (volume 0.94 % low) | pass: L1 1.1e-4 m, volume 0.012 %, order 1.05 |
+| A1F-040 bump, frictionless | fail (L1 2.5 m) | pass: L1 5.2e-4 m, order 0.98 |
+| A12-010 manhole onto street | fail (5.1 mm, limit 3) | pass |
+| A1F-010 Ritter dam break (known failure, implicit too) | front 231 m off | front 58.8 m behind |
+
+θ-damping (de Almeida et al. 2012) was not needed: with advection and end-of-step updates the frictionless cases are stable. This CI change adds the explicit run to the Benchmark1D2D job, so the explicit surface is now held to the same 13 cases.
+
+**Cost.** Advection makes the surface step dearer. Callgrind on plane_h10, 1 thread: surface blocks 2.98e9 → 3.79e9 instructions (+27 %), whole run 6.46e9 → 7.58e9 (+17 %). Same-session wall times, best of 3, idle 4-CPU VM:
+
+| model | threads | OpenSWMM 6 (s) | explicit (s) | explicit / OpenSWMM |
+| :--- | ---: | ---: | ---: | ---: |
+| plane_h20 | 4 | 0.16 | 0.16 | 0.99 |
+| plane_h10 | 1 | 0.61 | 0.71 | 1.17 |
+| plane_h10 | 4 | 0.38 | 0.54 | 1.44 |
+| plane_h5 | 1 | 3.99 | 5.14 | 1.29 |
+| plane_h5 | 4 | 2.07 | 2.74 | 1.32 |
+
+So the explicit surface is now 1.0 to 1.4 times OpenSWMM's time, against level or faster before advection (Update 4). The wall times moved more than the instruction counts. This VM is noisy (±15 %), so treat the ratios as rough. The accuracy on the small models barely changed: worst manhole RMS on plane_h10 against the 0.5 s implicit reference is 0.032 m (0.031 m before; implicit default 0.029 m). plane_h5 output is byte-identical at 1, 2 and 4 threads.
+
 ## Benchmark1D2D under `--explicit-surface` (2026-12-14)
 
 `COUPLE_FLAGS=--explicit-surface SKIP_SLOW=1 scripts/score_benchmark1d2d.sh BENCH OUT`, main `a1b0748`, benchmark pinned at `ee4ac22`. `COUPLE_FLAGS` is new in this change. It adds options to the `inundate couple` runs only; the 1D cases and A2A-001 (its own example program) run as in the gate. The implicit default passes all 13 expected cases. The explicit surface passes 9:
@@ -175,7 +206,7 @@ python3 scripts/small1d2d/compare.py ref05.csv implicit.csv explicit.csv --opens
 
 ## Next
 
-1. The network step (with its islands) is the largest serial part; PR 140 cut it by 31 %.
-2. A faster results writer: a quarter of the explicit run is formatting CSV.
-3. Explicit advection and θ-damping (de Almeida et al. 2012): Benchmark1D2D shows local inertial is not enough (A1F-001, A1F-040, A2A-010).
-4. Re-score Benchmark1D2D under `--explicit-surface` after item 3 (section above: 9 of 13 today).
+1. Win back the cost of advection (Update 5): profile the advection term and the end-of-step updates.
+2. The network step (with its islands) is the largest serial part; PR 140 cut it by 31 %.
+3. A faster results writer: a quarter of the explicit run is formatting CSV.
+4. A1F-010 (dry-bed dam break): the front is 58.8 m behind; the implicit surface fails it too.

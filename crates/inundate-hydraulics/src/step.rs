@@ -1348,6 +1348,7 @@ fn conduit_node_flux(
         .map(|i| {
             (q_in[i] > 0.0 && q_out[i] > 0.0).then(|| NodeFlux {
                 flux: qu_in[i],
+                q_in: q_in[i],
                 q_out: q_out_all[i],
             })
         })
@@ -1649,7 +1650,22 @@ struct CulvertPasses {
 #[derive(Debug, Clone, Copy)]
 struct NodeFlux {
     flux: f64,
+    /// The flow the feeding conduits bring in.
+    q_in: f64,
     q_out: f64,
+}
+
+impl NodeFlux {
+    /// The momentum flux taken by a conduit draining the node at flow `q` and speed `u`: its
+    /// share `|q| / Q_out` of the feeders' flux and of the water that leaves without having
+    /// arrived through a conduit, `max(0, Q_out − Q_in)` (lateral inflow, exchange with the
+    /// surface, a falling level). That water carries the draining conduit's own speed, as at a
+    /// node no conduit feeds, so the share goes continuously to the conduit's own `Q u` as the
+    /// feeders' flow goes to zero (spec 4.3).
+    fn drained(&self, q: f64, u: f64) -> f64 {
+        let share = (q.abs() / self.q_out).min(1.0);
+        share * (self.flux + (self.q_out - self.q_in).max(0.0) * u)
+    }
 }
 
 /// Advances `state` by `dt` seconds with point inflows `sources` (m³/s per volume).
@@ -2084,8 +2100,9 @@ fn step_once(
                         } else {
                             // The momentum flux at each end is upwinded. Where this conduit
                             // feeds its node, it is its own `Q u`. Where it drains a node that
-                            // conduits feed, it is its share of the feeders' flux: its flow
-                            // over the flow leaving the node through conduits and structures. A node fed by no conduit, or a
+                            // conduits feed, it is its share (its flow over the flow leaving the
+                            // node through conduits and structures) of the feeders' flux and of
+                            // the other inflow at its own speed. A node fed by no conduit, or a
                             // head boundary, passes this conduit's own `Q u` (spec 4.3).
                             let u_own = q.abs()
                                 / area.max(critical_area(a_crit_cache, j, &k.section, q, g));
@@ -2094,8 +2111,9 @@ fn step_once(
                                 // Water accelerated at the entrance (`entrance`) carries
                                 // the conduit's own flux in.
                                 (End::Volume(_), false) if entrance.is_some() => own,
-                                (End::Volume(i), false) => node_flux[i]
-                                    .map_or(own, |n| n.flux * (q.abs() / n.q_out).min(1.0)),
+                                (End::Volume(i), false) => {
+                                    node_flux[i].map_or(own, |n| n.drained(q, u_own))
+                                }
                                 _ => own,
                             };
                             // A positive flow feeds its `to` node and drains its `from` node.

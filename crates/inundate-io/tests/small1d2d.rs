@@ -47,9 +47,12 @@ fn manhole_depths(csv: &str) -> std::collections::BTreeMap<String, Vec<f64>> {
 }
 
 /// The explicit surface (spec 4.5) conserves the water and keeps each manhole's depth near the
-/// implicit surface's: on this model at 10 s sync steps, the root-mean-square difference over
-/// the hour is at most 0.050 m (M5, with the orifice-only manholes of PR 131; it was 0.061 m
-/// before friction became implicit in |Q|, `docs/results/explicit-surface.md`).
+/// implicit surface's: on this model at 5 s sync steps, the root-mean-square difference over
+/// the hour is at most 0.034 m (M4). At 10 s steps it was 0.050 m (M5, with the orifice-only
+/// manholes of PR 131; 0.061 m before friction became implicit in |Q|,
+/// `docs/results/explicit-surface.md`), and 0.063 m (M4) once lateral inflow carried the
+/// draining pipe's speed (spec 4.3, `docs/results/node-flux-lateral.md`): the manholes then
+/// surcharge faster, and a 10 s step puts the two surfaces' steep rise at M4 about 30 s apart.
 #[test]
 fn plane_h20_explicit_surface_balances_and_follows_the_implicit() {
     let dir =
@@ -59,11 +62,11 @@ fn plane_h20_explicit_surface_balances_and_follows_the_implicit() {
     opts.newton.threads = 1;
     let mut cm = parse_coupling_in(&text, &dir).expect("parses");
     let mut state = cm.initial_state();
-    let (implicit, _) = simulate_coupled(&mut cm, &mut state, 10.0, 0.9, &opts).expect("runs");
+    let (implicit, _) = simulate_coupled(&mut cm, &mut state, 5.0, 0.9, &opts).expect("runs");
     let mut cm = parse_coupling_in(&text, &dir).expect("parses");
     cm.explicit_surface = Some(ExplicitOptions::default());
     let mut state = cm.initial_state();
-    let (explicit, sum) = simulate_coupled(&mut cm, &mut state, 10.0, 0.9, &opts).expect("runs");
+    let (explicit, sum) = simulate_coupled(&mut cm, &mut state, 5.0, 0.9, &opts).expect("runs");
     assert!((sum.inflow - 2410.0).abs() < 1e-6, "{sum:?}");
     assert!(sum.mass_error < 1e-6, "{sum:?}");
     let (network, surface) = cm.stored(&state);

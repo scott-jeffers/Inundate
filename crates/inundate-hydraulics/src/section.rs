@@ -22,23 +22,8 @@ fn rising_limit(section: &Section) -> f64 {
         Section::Trapezoid { depth, .. } => (1.0 - 1e-12) * depth,
         // The section factor of `count` barrels is `count` times one barrel's.
         Section::Barrels { ref one, .. } => rising_limit(one),
-        Section::Shaped(ref s) => {
-            let d = s.depth();
-            let factor = |h: f64| {
-                let a = s.area(h);
-                a * (a / s.perimeter(h)).powf(2.0 / 3.0)
-            };
-            let top = (1.0 - 1e-12) * d;
-            let mut best = (top, factor(top));
-            for i in 1..2000 {
-                let h = d * f64::from(i) / 2000.0;
-                let f = factor(h);
-                if f > best.1 {
-                    best = (h, f);
-                }
-            }
-            best.0
-        }
+        // Found once per shape and kept: the scan costs 2000 section evaluations.
+        Section::Shaped(ref s) => s.section_factor_peak(),
     }
 }
 

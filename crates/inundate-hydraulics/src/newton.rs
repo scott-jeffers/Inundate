@@ -13,6 +13,31 @@ thread_local! {
     static CSR_BUILDER: RefCell<CsrBuilder> = RefCell::new(CsrBuilder::new());
 }
 
+/// The kept patterns of each worker slot of a threaded solve. A solve's groups run on scoped
+/// threads that end with the solve, so their own `CSR_BUILDER`s would be lost after every
+/// solve, and every group's pattern sorted again (on the small 1D/2D models that made 4
+/// threads slower than 1, `docs/results/small1d2d-threads.md`). Worker `t` takes slot `t`'s
+/// builder for its run and hands it back. The groups' assignment to workers is fixed (largest
+/// first, to the least-loaded), so a group usually returns to the slot that kept its pattern.
+/// A builder only caches: which one a group meets never changes its matrix.
+static WORKER_BUILDERS: std::sync::Mutex<Vec<CsrBuilder>> = std::sync::Mutex::new(Vec::new());
+
+/// Runs `f` on this thread with worker slot `t`'s kept patterns as its `CSR_BUILDER`.
+fn with_worker_builder<R>(t: usize, f: impl FnOnce() -> R) -> R {
+    let taken = {
+        let mut slots = WORKER_BUILDERS.lock().unwrap_or_else(|e| e.into_inner());
+        if slots.len() <= t {
+            slots.resize_with(t + 1, CsrBuilder::new);
+        }
+        std::mem::take(&mut slots[t])
+    };
+    CSR_BUILDER.with(|b| *b.borrow_mut() = taken);
+    let r = f();
+    let back = CSR_BUILDER.with(|b| std::mem::take(&mut *b.borrow_mut()));
+    WORKER_BUILDERS.lock().unwrap_or_else(|e| e.into_inner())[t] = back;
+    r
+}
+
 /// A conducting link between two volumes, with weight `w ≥ 0` in `T`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Edge {
@@ -607,9 +632,14 @@ fn solve_known_beds<V: std::borrow::Borrow<VolumeFn>>(
             let done: Vec<Vec<(usize, GroupResult)>> = std::thread::scope(|s| {
                 let handles: Vec<_> = share
                     .iter()
-                    .map(|cs| {
+                    .enumerate()
+                    .map(|(t, cs)| {
                         let solve_group = &solve_group;
-                        s.spawn(move || cs.iter().map(|&c| (c, solve_group(c))).collect())
+                        s.spawn(move || {
+                            with_worker_builder(t, || {
+                                cs.iter().map(|&c| (c, solve_group(c))).collect()
+                            })
+                        })
                     })
                     .collect();
                 handles

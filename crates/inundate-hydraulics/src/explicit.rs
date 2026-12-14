@@ -340,6 +340,7 @@ impl ExplicitSurface {
                 me: 0,
                 cells: plan.bounds[0]..plan.bounds[1],
                 faces: &plan.faces_of[0],
+                edge: &plan.edges[0],
             },
             &job,
         );
@@ -418,6 +419,7 @@ impl Geo {
         let base = b.cells.start;
         let (mut touched, mut was_touched, mut changed) = (Vec::new(), Vec::new(), Vec::new());
         let mut dirty = vec![false; b.cells.len()];
+        let (mut fell, mut visit, mut seen) = (Vec::new(), Vec::new(), vec![false; b.cells.len()]);
         let add_sources = |m_max: usize,
                            delta: f64,
                            cells_by_tier: &[Vec<usize>],
@@ -503,8 +505,14 @@ impl Geo {
             rep.min_base_dt = rep.min_base_dt.min(delta);
             // Tiers: the highest each cell's limit allows, then no more than one above any
             // neighbour's. The second is the fixed point `m_c = min_d (m*_d + dist(c, d))`,
-            // reached by `levels - 1` Jacobi sweeps (a tier never exceeds `levels - 1`).
-            let mut cur = 0;
+            // which `levels - 1` Jacobi sweeps reach (a tier never exceeds `levels - 1`). The
+            // sweeps here work in place: a value read during a sweep is the neighbour's value
+            // from that sweep or the one before, never above the Jacobi iterate, and never
+            // below the fixed point, so after `levels - 1` sweeps every tier is the fixed point,
+            // whatever the timing. A cell can only fall if a neighbour fell in the last sweep,
+            // so after the first sweep only those cells, and cells on the block's edge, are
+            // visited.
+            let tiers = &sh.tier;
             for c in b.cells.clone() {
                 let r = sh.cell_dt.get(c) / delta;
                 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -513,24 +521,50 @@ impl Geo {
                 } else {
                     levels - 1
                 };
-                sh.tier[0][c].store(m, Relaxed);
+                tiers[c].store(m, Relaxed);
             }
-            for _ in 1..levels {
+            let lower = |c: usize| -> bool {
+                let old = tiers[c].load(Relaxed);
+                let mut m = old;
+                for &n in &self.nbr[self.adj_start[c]..self.adj_start[c + 1]] {
+                    if n != usize::MAX {
+                        m = m.min(tiers[n].load(Relaxed) + 1);
+                    }
+                }
+                if m < old {
+                    tiers[c].store(m, Relaxed);
+                }
+                m < old
+            };
+            fell.clear();
+            for sweep in 1..levels {
                 sh.barrier.wait();
-                let (from, to) = (&sh.tier[cur], &sh.tier[1 - cur]);
-                for c in b.cells.clone() {
-                    let mut m = from[c].load(Relaxed);
-                    for &n in &self.nbr[self.adj_start[c]..self.adj_start[c + 1]] {
-                        if n != usize::MAX {
-                            m = m.min(from[n].load(Relaxed) + 1);
+                if sweep == 1 {
+                    fell.extend(b.cells.clone().filter(|&c| lower(c)));
+                    continue;
+                }
+                visit.clear();
+                for &c in b.edge.iter().chain(&fell) {
+                    for &n in std::iter::once(&c)
+                        .chain(&self.nbr[self.adj_start[c]..self.adj_start[c + 1]])
+                    {
+                        if mine(n) && !seen[n - base] {
+                            seen[n - base] = true;
+                            visit.push(n);
                         }
                     }
-                    to[c].store(m, Relaxed);
                 }
-                cur = 1 - cur;
+                visit.sort_unstable();
+                fell.clear();
+                for &c in &visit {
+                    seen[c - base] = false;
+                    if lower(c) {
+                        fell.push(c);
+                    }
+                }
             }
             sh.barrier.wait();
-            let tier = |c: usize| sh.tier[cur][c].load(Relaxed);
+            let tier = |c: usize| tiers[c].load(Relaxed);
             for v in &mut by_tier {
                 v.clear();
             }
@@ -596,7 +630,7 @@ impl Geo {
                             // solved exactly. It holds a face at its friction balance at
                             // any step, and it acts on the first step of a face that starts
                             // from rest, where friction lagged from `|Q^k| = 0` is none.
-                            let c = g * dtm * f.n2 / (a * r * r.cbrt());
+                            let c = g * dtm * f.n2 / (a * r * cbrt_pos(r));
                             let p = qk - g * a * dtm * grad;
                             qk = 2.0 * p / (1.0 + (1.0 + 4.0 * c * p.abs()).sqrt());
                             if fr.primary() {
@@ -751,7 +785,7 @@ struct Shared {
     src: Floats,
     face_dt: Floats,
     cell_dt: Floats,
-    tier: [Vec<AtomicU32>; 2],
+    tier: Vec<AtomicU32>,
     factor: Floats,
     unmet: Floats,
     inflow: Floats,
@@ -816,6 +850,8 @@ struct Block<'a> {
     me: usize,
     cells: std::ops::Range<usize>,
     faces: &'a [FaceRef],
+    /// The block's cells that share a face with another block's.
+    edge: &'a [usize],
 }
 
 /// A face a block steps: its number, and where the block keeps its own copy of the face's
@@ -840,6 +876,7 @@ struct Plan {
     threads: usize,
     bounds: Vec<usize>,
     faces_of: Arc<Vec<Vec<FaceRef>>>,
+    edges: Arc<Vec<Vec<usize>>>,
     sh: Arc<Shared>,
     workers: Vec<std::thread::JoinHandle<()>>,
 }
@@ -887,10 +924,7 @@ impl Plan {
             src: Floats::filled(nc, 0.0),
             face_dt: Floats::filled(nf, f64::INFINITY),
             cell_dt: Floats::filled(nc, 0.0),
-            tier: [
-                (0..nc).map(|_| AtomicU32::new(0)).collect(),
-                (0..nc).map(|_| AtomicU32::new(0)).collect(),
-            ],
+            tier: (0..nc).map(|_| AtomicU32::new(0)).collect(),
             factor: Floats::filled(nc, 1.0),
             unmet: Floats::filled(nc, 0.0),
             inflow: Floats::filled(nf, 0.0),
@@ -905,9 +939,27 @@ impl Plan {
                 .collect(),
         });
         let faces_of = Arc::new(faces_of);
+        let edges: Arc<Vec<Vec<usize>>> = Arc::new(
+            (0..threads)
+                .map(|b| {
+                    (bounds[b]..bounds[b + 1])
+                        .filter(|&c| {
+                            geo.nbr[geo.adj_start[c]..geo.adj_start[c + 1]]
+                                .iter()
+                                .any(|&n| n != usize::MAX && block(n) != b)
+                        })
+                        .collect()
+                })
+                .collect(),
+        );
         let workers = (1..threads)
             .map(|me| {
-                let (geo, sh, faces_of) = (Arc::clone(geo), Arc::clone(&sh), Arc::clone(&faces_of));
+                let (geo, sh, faces_of, edges) = (
+                    Arc::clone(geo),
+                    Arc::clone(&sh),
+                    Arc::clone(&faces_of),
+                    Arc::clone(&edges),
+                );
                 let cells = bounds[me]..bounds[me + 1];
                 std::thread::spawn(move || {
                     let mut seen = 0;
@@ -916,6 +968,7 @@ impl Plan {
                             me,
                             cells: cells.clone(),
                             faces: &faces_of[me],
+                            edge: &edges[me],
                         };
                         let r = geo.block(&sh, &b, &job);
                         *sh.reports[me]
@@ -930,6 +983,7 @@ impl Plan {
             threads,
             bounds,
             faces_of,
+            edges,
             sh,
             workers,
         }
@@ -992,6 +1046,20 @@ impl SpinBarrier {
             }
         }
     }
+}
+
+/// `x^(1/3)` for a positive normal `x`, to within a unit or two in the last place: a
+/// bit-level first guess (within 4 %) and three Halley steps, each cubing the relative error.
+/// Plain IEEE arithmetic, so the same on every platform; the library's `cbrt` was an eighth of
+/// the surface's work.
+#[inline]
+fn cbrt_pos(x: f64) -> f64 {
+    let mut y = f64::from_bits(x.to_bits() / 3 + (0x2A9F_7893_u64 << 32));
+    for _ in 0..3 {
+        let y3 = y * y * y;
+        y *= (y3 + 2.0 * x) / (2.0 * y3 + x);
+    }
+    y
 }
 
 /// The side a transfer of volume `v` (positive from `from` to `to`) leaves.
@@ -1137,6 +1205,21 @@ mod tests {
             );
             assert_eq!(one.2, other.2, "reports differ at {threads} threads");
         }
+    }
+
+    #[test]
+    fn cbrt_pos_matches_the_library() {
+        let mut x = 1e-300_f64;
+        let mut worst = 0.0_f64;
+        while x < 1e300 {
+            for k in 0..17 {
+                let v = x * (1.0 + f64::from(k) / 17.0);
+                let (a, b) = (cbrt_pos(v), v.cbrt());
+                worst = worst.max(((a - b) / b).abs());
+            }
+            x *= 1.37;
+        }
+        assert!(worst <= 4.0 * f64::EPSILON, "{worst:e}");
     }
 
     #[test]

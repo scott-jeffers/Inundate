@@ -2,6 +2,19 @@
 
 **The explicit surface (`inundate couple --explicit-surface`, spec 4.5, design `docs/design/explicit-surface.md`) runs the three small MeshKit models in 0.15, 0.69 and 3.11 s on one thread, against 0.80, 5.40 and 27.87 s for the implicit surface and 0.14, 0.58 and 3.77 s for OpenSWMM 6 on one thread. So on one thread it is 5 to 9 times faster than the implicit surface, level with OpenSWMM on the two smaller models (1.07 and 1.20 times its time) and faster on the largest (0.82 times). Its manhole depths are as close to the implicit surface at 0.5 s steps as the implicit surface's own default run: worst root-mean-square difference 0.028, 0.024 and 0.025 m, against 0.035, 0.025 and 0.024 m. The explicit surface does not use threads yet, so against OpenSWMM on four threads it is 1.1 to 1.9 times slower.** The implicit surface stays the default and its results are unchanged (byte-identical output on plane_h20 and plane_h10).
 
+## Update 3: a leaner surface step (2026-12-14)
+
+Two changes cut the surface's work. The tier-smoothing sweeps now run in place and visit only the cells that can still fall (design Section 4). The friction term's cube root is now a short, portable routine: a bit-level first guess and three Halley steps, within 4 ulp of the library's `cbrt` across 10⁻³⁰⁰ to 10³⁰⁰ (test `cbrt_pos_matches_the_library`). The library routine had been an eighth of the surface's instructions.
+
+Instructions counted by callgrind on one thread. This count is deterministic, unlike this machine's wall times, which move by ±15 %:
+
+| model | surface before | surface after | whole run before | whole run after |
+| :--- | ---: | ---: | ---: | ---: |
+| plane_h10 | 3.86 × 10⁹ | 2.98 × 10⁹ (−23 %) | 7.33 × 10⁹ | 6.45 × 10⁹ (−12 %) |
+| plane_h5 | 24.9 × 10⁹ | 19.1 × 10⁹ (−23 %) | 43.5 × 10⁹ | 37.9 × 10⁹ (−13 %) |
+
+The tier change leaves results bit-identical. The cube root changes the last bits of the friction term, and on plane_h5 that moves the manhole depths by up to 0.019 m (M4; RMS ≤ 0.004 m) against the previous build. M4 is where the steep surcharge rise is, and the run is that sensitive to round-off there. Results are still bit-identical across thread counts.
+
 ## Update 2: multi-core blocks (2026-12-14)
 
 The surface now runs on threads, as blocks of cells (design Section 4). Its results are bit-identical at any thread count: plane_h5's output CSV is byte-identical at 1, 2, 3 and 4 threads, and identical to main `c43da7d`. With more than one thread, the output rows are also formatted on all threads, a few output times at a time. The text is the same, and the default implicit output is byte-identical to main at 1 and 4 threads (checked on plane_h10).

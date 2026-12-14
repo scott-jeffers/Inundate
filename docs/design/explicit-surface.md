@@ -48,9 +48,19 @@ A coupled run advances in **sync steps** `Δt_s`, the steps of the present coupl
 
 *Why this split.* It keeps every exchange law and its regimes as they are (no explicit re-implementation of Section 7), it conserves mass exactly, and it cannot drain a dry cell. Solving the network once per sync step is OpenSWMM's arrangement too; the islands are Inundate's, to keep the exchange implicit where it is stiff.
 
-### 4. Parallel execution (tried; not adopted yet)
+### 4. Parallel execution: blocks of cells
 
-The surface runs on one thread. A deterministic parallel version was built and measured on the small models (branch `experiment/explicit-threads`). Each base step had three data-parallel passes: faces (new `Q`, from the current levels), cells (outflow limiter), and cells again (gather the faces' transfers, then the level). Each pass was split into fixed contiguous blocks, with spin barriers between passes, and cycle planning was parallel too. Results were bit-identical at 1, 2 and 4 threads. It did not pay. On the 11,250-cell model, four threads took 2.81 s against 2.93 s for the serial surface, and the smaller models ran slower with threads. A base step there updates about 3,000 faces, so each thread's share of a pass (tens of microseconds) is close to the cost of a barrier. The gather form also visits each face from both of its cells, which makes it 20 to 25 % slower on one thread. To pay, threads need more work per synchronisation, for example subdomains that each advance a whole cycle and exchange only their boundary faces. That is the next design question. It matters for meshes of 10⁵ cells and more, not for these.
+With `--threads N`, the surface's cells are split into `N` blocks of contiguous cell numbers (on these grids, strips of rows), at least 1,000 cells each (`MIN_BLOCK_CELLS`; smaller blocks cost more in meeting than they save). Each block is stepped by its own thread through the whole sync step: cycle planning and every base step. The threads stay alive between sync steps; a thread spins for up to 5 ms for the next call and then sleeps.
+
+**Ownership.** A block writes only its own cells (volume, level, tier, limiter factor) and the faces it is primary for: a face's primary is the block of its first cell side. A face whose two cells lie in different blocks is also stepped by the second block, on its own copy of the flow. Both blocks compute it from the same levels and flow in the same order, so the copies agree bit for bit. Each block applies the face's transfer only to its own cell. Shared values are relaxed atomics, and spin barriers order the phases. There is no `unsafe` code.
+
+**Phases.** One barrier follows the face limits, one the cell limits (each block then takes the same global minimum), one each of the `M − 1` tier-smoothing sweeps, and one closes the planning. Each base step has two barriers. The first comes after the face updates and each block's limiter factors, because a shared face's transfer needs the upwind cell's factor. The second comes after the transfers, the next step's sources and the new levels. Sources for a step are added at the end of the step before it, which leaves each cell's sequence of volume updates unchanged.
+
+**Tiers.** Smoothing is the fixed point `m_c = min_d (m*_d + dist(c, d))`. Jacobi sweeps reach it in `M − 1` sweeps, because a tier never exceeds `M − 1`. The serial Gauss–Seidel pass of the first version reaches the same fixed point.
+
+**Same results at any thread count.** Each cell sees its updates in the same order (tier, then face number) whatever the blocks. So levels, flows and reports are the same bit for bit at any thread count, and the same as the serial version of PR 134. The test `threads_do_not_change_the_result` checks this on a 4,096-cell grid at 1 to 4 threads. The 11,250-cell model's output is byte-identical at 1, 2, 3 and 4 threads. Boundary and unmet-sink totals are summed per face and per cell in index order at the end.
+
+The first attempt (branch `experiment/explicit-threads`) split each pass instead of the mesh. It used three barriers per base step and a gather form that is 20 to 25 % slower on one thread, and it did not pay: 2.81 s on four threads against 2.93 s serial on plane_h5. Blocks pay. Measured times are in `docs/results/explicit-surface.md`.
 
 ## How it is judged
 

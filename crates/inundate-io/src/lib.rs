@@ -1019,7 +1019,7 @@ fn build_model(mut raw: RawNetwork) -> Result<Model, ModelError> {
             if parts.len() == 1 {
                 parts.pop().expect("one part")
             } else {
-                VolumeFn::Sum(parts)
+                VolumeFn::Sum(parts.into())
             }
         })
         .collect();

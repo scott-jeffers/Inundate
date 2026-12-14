@@ -15,7 +15,7 @@ fn junction(invert: f64, shaft: f64, attached: &[(f64, f64, f64)]) -> VolumeFn {
     for &(z_end, d, len) in attached {
         parts.push(VolumeFn::Circular(Circular::new(z_end, d, 0.5 * len)));
     }
-    VolumeFn::Sum(parts)
+    VolumeFn::Sum(parts.into())
 }
 
 /// A random tree-plus-loops network of junctions and conduits, without boundaries.
@@ -1033,7 +1033,7 @@ fn upwinded_conduit_advection_keeps_a_near_critical_chain_steady() {
             } else {
                 parts.push(section.volume_fn(z(i), 0.5 * seg));
             }
-            VolumeFn::Sum(parts)
+            VolumeFn::Sum(parts.into())
         })
         .collect();
     let conduits = (0..segments)
@@ -1327,10 +1327,9 @@ fn a_pressurization_front_conserves_momentum() {
             .map(|i| {
                 // Half of each attached conduit; no shaft, so a full node holds no more.
                 let ends = if i + 1 < nseg { 2 } else { 1 };
-                VolumeFn::Sum(vec![
-                    VolumeFn::Circular(Circular::new(0.0, d, 0.5 * seg));
-                    ends
-                ])
+                VolumeFn::Sum(
+                    vec![VolumeFn::Circular(Circular::new(0.0, d, 0.5 * seg)); ends].into(),
+                )
             })
             .collect(),
         conduits: (0..nseg)

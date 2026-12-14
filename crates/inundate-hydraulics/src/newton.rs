@@ -390,15 +390,12 @@ pub fn solve_with_beds<V: std::borrow::Borrow<VolumeFn>>(
         local[i] = k;
     }
     let sub_volumes: Vec<&VolumeFn> = keep.iter().map(|&i| volumes[i].borrow()).collect();
-    let sub_edges: Vec<Edge> = edges
-        .iter()
-        .filter(|e| e.w > 0.0)
-        .map(|e| Edge {
-            a: local[e.a],
-            b: local[e.b],
-            w: e.w,
-        })
-        .collect();
+    let mut sub_edges: Vec<Edge> = Vec::with_capacity(edges.len());
+    sub_edges.extend(edges.iter().filter(|e| e.w > 0.0).map(|e| Edge {
+        a: local[e.a],
+        b: local[e.b],
+        w: e.w,
+    }));
     let sub_anchors: Vec<(usize, f64, f64)> = anchors
         .iter()
         .filter(|a| a.1 > 0.0)
@@ -446,12 +443,14 @@ pub fn solve<V: std::borrow::Borrow<VolumeFn>>(
     opts: &NewtonOptions,
 ) -> Result<NewtonStats, SolveError> {
     let beds: Vec<f64> = volumes.iter().map(|v| v.borrow().bottom()).collect();
-    solve_known_beds(volumes, &beds, edges, anchors, b, eta, opts)
+    solve_known_beds(volumes, &beds, edges, anchors, b, eta, opts, false)
 }
 
 /// [`solve`], given each volume's `VolumeFn::bottom` in `beds`, exactly. A manhole's bottom is
 /// the lowest of its parts, found by a search; found once in [`solve`], it is handed to each
-/// group's solve rather than found again there.
+/// group's solve rather than found again there. `one_group`: the volumes are one connected
+/// group, every one of them joined by a conducting link or anchor (a group's own solve).
+#[allow(clippy::too_many_arguments)]
 fn solve_known_beds<V: std::borrow::Borrow<VolumeFn>>(
     volumes: &[V],
     beds: &[f64],
@@ -460,6 +459,7 @@ fn solve_known_beds<V: std::borrow::Borrow<VolumeFn>>(
     b: &[f64],
     eta: &mut [f64],
     opts: &NewtonOptions,
+    one_group: bool,
 ) -> Result<NewtonStats, SolveError> {
     let n = volumes.len();
     debug_assert!(
@@ -473,7 +473,10 @@ fn solve_known_beds<V: std::borrow::Borrow<VolumeFn>>(
         ));
     }
     let mut connected = vec![false; n];
-    let mut entries: Vec<(usize, usize, f64)> = (0..n).map(|i| (i, i, 0.0)).collect();
+    // Sized once: growing it entry by entry cost a small solve more than its arithmetic.
+    let mut entries: Vec<(usize, usize, f64)> =
+        Vec::with_capacity(n + anchors.len() + 3 * edges.len());
+    entries.extend((0..n).map(|i| (i, i, 0.0)));
     for &(i, w, head) in anchors {
         if i >= n || !(w.is_finite() && w >= 0.0) || !head.is_finite() {
             return Err(SolveError::BadInput(format!(
@@ -560,158 +563,193 @@ fn solve_known_beds<V: std::borrow::Borrow<VolumeFn>>(
     // Groups of volumes joined by conducting links, numbered by their first volume. The
     // system is block diagonal over them, so each is solved on its own, to its own test
     // (spec 5.2.1, step 4).
-    let comp_of = components(n, edges);
-    let mut label = vec![usize::MAX; n];
-    let mut members: Vec<Vec<usize>> = Vec::new();
-    for i in (0..n).filter(|&i| connected[i]) {
-        let r = comp_of[i];
-        if label[r] == usize::MAX {
-            label[r] = members.len();
-            members.push(Vec::new());
-        }
-        members[label[r]].push(i);
-    }
-    if m > 0 && (m < n || members.len() > 1) {
-        let mut local = vec![usize::MAX; n];
-        for set in &members {
-            for (k, &i) in set.iter().enumerate() {
-                local[i] = k;
+    // `components(n, edges)` once: the iteration below groups the volumes alike. A call on
+    // one group, all of it connected, is one component.
+    debug_assert!(!one_group || m == n);
+    let comp_of = if one_group {
+        vec![0; n]
+    } else {
+        components(n, edges)
+    };
+    if !one_group {
+        let mut label = vec![usize::MAX; n];
+        let mut members: Vec<Vec<usize>> = Vec::new();
+        for i in (0..n).filter(|&i| connected[i]) {
+            let r = comp_of[i];
+            if label[r] == usize::MAX {
+                label[r] = members.len();
+                members.push(Vec::new());
             }
+            members[label[r]].push(i);
         }
-        let mut sub_edges: Vec<Vec<Edge>> = vec![Vec::new(); members.len()];
-        for e in edges.iter().filter(|e| e.w > 0.0) {
-            sub_edges[label[comp_of[e.a]]].push(Edge {
-                a: local[e.a],
-                b: local[e.b],
-                w: e.w,
-            });
-        }
-        let mut sub_anchors: Vec<Vec<(usize, f64, f64)>> = vec![Vec::new(); members.len()];
-        for &(i, w, head) in anchors.iter().filter(|a| a.1 > 0.0) {
-            sub_anchors[label[comp_of[i]]].push((local[i], w, head));
-        }
-        // Each group alone: its levels and its result.
-        let group_volumes: Vec<Vec<&VolumeFn>> = members
-            .iter()
-            .map(|set| set.iter().map(|&i| volumes[i].borrow()).collect())
-            .collect();
-        let solve_group = |c: usize| {
-            let set = &members[c];
-            let sub_volumes = &group_volumes[c];
-            let sub_b: Vec<f64> = set.iter().map(|&i| b[i]).collect();
-            let sub_beds: Vec<f64> = set.iter().map(|&i| beds[i]).collect();
-            let mut sub_eta: Vec<f64> = set.iter().map(|&i| eta[i]).collect();
-            let r = solve_known_beds(
-                sub_volumes,
-                &sub_beds,
-                &sub_edges[c],
-                &sub_anchors[c],
-                &sub_b,
-                &mut sub_eta,
-                opts,
-            );
-            if std::env::var_os("NEWTON_DEBUG").is_some() {
-                if let Ok(st) = &r {
-                    eprintln!(
-                        "NWT {} {} {} {} {}",
-                        set.len(),
-                        st.outer,
-                        st.inner,
-                        st.plain_linear_solves,
-                        st.linear_solves
-                    );
-                } else {
-                    eprintln!("NWT {} ERR", set.len());
+        if m > 0 && (m < n || members.len() > 1) {
+            let mut local = vec![usize::MAX; n];
+            for set in &members {
+                for (k, &i) in set.iter().enumerate() {
+                    local[i] = k;
                 }
             }
-            (sub_eta, r)
-        };
-        let ng = members.len();
-        let threads = opts.threads.clamp(1, ng);
-        let mut results: Vec<Option<GroupResult>> = (0..ng).map(|_| None).collect();
-        if threads == 1 || m < PARALLEL_MIN_ROWS {
-            for (c, slot) in results.iter_mut().enumerate() {
-                *slot = Some(solve_group(c));
+            // Each group's links, sized by a count first.
+            let mut counts = vec![(0usize, 0usize); members.len()];
+            for e in edges.iter().filter(|e| e.w > 0.0) {
+                counts[label[comp_of[e.a]]].0 += 1;
             }
-        } else {
-            // Largest groups first, each to the least-loaded thread: a fixed assignment.
-            let mut order: Vec<usize> = (0..ng).collect();
-            order.sort_by_key(|&c| std::cmp::Reverse(members[c].len()));
-            let mut load = vec![0usize; threads];
-            let mut share: Vec<Vec<usize>> = vec![Vec::new(); threads];
-            for c in order {
-                let t = (0..threads).min_by_key(|&t| load[t]).expect("threads");
-                load[t] += members[c].len();
-                share[t].push(c);
+            for &(i, _, _) in anchors.iter().filter(|a| a.1 > 0.0) {
+                counts[label[comp_of[i]]].1 += 1;
             }
-            let done: Vec<Vec<(usize, GroupResult)>> = std::thread::scope(|s| {
-                let handles: Vec<_> = share
-                    .iter()
-                    .enumerate()
-                    .map(|(t, cs)| {
-                        let solve_group = &solve_group;
-                        s.spawn(move || {
-                            with_worker_builder(t, || {
-                                cs.iter().map(|&c| (c, solve_group(c))).collect()
+            let mut sub_edges: Vec<Vec<Edge>> =
+                counts.iter().map(|c| Vec::with_capacity(c.0)).collect();
+            for e in edges.iter().filter(|e| e.w > 0.0) {
+                sub_edges[label[comp_of[e.a]]].push(Edge {
+                    a: local[e.a],
+                    b: local[e.b],
+                    w: e.w,
+                });
+            }
+            let mut sub_anchors: Vec<Vec<(usize, f64, f64)>> =
+                counts.iter().map(|c| Vec::with_capacity(c.1)).collect();
+            for &(i, w, head) in anchors.iter().filter(|a| a.1 > 0.0) {
+                sub_anchors[label[comp_of[i]]].push((local[i], w, head));
+            }
+            // Each group alone: its levels and its result.
+            let group_volumes: Vec<Vec<&VolumeFn>> = members
+                .iter()
+                .map(|set| set.iter().map(|&i| volumes[i].borrow()).collect())
+                .collect();
+            let solve_group = |c: usize| {
+                let set = &members[c];
+                let sub_volumes = &group_volumes[c];
+                let sub_b = pooled_from(set.iter().map(|&i| b[i]));
+                let sub_beds = pooled_from(set.iter().map(|&i| beds[i]));
+                let mut sub_eta: Vec<f64> = set.iter().map(|&i| eta[i]).collect();
+                let r = solve_known_beds(
+                    sub_volumes,
+                    &sub_beds,
+                    &sub_edges[c],
+                    &sub_anchors[c],
+                    &sub_b,
+                    &mut sub_eta,
+                    opts,
+                    true,
+                );
+                if newton_debug() {
+                    if let Ok(st) = &r {
+                        eprintln!(
+                            "NWT {} {} {} {} {}",
+                            set.len(),
+                            st.outer,
+                            st.inner,
+                            st.plain_linear_solves,
+                            st.linear_solves
+                        );
+                    } else {
+                        eprintln!("NWT {} ERR", set.len());
+                    }
+                }
+                (sub_eta, r)
+            };
+            let ng = members.len();
+            let threads = opts.threads.clamp(1, ng);
+            let mut results: Vec<Option<GroupResult>> = (0..ng).map(|_| None).collect();
+            if threads == 1 || m < PARALLEL_MIN_ROWS {
+                for (c, slot) in results.iter_mut().enumerate() {
+                    *slot = Some(solve_group(c));
+                }
+            } else {
+                // Largest groups first, each to the least-loaded thread: a fixed assignment.
+                let mut order: Vec<usize> = (0..ng).collect();
+                order.sort_by_key(|&c| std::cmp::Reverse(members[c].len()));
+                let mut load = vec![0usize; threads];
+                let mut share: Vec<Vec<usize>> = vec![Vec::new(); threads];
+                for c in order {
+                    let t = (0..threads).min_by_key(|&t| load[t]).expect("threads");
+                    load[t] += members[c].len();
+                    share[t].push(c);
+                }
+                let done: Vec<Vec<(usize, GroupResult)>> = std::thread::scope(|s| {
+                    let handles: Vec<_> = share
+                        .iter()
+                        .enumerate()
+                        .map(|(t, cs)| {
+                            let solve_group = &solve_group;
+                            s.spawn(move || {
+                                with_worker_builder(t, || {
+                                    cs.iter().map(|&c| (c, solve_group(c))).collect()
+                                })
                             })
                         })
-                    })
-                    .collect();
-                handles
-                    .into_iter()
-                    .map(|h| h.join().expect("a solver thread panicked"))
-                    .collect()
-            });
-            for (c, r) in done.into_iter().flatten() {
-                results[c] = Some(r);
-            }
-        }
-        // Merged in group order, whatever the threads.
-        let mut total: Option<NewtonStats> = None;
-        let mut failed = false;
-        for (c, slot) in results.into_iter().enumerate() {
-            let (sub_eta, r) = slot.expect("every group solved");
-            for (k, &i) in members[c].iter().enumerate() {
-                eta[i] = sub_eta[k];
-            }
-            let st = match r {
-                Ok(st) => st,
-                Err(SolveError::NotConverged(st)) => {
-                    failed = true;
-                    st
+                        .collect();
+                    handles
+                        .into_iter()
+                        .map(|h| h.join().expect("a solver thread panicked"))
+                        .collect()
+                });
+                for (c, r) in done.into_iter().flatten() {
+                    results[c] = Some(r);
                 }
-                Err(e) => return Err(e),
+            }
+            // Merged in group order, whatever the threads.
+            let mut total: Option<NewtonStats> = None;
+            let mut failed = false;
+            for (c, slot) in results.into_iter().enumerate() {
+                let (sub_eta, r) = slot.expect("every group solved");
+                for (k, &i) in members[c].iter().enumerate() {
+                    eta[i] = sub_eta[k];
+                }
+                let st = match r {
+                    Ok(st) => st,
+                    Err(SolveError::NotConverged(st)) => {
+                        failed = true;
+                        st
+                    }
+                    Err(e) => return Err(e),
+                };
+                total = Some(match total {
+                    None => st,
+                    Some(t) => NewtonStats {
+                        outer: t.outer + st.outer,
+                        inner: t.inner + st.inner,
+                        max_residual: t.max_residual.max(st.max_residual),
+                        max_residual_ratio: t.max_residual_ratio.max(st.max_residual_ratio),
+                        outer_monotone: t.outer_monotone && st.outer_monotone,
+                        inner_monotone: t.inner_monotone && st.inner_monotone,
+                        linear_solves: t.linear_solves + st.linear_solves,
+                        cg_iterations: t.cg_iterations + st.cg_iterations,
+                        plain_linear_solves: t.plain_linear_solves + st.plain_linear_solves,
+                        plain_cg_iterations: t.plain_cg_iterations + st.plain_cg_iterations,
+                        local_linear_solves: t.local_linear_solves + st.local_linear_solves,
+                        unconverged_linear_solves: t.unconverged_linear_solves
+                            + st.unconverged_linear_solves,
+                    },
+                });
+            }
+            let total = total.expect("at least one component");
+            return if failed {
+                Err(SolveError::NotConverged(total))
+            } else {
+                Ok(total)
             };
-            total = Some(match total {
-                None => st,
-                Some(t) => NewtonStats {
-                    outer: t.outer + st.outer,
-                    inner: t.inner + st.inner,
-                    max_residual: t.max_residual.max(st.max_residual),
-                    max_residual_ratio: t.max_residual_ratio.max(st.max_residual_ratio),
-                    outer_monotone: t.outer_monotone && st.outer_monotone,
-                    inner_monotone: t.inner_monotone && st.inner_monotone,
-                    linear_solves: t.linear_solves + st.linear_solves,
-                    cg_iterations: t.cg_iterations + st.cg_iterations,
-                    plain_linear_solves: t.plain_linear_solves + st.plain_linear_solves,
-                    plain_cg_iterations: t.plain_cg_iterations + st.plain_cg_iterations,
-                    local_linear_solves: t.local_linear_solves + st.local_linear_solves,
-                    unconverged_linear_solves: t.unconverged_linear_solves
-                        + st.unconverged_linear_solves,
-                },
-            });
         }
-        let total = total.expect("at least one component");
-        return if failed {
-            Err(SolveError::NotConverged(total))
-        } else {
-            Ok(total)
-        };
     }
-    // The positions repeat from step to step, so the sorted pattern is kept (bit-identical to
+    // The matrix T and what the linear solves keep of it, built at the first linear solve: a
+    // group whose starting levels already pass the final test (most groups of a small
+    // network step, `docs/results/solve-setup.md`) needs none of it. The positions repeat from
+    // step to step, so the sorted pattern is kept (bit-identical to
     // `SymmetricCsr::from_entries`).
-    let t = CSR_BUILDER.with(|b| b.borrow_mut().build(n, &entries));
-    let atol: Vec<f64> = volumes.iter().map(|v| atol_of(v.borrow())).collect();
+    let build = || {
+        let t = CSR_BUILDER.with(|b| b.borrow_mut().build(n, &entries));
+        Matrices {
+            diag_pos: t.diagonal_positions(),
+            t_diag: t.diagonal(),
+            m: t.clone(),
+            t,
+            // One multigrid for every linear solve of this solve: the matrix keeps T and
+            // changes only its diagonal from one to the next (spec 5.1).
+            mg: Multigrid::default(),
+        }
+    };
+    let mut mats: Option<Matrices> = None;
+    let atol = pooled_from(volumes.iter().map(|v| atol_of(v.borrow())));
     for x in eta.iter_mut() {
         *x -= datum;
     }
@@ -722,14 +760,15 @@ fn solve_known_beds<V: std::borrow::Borrow<VolumeFn>>(
     let p_slope = |i: usize, y: f64| volumes[i].borrow().p_slope(y + datum);
     let q_slope = |i: usize, y: f64| volumes[i].borrow().q_slope(y + datum);
     // Each volume's bottom, once: a manhole's is the lowest of its parts, found by a search.
-    let bottoms: Vec<f64> = beds.iter().map(|&z| z - datum).collect();
+    let bottoms = pooled_from(beds.iter().map(|&z| z - datum));
     let bottom = |i: usize| bottoms[i];
 
     // (T y)_i from level differences, and the size of its terms for the tolerance: the flux
     // magnitudes plus w (|y_a| + |y_b|), which bounds the rounding from representing levels.
     // Only edges that conduct: a dry face (w = 0) adds a zero flux and a zero magnitude, and
     // on a mostly dry surface such faces are most of the list.
-    let live: Vec<&Edge> = edges.iter().filter(|e| e.w > 0.0).collect();
+    let mut live: Vec<&Edge> = Vec::with_capacity(edges.len());
+    live.extend(edges.iter().filter(|e| e.w > 0.0));
     let flux = |x: &[f64], f: &mut [f64], mag: &mut [f64]| {
         f.fill(0.0);
         mag.fill(0.0);
@@ -754,12 +793,12 @@ fn solve_known_beds<V: std::borrow::Borrow<VolumeFn>>(
     // level at or below the group's lowest bed (V = 0 and T η = 0), provided every b_i is 0
     // there. Such groups are taken out of the iteration, whose matrix would be singular on
     // them (all storage slopes zero).
-    let group = components(n, edges);
+    let group = comp_of;
     let mut grp_anchored = vec![false; n];
-    let mut grp_water = vec![0.0; n];
-    let mut grp_scale = vec![0.0; n];
-    let mut grp_bottom = vec![f64::INFINITY; n];
-    let mut grp_atol = vec![0.0; n];
+    let mut grp_water = pooled(n, 0.0);
+    let mut grp_scale = pooled(n, 0.0);
+    let mut grp_bottom = pooled(n, f64::INFINITY);
+    let mut grp_atol = pooled(n, 0.0);
     // Every member within its own tolerance of empty: the outer test judges each volume by
     // its own tolerance, so the group test must too (a group's summed tolerance let a cell
     // holding 2.7e-12 m³, above its own 1e-12 m³, be emptied, and the outer iteration then
@@ -795,25 +834,11 @@ fn solve_known_beds<V: std::borrow::Borrow<VolumeFn>>(
         connected[i] = false; // solved; excluded from the iteration below
     }
 
-    // Per group: whether every slope in it is zero (see the inner iteration).
-    let mut flat = vec![false; n];
-    let start: Vec<f64> = eta.to_vec();
-    let all_convex = volumes.iter().all(|v| v.borrow().is_convex());
-    // Step 2: the outer iteration starts from each volume's lowest point, where q = 0.
-    let cold: Vec<f64> = (0..n)
-        .map(|i| {
-            if connected[i] {
-                bottom(i).min(start[i])
-            } else {
-                start[i]
-            }
-        })
-        .collect();
+    let start = pooled_from(eta.iter().copied());
     // A warm start takes the first tangent at the starting levels (spec 5.2, step 2). Where the
     // starting level lies above the solution the first inner problem need not be monotone, so
     // it gets a short limit, and on any failure the iteration restarts cold.
     let mut warm = opts.warm_start;
-    let mut eta_m: Vec<f64> = if warm { start.clone() } else { cold.clone() };
     let mut stats = NewtonStats {
         outer: 0,
         inner: 0,
@@ -828,22 +853,16 @@ fn solve_known_beds<V: std::borrow::Borrow<VolumeFn>>(
         local_linear_solves: 0,
         unconverged_linear_solves: 0,
     };
-    // Each linear solve's matrix is T plus a diagonal: one copy of T, its diagonal reset in
-    // place for each solve.
-    let diag_pos = t.diagonal_positions();
-    let t_diag = t.diagonal();
-    let mut m = t.clone();
-    let mut f = vec![0.0; n];
-    let mut mag = vec![0.0; n];
-    let mut r = vec![0.0; n];
-    let mut ratio = vec![0.0; n];
+    // Each linear solve's matrix is T plus a diagonal: one copy of T (`Matrices::m`), its
+    // diagonal reset in place for each solve.
+    let mut f = pooled(n, 0.0);
+    let mut mag = pooled(n, 0.0);
+    let mut r = pooled(n, 0.0);
+    let mut ratio = pooled(n, 0.0);
     // Each Newton step's diagonal, right-hand side and correction, refilled in place.
-    let mut d = vec![0.0; n];
-    let mut rhs = vec![0.0; n];
-    let mut delta = vec![0.0; n];
-    // One multigrid for every linear solve of this solve: the matrix keeps T and changes only
-    // its diagonal from one to the next (spec 5.1).
-    let mut mg = Multigrid::default();
+    let mut d = pooled(n, 0.0);
+    let mut rhs = pooled(n, 0.0);
+    let mut delta = pooled(n, 0.0);
 
     // Step 2a: from a warm start, plain Newton on V itself, which converges quadratically from
     // a good start. It has no monotonicity guarantee (a kink can make it cycle), so it stops as
@@ -853,15 +872,13 @@ fn solve_known_beds<V: std::borrow::Borrow<VolumeFn>>(
         // A volume below its bed starts at its bed: there V's right derivative is its plan
         // area, so the first step sees the storage that water arriving fills. Below the bed
         // the slope is zero, and the first step was spent reaching the bed (spec 5.2.1).
-        let mut x: Vec<f64> = (0..n)
-            .map(|i| {
-                if connected[i] {
-                    start[i].max(bottom(i))
-                } else {
-                    start[i]
-                }
-            })
-            .collect();
+        let mut x = pooled_from((0..n).map(|i| {
+            if connected[i] {
+                start[i].max(bottom(i))
+            } else {
+                start[i]
+            }
+        }));
         // Local steps (spec 5.2.1, step 2a): in a large system, each volume's conducting links
         // and anchors in the order the whole-system flux takes them, so that one volume's flux
         // can be recomputed alone, bit for bit as the whole-system pass gives it.
@@ -928,6 +945,13 @@ fn solve_known_beds<V: std::borrow::Borrow<VolumeFn>>(
             } else {
                 best = worst;
             }
+            let Matrices {
+                t,
+                diag_pos,
+                t_diag,
+                m,
+                mg,
+            } = mats.get_or_insert_with(&build);
             // V's right derivative, as in the inner iteration's slope at a kink, except at a
             // volume at or below its bed that holds too little for its outflow (`r > 0`): the
             // step lowers it, and below the bed `V` is flat, so its slope there is the left
@@ -1037,12 +1061,12 @@ fn solve_known_beds<V: std::borrow::Borrow<VolumeFn>>(
                 for (i, di) in d.iter_mut().enumerate() {
                     *di = slope(i);
                 }
-                m.set_diagonal(&t, &diag_pos, &d);
-                for (h, v) in rhs.iter_mut().zip(&r) {
+                m.set_diagonal(t, diag_pos, &d);
+                for (h, v) in rhs.iter_mut().zip(r.iter()) {
                     *h = -v;
                 }
                 delta.fill(0.0);
-                let cg = solve_reusing(&m, &rhs, &mut delta, opts.cg, &mut mg);
+                let cg = solve_reusing(m, &rhs, &mut delta, opts.cg, mg);
                 let bad =
                     !cg.residual.is_finite() || cg.residual > 0.5 * inundate_linalg::norm(&rhs);
                 dirty = None;
@@ -1076,24 +1100,38 @@ fn solve_known_beds<V: std::borrow::Borrow<VolumeFn>>(
         }
     }
 
+    // What only the nested iteration uses, made once plain Newton has not settled the group.
+    // Per group: whether every slope in it is zero (see the inner iteration).
+    let mut flat = vec![false; n];
+    let all_convex = volumes.iter().all(|v| v.borrow().is_convex());
+    // Step 2: the outer iteration starts from each volume's lowest point, where q = 0.
+    let cold = pooled_from((0..n).map(|i| {
+        if connected[i] {
+            bottom(i).min(start[i])
+        } else {
+            start[i]
+        }
+    }));
+    let mut eta_m = pooled_from(if warm { start.iter() } else { cold.iter() }.copied());
     'outer: while stats.outer < opts.max_outer {
         stats.outer += 1;
-        let qm: Vec<f64> = (0..n).map(|i| q_slope(i, eta_m[i])).collect();
-        let big_qm: Vec<f64> = (0..n).map(|i| big_q(i, eta_m[i])).collect();
+        let Matrices {
+            t, diag_pos, m, mg, ..
+        } = mats.get_or_insert_with(&build);
+        let qm = pooled_from((0..n).map(|i| q_slope(i, eta_m[i])));
+        let big_qm = pooled_from((0..n).map(|i| big_q(i, eta_m[i])));
         // Step 3: Newton on the convex inner problem, from at or above eta^m.
         // Strictly above each bed (by START_ABOVE_BED, which survives rounding through the
         // datum), so every storage slope in a group holding water is positive at the first step
         // and the matrix is non-singular. Newton's first step lands at or above the solution
         // from any start, so the offset does not matter.
-        let mut x: Vec<f64> = (0..n)
-            .map(|i| {
-                if connected[i] {
-                    eta_m[i].max(start[i]).max(bottom(i) + START_ABOVE_BED)
-                } else {
-                    start[i]
-                }
-            })
-            .collect();
+        let mut x = pooled_from((0..n).map(|i| {
+            if connected[i] {
+                eta_m[i].max(start[i]).max(bottom(i) + START_ABOVE_BED)
+            } else {
+                start[i]
+            }
+        }));
         let mut steps = 0;
         let mut last_cg = 0.0;
         loop {
@@ -1162,12 +1200,12 @@ fn solve_known_beds<V: std::borrow::Borrow<VolumeFn>>(
                     d[i] = (p_slope(i, at + SLOPE_PROBE * (1.0 + at.abs())) - qm[i]).max(0.0);
                 }
             }
-            m.set_diagonal(&t, &diag_pos, &d);
-            for (h, v) in rhs.iter_mut().zip(&r) {
+            m.set_diagonal(t, diag_pos, &d);
+            for (h, v) in rhs.iter_mut().zip(r.iter()) {
                 *h = -v;
             }
             delta.fill(0.0);
-            let cg = solve_reusing(&m, &rhs, &mut delta, opts.cg, &mut mg);
+            let cg = solve_reusing(m, &rhs, &mut delta, opts.cg, mg);
             stats.linear_solves += 1;
             stats.cg_iterations += cg.iterations;
             stats.unconverged_linear_solves += usize::from(!cg.converged);
@@ -1196,7 +1234,7 @@ fn solve_known_beds<V: std::borrow::Borrow<VolumeFn>>(
         }
         if stats.outer > 1
             && x.iter()
-                .zip(&eta_m)
+                .zip(eta_m.iter())
                 .any(|(a, b)| *a < *b - MONO_SLACK * (1.0 + b.abs()))
         {
             stats.outer_monotone = false;
@@ -1227,6 +1265,79 @@ fn solve_known_beds<V: std::borrow::Borrow<VolumeFn>>(
     }
     restore(eta, &eta_m, datum);
     Err(SolveError::NotConverged(stats))
+}
+
+thread_local! {
+    /// Working vectors of finished solves, for the next solve on this thread to reuse.
+    static POOL: RefCell<Vec<Vec<f64>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Most working vectors the pool keeps per thread.
+const POOL_MAX: usize = 32;
+
+/// A working vector of a solve, `n` copies of `value` as `vec![value; n]` gives, taken from
+/// the thread's pool and returned to it when dropped. A small group's solve allocated a score
+/// of such vectors, and allocating them cost more than its arithmetic
+/// (`docs/results/solve-setup.md`).
+struct Pooled(Vec<f64>);
+
+/// A working vector holding what `values` yields, as `collect` gives it.
+fn pooled_from(values: impl Iterator<Item = f64>) -> Pooled {
+    let mut v = POOL.with(|p| p.borrow_mut().pop()).unwrap_or_default();
+    v.clear();
+    v.extend(values);
+    Pooled(v)
+}
+
+fn pooled(n: usize, value: f64) -> Pooled {
+    let mut v = POOL.with(|p| p.borrow_mut().pop()).unwrap_or_default();
+    v.clear();
+    v.resize(n, value);
+    Pooled(v)
+}
+
+impl std::ops::Deref for Pooled {
+    type Target = Vec<f64>;
+    fn deref(&self) -> &Vec<f64> {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Pooled {
+    fn deref_mut(&mut self) -> &mut Vec<f64> {
+        &mut self.0
+    }
+}
+
+impl Drop for Pooled {
+    fn drop(&mut self) {
+        let v = std::mem::take(&mut self.0);
+        // `try_with`: a vector dropped while the thread ends is freed instead.
+        let _ = POOL.try_with(|p| {
+            if let Ok(mut p) = p.try_borrow_mut()
+                && p.len() < POOL_MAX
+            {
+                p.push(v);
+            }
+        });
+    }
+}
+
+/// Whether `NEWTON_DEBUG` is set: each group's size and work go to standard error. Read once:
+/// looking the variable up for every group cost more than many groups' solves.
+fn newton_debug() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("NEWTON_DEBUG").is_some())
+}
+
+/// The water-level matrix `T` of a solve and what its linear solves keep of it.
+struct Matrices {
+    t: inundate_linalg::SymmetricCsr,
+    diag_pos: Vec<usize>,
+    t_diag: Vec<f64>,
+    /// `T` plus each linear solve's diagonal, reset in place.
+    m: inundate_linalg::SymmetricCsr,
+    mg: Multigrid,
 }
 
 /// Solves `V(η) = target` for one volume. Returns `None` if `target < 0` or `V` cannot reach

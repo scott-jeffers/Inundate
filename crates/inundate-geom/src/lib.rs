@@ -43,7 +43,9 @@ pub enum VolumeFn {
     /// of its inlet depth times `Δt` (spec 6.1). `Q ≠ 0` wherever its slope falls.
     Hinges(Hinges),
     /// The sum of several volume functions, for example a manhole shaft plus the pipe ends.
-    Sum(Vec<VolumeFn>),
+    /// Its parts are shared on clone: a solve adds an outflow term to a manhole by summing a
+    /// clone of it with that term, on every solve (`docs/results/solve-setup.md`).
+    Sum(std::sync::Arc<[VolumeFn]>),
 }
 
 impl VolumeFn {

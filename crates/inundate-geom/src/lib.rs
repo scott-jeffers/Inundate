@@ -295,6 +295,31 @@ impl Pixels {
     pub fn slope(&self, eta: f64) -> f64 {
         self.cum_a[self.count(eta)]
     }
+
+    /// The level and area (or width) of the only pixel, if there is just one.
+    #[must_use]
+    pub fn single(&self) -> Option<(f64, f64)> {
+        (self.z.len() == 1).then(|| (self.z[0], self.cum_a[1]))
+    }
+
+    /// The level that holds volume `v`: the inverse of [`Pixels::volume`], exact on each
+    /// linear piece. `v ≤ 0` gives the lowest pixel level.
+    #[must_use]
+    pub fn level(&self, v: f64) -> f64 {
+        if v <= 0.0 {
+            return self.z[0];
+        }
+        // The number of wet pixels `k`: the most such that the volume at the k-th lowest
+        // pixel's level (over the k − 1 pixels below it) does not exceed `v`.
+        let n = self.z.len();
+        let (mut lo, mut hi) = (1, n);
+        while lo < hi {
+            let mid = (lo + hi).div_ceil(2);
+            let at = self.cum_a[mid - 1] * self.z[mid - 1] - self.cum_az[mid - 1];
+            if at <= v { lo = mid } else { hi = mid - 1 }
+        }
+        (v + self.cum_az[lo]) / self.cum_a[lo]
+    }
 }
 
 /// A non-decreasing piecewise-linear function, zero below its first level `z_0`:
@@ -1037,6 +1062,22 @@ pub fn circle_area_width(d: f64, h: f64) -> (f64, f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `Pixels::level` inverts `Pixels::volume`, ties and a single pixel included.
+    #[test]
+    fn pixel_level_inverts_volume() {
+        for px in [
+            Pixels::new(&[(1.0, 4.0)]),
+            Pixels::new(&[(1.0, 1.0), (0.2, 2.0), (1.0, 0.5), (3.0, 1.5), (-0.4, 1.0)]),
+        ] {
+            assert_eq!(px.level(0.0), px.bottom());
+            for k in 1..400 {
+                let eta = px.bottom() + 0.013 * f64::from(k);
+                let back = px.level(px.volume(eta));
+                assert!((back - eta).abs() < 1e-12, "{eta} -> {back}");
+            }
+        }
+    }
 
     /// Spec 3.3: `N` barrels are `N` times one barrel's area, perimeter, width, pressure area
     /// and volume, so the hydraulic radius is one barrel's.

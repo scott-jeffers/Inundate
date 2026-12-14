@@ -64,7 +64,13 @@ fn random_fn(rng: &mut Rng, depth: u32) -> VolumeFn {
                     seg
                 })
                 .collect();
-            VolumeFn::Hinges(Hinges::new(&segs))
+            let h = Hinges::new(&segs);
+            // Scaled hinges (a culvert's rating times the step) must keep the hypotheses too.
+            VolumeFn::Hinges(if rng.unit() < 0.5 {
+                h.scaled(rng.range(0.01, 100.0))
+            } else {
+                h
+            })
         }
         _ => VolumeFn::Sum(
             (0..2 + rng.index(3))
@@ -398,5 +404,43 @@ fn mean_area_is_the_mean_of_the_area() {
         );
         assert_eq!(s.mean_area(c, a), m);
         assert_eq!(s.mean_area(b, b), s.area(b));
+    }
+}
+
+/// Scaled hinges equal hinges built from scaled slopes, to round-off, for every quantity.
+#[test]
+fn scaled_hinges_match_scaled_slopes() {
+    let mut rng = Rng::new(0x5ca1e);
+    for _ in 0..500 {
+        let n = 1 + rng.index(60);
+        let mut z = rng.range(-3.0, 3.0);
+        let segs: Vec<(f64, f64)> = (0..n)
+            .map(|_| {
+                let seg = (z, rng.range(0.0, 50.0));
+                z += rng.range(1e-3, 2.0);
+                seg
+            })
+            .collect();
+        let c = rng.range(0.01, 100.0);
+        let scaled: Vec<(f64, f64)> = segs.iter().map(|&(z, s)| (z, c * s)).collect();
+        let (a, b) = (Hinges::new(&segs).scaled(c), Hinges::new(&scaled));
+        for _ in 0..50 {
+            let eta = rng.range(-4.0, z + 1.0);
+            for (x, y) in [
+                (a.volume(eta), b.volume(eta)),
+                (a.slope(eta), b.slope(eta)),
+                (a.p(eta), b.p(eta)),
+                (a.q(eta), b.q(eta)),
+                (a.p_slope(eta), b.p_slope(eta)),
+                (a.q_slope(eta), b.q_slope(eta)),
+            ] {
+                assert!(
+                    (x - y).abs() <= 1e-12 * (1.0 + x.abs().max(y.abs())),
+                    "eta {eta}: {x} vs {y}"
+                );
+            }
+        }
+        assert_eq!(a.is_convex(), b.is_convex());
+        assert_eq!(a.bottom(), b.bottom());
     }
 }

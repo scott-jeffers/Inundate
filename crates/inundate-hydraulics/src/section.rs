@@ -27,8 +27,9 @@ fn rising_limit(section: &Section) -> f64 {
     }
 }
 
-/// Normal depth for flow `q` (m³/s) by bisection to `1e-13` of the full depth, over the range
-/// in which the Manning flow increases. Returns `0` for `q ≤ 0`, and the top of that range when
+/// Normal depth for flow `q` (m³/s), to `5e-14` of the depth itself (Brent's method in
+/// `u = ln h`, as for [`critical_depth`]), over the range in which the Manning flow increases.
+/// Flows too small to lift it above `1e-12` of the full depth return that depth. Returns `0` for `q ≤ 0`, and the top of that range when
 /// `q` exceeds the open-channel capacity. Returns the full depth for a flat or adverse slope,
 /// where no normal depth exists (the outfall is then held at the crown).
 #[must_use]
@@ -40,19 +41,23 @@ pub fn normal_depth(section: &Section, n: f64, slope: f64, q: f64) -> f64 {
     if slope <= 0.0 {
         return d;
     }
-    let (mut lo, mut hi) = (0.0, rising_limit(section));
-    if manning_flow(section, n, slope, hi) <= q {
+    let hi = rising_limit(section);
+    let f_hi = manning_flow(section, n, slope, hi);
+    if f_hi <= q {
         return hi;
     }
-    while hi - lo > 1e-13 * d {
-        let mid = 0.5 * (lo + hi);
-        if manning_flow(section, n, slope, mid) < q {
-            lo = mid
-        } else {
-            hi = mid
-        }
+    let lo = 1e-12 * d;
+    if manning_flow(section, n, slope, lo) >= q {
+        return lo;
     }
-    0.5 * (lo + hi)
+    // In `u = ln h` the log of the Manning flow is close to linear near the invert, as for
+    // critical depth, so Brent's interpolation needs far fewer evaluations than bisection.
+    let excess = |u: f64| {
+        let f = manning_flow(section, n, slope, u.exp());
+        (f.ln() - q.ln()).clamp(-1e300, 1e300)
+    };
+    let (u_lo, u_hi) = (lo.ln(), hi.ln());
+    brent_root(excess, u_lo, u_hi, excess(u_lo), f_hi.ln() - q.ln(), 5e-14).exp()
 }
 
 /// Critical depth for flow `q` (Froude number 1: `q² T = g A³`), to `5e-14` of the depth
@@ -318,6 +323,54 @@ mod tests {
             }
         }
         0.5 * (lo + hi)
+    }
+
+    /// Normal depth by Brent's method agrees with the bisection it replaced (to `1e-13` of the
+    /// full depth) over flows from 1e-7 to 30 m³/s in circles, trapezoids and shaped sections.
+    #[test]
+    fn normal_depth_agrees_with_bisection() {
+        let by_bisection = |section: &Section, n: f64, slope: f64, q: f64| {
+            let (mut lo, mut hi) = (0.0, rising_limit(section));
+            if manning_flow(section, n, slope, hi) <= q {
+                return hi;
+            }
+            while hi - lo > 1e-14 * section.depth() {
+                let mid = 0.5 * (lo + hi);
+                if manning_flow(section, n, slope, mid) < q {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            0.5 * (lo + hi)
+        };
+        let mut rng = inundate_testkit::Rng::new(43);
+        for _ in 0..3000 {
+            let section = match rng.index(3) {
+                0 => Section::circular(rng.range(0.1, 3.0)),
+                1 => Section::Trapezoid {
+                    bottom: rng.range(0.1, 5.0),
+                    left: rng.range(0.0, 3.0),
+                    right: rng.range(0.0, 3.0),
+                    depth: rng.range(0.2, 4.0),
+                    closed: rng.index(2) == 0,
+                },
+                _ => Section::Shaped(
+                    inundate_geom::Shape::parabolic(rng.range(0.3, 3.0), rng.range(0.5, 6.0))
+                        .expect("parabola"),
+                ),
+            };
+            let (n, slope) = (rng.range(0.01, 0.05), 10f64.powf(rng.range(-4.0, -1.0)));
+            let q = 10f64.powf(rng.range(-7.0, 1.5));
+            let (a, b) = (
+                normal_depth(&section, n, slope, q),
+                by_bisection(&section, n, slope, q),
+            );
+            assert!(
+                (a - b).abs() <= 1e-13 * section.depth(),
+                "{section:?}, n {n}, slope {slope}, q {q}: {a} against {b}"
+            );
+        }
     }
 
     /// Brent's method finds the root bisection found, to within bisection's own tolerance,

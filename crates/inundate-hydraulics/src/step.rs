@@ -1691,13 +1691,21 @@ pub fn step(
     // Culvert regimes carry from pass to pass: a culvert leaves inlet control at most once in
     // a step, not once in each pass (spec 6.1).
     let mut culverts = CulvertPasses::default();
+    // In a network without 2D faces the first pass takes its pressure areas at predicted
+    // levels rather than at time n (spec 4.2): the fixed point below then usually holds after
+    // one solve. On the coupled Exton run the prediction cost more re-solves than it saved, so a
+    // network with faces keeps the time-n levels.
+    let predicted = net
+        .faces
+        .is_empty()
+        .then(|| predicted_levels(net, &start, sources, dt, opts.theta));
     let (mut rep, mut used) = step_once(
         net,
         state,
         sources,
         dt,
         opts,
-        None,
+        predicted.as_deref(),
         None,
         &mut time_n,
         &mut culverts,
@@ -1741,6 +1749,53 @@ pub fn step(
     }
     settle_empty(&mut state.eta, &start.eta, &time_n.bed);
     Ok(rep)
+}
+
+/// The levels at which a step's first pass takes its conduits' pressure areas (spec 4.2):
+/// `θ η* + (1 − θ) η^n`, where `η*` is one explicit Euler step of each volume, its time-`n` net
+/// inflow (its source and the time-`n` flows of its links) over its plan area at time `n`. A
+/// volume with no plan area (dry) keeps its time-`n` level. Only a starting point for the
+/// fixed point on the pressure areas: the step is still solved until the areas agree with the
+/// levels found.
+fn predicted_levels(
+    net: &Network,
+    state: &State,
+    sources: &[f64],
+    dt: f64,
+    theta: f64,
+) -> Vec<f64> {
+    let nv = net.volumes.len();
+    let mut net_in: Vec<f64> = (0..nv)
+        .map(|i| sources.get(i).copied().unwrap_or(0.0))
+        .collect();
+    let ends = net
+        .conduits
+        .iter()
+        .map(|k| (k.from, k.to))
+        .chain(net.structures.iter().map(|s| (s.from, s.to)))
+        .chain(net.faces.iter().map(|f| (f.from, f.to)));
+    for ((from, to), &q) in ends.zip(&state.q) {
+        if let End::Volume(i) = from {
+            net_in[i] -= q;
+        }
+        if let End::Volume(i) = to {
+            net_in[i] += q;
+        }
+    }
+    net.volumes
+        .iter()
+        .zip(&state.eta)
+        .zip(&net_in)
+        .map(|((v, &e), &inflow)| {
+            let area = v.slope(e);
+            let next = if area > 0.0 {
+                e + dt * inflow / area
+            } else {
+                e
+            };
+            theta * next + (1.0 - theta) * e
+        })
+        .collect()
 }
 
 /// Sets each volume that the step emptied, from a level at or above its bed to one below it, to

@@ -128,7 +128,8 @@ pub enum StructureKind {
     Exchange {
         /// Rim (crest) level, m.
         crest: f64,
-        /// Weir coefficient `c_w P √(2g)`, m^(3/2)/s.
+        /// Weir coefficient `c_w P √(2g)`, m^(3/2)/s. `f64::INFINITY` leaves the orifice
+        /// alone (OpenSWMM 6's default `COUPLING_LAW ORIFICE`, spec 7).
         weir: f64,
         /// Orifice coefficient `c_o A √(2g)`, m^(5/2)/s.
         orifice: f64,

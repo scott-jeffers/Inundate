@@ -226,7 +226,9 @@ struct RawManhole {
     crest: f64,
     perimeter: f64,
     area: f64,
-    cw: f64,
+    /// Weir coefficient; absent or null for the orifice alone (spec 7).
+    #[serde(default)]
+    cw: Option<f64>,
     co: f64,
 }
 
@@ -494,7 +496,12 @@ pub fn parse_coupling_in(json: &str, base: &std::path::Path) -> Result<CoupledMo
             return bad(format!("manhole {} is not a network node", m.id));
         };
         let inside = m.x >= sf.x0 && m.x < sf.x1 && m.y >= sf.y0 && m.y < sf.y1;
-        if !(inside && m.perimeter > 0.0 && m.area > 0.0 && m.cw > 0.0 && m.co > 0.0) {
+        if !(inside
+            && m.perimeter > 0.0
+            && m.area > 0.0
+            && m.cw.is_none_or(|c| c > 0.0 && c.is_finite())
+            && m.co > 0.0)
+        {
             return bad(format!(
                 "manhole {}: need a point on the surface and positive perimeter, area, cw, co",
                 m.id
@@ -513,7 +520,8 @@ pub fn parse_coupling_in(json: &str, base: &std::path::Path) -> Result<CoupledMo
             to: End::Volume(nodes + cell),
             kind: StructureKind::Exchange {
                 crest: m.crest.max(cell_bed[cell]),
-                weir: m.cw * m.perimeter * root2g,
+                // Without a weir coefficient the orifice alone sets the flow (spec 7).
+                weir: m.cw.map_or(f64::INFINITY, |c| c * m.perimeter * root2g),
                 orifice: m.co * m.area * root2g,
             },
         };

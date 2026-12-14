@@ -1828,3 +1828,44 @@ fn full_culverts_stay_under_inlet_control_in_a_step() {
         }
     }
 }
+
+/// With no weir (an infinite weir coefficient, spec 7), the exchange is the orifice alone,
+/// `c_o A √(2g) (up − max(down, crest))^{1/2}`, free and submerged, with its slope as tangent,
+/// and nothing below the crest.
+#[test]
+fn an_exchange_without_a_weir_is_the_orifice_alone() {
+    let orifice = 0.65 * 1.0 * (2.0 * 9.806_65_f64).sqrt();
+    let st = |a: f64, b: f64| Structure {
+        from: End::Head(a),
+        to: End::Head(b),
+        kind: StructureKind::Exchange {
+            crest: 1.0,
+            weir: f64::INFINITY,
+            orifice,
+        },
+    };
+    assert!(st(0.0, 0.0).validate().is_ok());
+    for &(a, b) in &[(1.024, 0.0), (1.3, 0.5), (1.3, 1.1), (0.5, 1.2), (0.9, 0.5)] {
+        let (up, down) = (f64::max(a, b), f64::min(a, b));
+        let head = up - down.max(1.0);
+        let want = if head > 0.0 {
+            orifice * head.sqrt()
+        } else {
+            0.0
+        };
+        let (c, k) = st(a, b).linearize(a, b);
+        let q = c + k * (a - b);
+        assert!(
+            (q.abs() - want).abs() <= 1e-12 * want.max(1.0),
+            "{a} {b}: {q} vs {want}"
+        );
+        assert!(q * (a - b) >= 0.0, "{a} {b}: flows downhill");
+    }
+    // Free: the law of the upstream level, 0.44 m³/s at 2.4 cm (a weir of c_w 0.5 on a 1 m²
+    // circle's perimeter would pass 0.029 m³/s).
+    let free = st(1.024, 0.0).free_flow(1.024, true);
+    assert!((free - orifice * 0.024f64.sqrt()).abs() < 1e-12);
+    assert!((free - 0.446).abs() < 1e-3, "{free}");
+    assert_eq!(st(0.9, 0.0).free_flow(0.9, true), 0.0);
+    assert!(st(1.3, 0.0).free_slope(1.3, true).is_finite());
+}

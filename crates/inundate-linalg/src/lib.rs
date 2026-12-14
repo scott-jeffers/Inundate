@@ -412,6 +412,33 @@ fn cg_phase(
 /// and the iteration runs over the other rows only (spec 5.1). On a surface whose dry cells
 /// conduct nothing, most rows are such.
 pub fn pcg(a: &SymmetricCsr, b: &[f64], x: &mut [f64], opts: CgOptions) -> CgStats {
+    pcg_reusing(a, b, x, opts, &mut Multigrid::default())
+}
+
+/// A multigrid hierarchy kept from one solve for the next ([`solve_reusing`]): the
+/// preconditioner of a system whose matrix differs from the one it was built for. Any
+/// symmetric positive definite preconditioner leaves conjugate gradients converging to the
+/// same tolerance, so only the iteration count depends on how close the two matrices are
+/// (spec 5.1).
+#[derive(Debug, Default)]
+pub struct Multigrid {
+    amg: Option<amg::Amg>,
+    /// Hierarchies built so far.
+    pub builds: usize,
+    /// Solves that used a kept hierarchy.
+    pub reuses: usize,
+}
+
+/// [`pcg`], keeping its multigrid in `mg` for the next solve: a later solve whose coupled rows
+/// are the same goes straight to conjugate gradients preconditioned by it, without the Jacobi
+/// iterations or a new setup.
+pub fn pcg_reusing(
+    a: &SymmetricCsr,
+    b: &[f64],
+    x: &mut [f64],
+    opts: CgOptions,
+    mg: &mut Multigrid,
+) -> CgStats {
     let n = a.dim();
     assert!(b.len() == n && x.len() == n, "dimension mismatch");
     let (diag, active) = a.diagonal_and_coupled_rows();
@@ -453,6 +480,11 @@ pub fn pcg(a: &SymmetricCsr, b: &[f64], x: &mut [f64], opts: CgOptions) -> CgSta
         }
     };
     let large = active.len() >= AMG_MIN_ROWS;
+    let kept = large
+        && mg
+            .amg
+            .as_ref()
+            .is_some_and(|m| m.active() == active.as_slice());
     let first = if large {
         JACOBI_FIRST.min(opts.max_iter)
     } else {
@@ -468,8 +500,15 @@ pub fn pcg(a: &SymmetricCsr, b: &[f64], x: &mut [f64], opts: CgOptions) -> CgSta
         target,
         first,
     );
-    let m = (large && it < opts.max_iter && dot_active(&r, &r).sqrt() > target)
-        .then(|| amg::Amg::new(a, &active));
+    let m = (large && it < opts.max_iter && dot_active(&r, &r).sqrt() > target).then(|| {
+        if kept {
+            mg.reuses += 1;
+            mg.amg.take()
+        } else {
+            mg.builds += 1;
+            amg::Amg::new(a, &active)
+        }
+    });
     if let Some(None) = m {
         // Semidefinite: no multigrid; Jacobi goes on to the limit.
         it += cg_phase(
@@ -484,6 +523,7 @@ pub fn pcg(a: &SymmetricCsr, b: &[f64], x: &mut [f64], opts: CgOptions) -> CgSta
         );
     }
     if let Some(Some(m)) = m {
+        let m = mg.amg.insert(m);
         let (mut rk, mut zk) = (vec![0.0; active.len()], vec![0.0; active.len()]);
         let multigrid = |r: &[f64], z: &mut [f64]| {
             for (k, &i) in active.iter().enumerate() {
@@ -524,6 +564,17 @@ pub fn pcg(a: &SymmetricCsr, b: &[f64], x: &mut [f64], opts: CgOptions) -> CgSta
 /// the coupled rows form a sparse network, else, or if the direct solve fails its residual
 /// test, by [`pcg`] from where it stands. A direct solve reports no iterations.
 pub fn solve(a: &SymmetricCsr, b: &[f64], x: &mut [f64], opts: CgOptions) -> CgStats {
+    solve_reusing(a, b, x, opts, &mut Multigrid::default())
+}
+
+/// [`solve`], with [`pcg_reusing`]'s multigrid kept in `mg`.
+pub fn solve_reusing(
+    a: &SymmetricCsr,
+    b: &[f64],
+    x: &mut [f64],
+    opts: CgOptions,
+    mg: &mut Multigrid,
+) -> CgStats {
     let n = a.dim();
     assert!(b.len() == n && x.len() == n, "dimension mismatch");
     let direct = SOLVE_SCRATCH.with(|s| {
@@ -568,7 +619,7 @@ pub fn solve(a: &SymmetricCsr, b: &[f64], x: &mut [f64], opts: CgOptions) -> CgS
             residual,
             converged: true,
         },
-        None => pcg(a, b, x, opts),
+        None => pcg_reusing(a, b, x, opts, mg),
     }
 }
 

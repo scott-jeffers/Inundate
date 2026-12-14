@@ -712,3 +712,71 @@ fn still_volumes_leave_the_solve_bit_for_bit() {
         );
     }
 }
+
+/// A re-solve of a large system, warm-started from the last solve's levels with only a few
+/// volumes' data changed, takes local steps (spec 5.2.1, step 2a): only the volumes still away
+/// from the solution, and their neighbours, move. It must reach the solution the nested
+/// iteration reaches, within the tolerance, with at most one whole-system step.
+#[test]
+fn local_steps_reach_the_nested_solution_on_a_large_system() {
+    let mut rng = Rng::new(57);
+    let (nx, ny) = (80, 60);
+    let n = nx * ny;
+    assert!(n >= inundate_hydraulics::newton::LOCAL_MIN_ROWS);
+    // A wet grid of cells, a few manholes and pipes among them, with strong and weak links.
+    let mut v: Vec<VolumeFn> = (0..n).map(|_| cell(&mut rng)).collect();
+    for _ in 0..40 {
+        let k = rng.index(n);
+        v[k] = if rng.index(2) == 0 {
+            manhole(&mut rng)
+        } else {
+            pipe(&mut rng)
+        };
+    }
+    let mut e = Vec::new();
+    for j in 0..ny {
+        for i in 0..nx {
+            let k = j * nx + i;
+            if i + 1 < nx {
+                e.push(Edge {
+                    a: k,
+                    b: k + 1,
+                    w: 10f64.powf(rng.range(-1.0, 2.0)),
+                });
+            }
+            if j + 1 < ny {
+                e.push(Edge {
+                    a: k,
+                    b: k + nx,
+                    w: 10f64.powf(rng.range(-1.0, 2.0)),
+                });
+            }
+        }
+    }
+    let truth: Vec<f64> = v.iter().map(|f| f.bottom() + rng.range(0.1, 2.0)).collect();
+    let mut b = rhs_for(&v, &e, &truth);
+    // The last solve's levels, then new data at a few volumes, as a re-solve sees after a
+    // structure changes its law.
+    let start = truth.clone();
+    for _ in 0..12 {
+        let k = rng.index(n);
+        b[k] += rng.range(-5.0, 20.0);
+    }
+    let mut a = start.clone();
+    let sa = solve(&v, &e, &[], &b, &mut a, &NewtonOptions::default()).expect("local steps");
+    let nested = NewtonOptions {
+        plain_newton_steps: 0,
+        ..NewtonOptions::default()
+    };
+    let mut c = start;
+    solve(&v, &e, &[], &b, &mut c, &nested).expect("nested iteration");
+    assert!(residual(&v, &e, &b, &a) <= allowed(&b), "{sa:?}");
+    assert_eq!(sa.outer, 1, "the plain phase converged: {sa:?}");
+    for (i, f) in v.iter().enumerate() {
+        let (da, dc) = ((a[i] - f.bottom()).max(0.0), (c[i] - f.bottom()).max(0.0));
+        assert!((da - dc).abs() <= 1e-8, "volume {i}: {da} against {dc}");
+    }
+    // Local steps, with at most one whole-system step where a local one stalled.
+    assert!(sa.local_linear_solves >= 1, "{sa:?}");
+    assert!(sa.local_linear_solves + 1 >= sa.linear_solves, "{sa:?}");
+}

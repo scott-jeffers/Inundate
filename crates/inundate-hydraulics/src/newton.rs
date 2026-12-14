@@ -5,7 +5,7 @@
 //! one written out in spec Section 5.2.1.
 
 use inundate_geom::VolumeFn;
-use inundate_linalg::{CgOptions, CsrBuilder, solve as linear_solve};
+use inundate_linalg::{CgOptions, CsrBuilder, Multigrid, solve_reusing};
 use std::cell::RefCell;
 
 thread_local! {
@@ -115,6 +115,9 @@ pub struct NewtonStats {
     pub plain_linear_solves: usize,
     /// Of the conjugate-gradient iterations, those of the plain-Newton phase.
     pub plain_cg_iterations: usize,
+    /// Of the plain-Newton linear solves, the local ones: on the rows still away from the
+    /// solution and their neighbours only (step 2a).
+    pub local_linear_solves: usize,
     /// Linear solves whose conjugate gradient stopped short of its tolerance (at its
     /// iteration limit), whether or not Newton then accepted the step.
     pub unconverged_linear_solves: usize,
@@ -167,6 +170,120 @@ const WARM_MAX_INNER: usize = 20;
 /// Plain Newton steps tried from a warm start before the nested iteration (spec 5.2.1, step
 /// 2a). On the Bellinge fast-loop snapshots a plain phase that converged took at most 7.
 pub const PLAIN_NEWTON_STEPS: usize = 8;
+
+/// Plain Newton moves only the rows still away from the solution, and their neighbours, in
+/// systems of at least this many volumes (spec 5.2.1, step 2a). Smaller systems, every 1D
+/// network tested among them, take whole-system steps as before.
+pub const LOCAL_MIN_ROWS: usize = 4096;
+/// A row is still away from the solution while its residual ratio exceeds this.
+const LOCAL_RATIO: f64 = 1e-3;
+/// Rings of neighbours added around those rows.
+const LOCAL_RINGS: usize = 1;
+/// Local steps only while the rows they move are at most this share of the system.
+const LOCAL_MAX_SHARE: f64 = 0.25;
+/// Steps of either kind allowed, as a multiple of the whole-system steps allowed.
+const LOCAL_STEPS_FACTOR: usize = 4;
+
+/// Each volume's conducting links and anchors, as positions in the edge and anchor lists, in
+/// list order (spec 5.2.1, step 2a).
+struct Incidence {
+    start: Vec<usize>,
+    edges: Vec<usize>,
+    anchor_start: Vec<usize>,
+    anchors: Vec<usize>,
+}
+
+impl Incidence {
+    fn new(n: usize, live: &[&Edge], anchors: &[(usize, f64, f64)]) -> Self {
+        let mut count = vec![0usize; n + 1];
+        for e in live {
+            count[e.a + 1] += 1;
+            if e.b != e.a {
+                count[e.b + 1] += 1;
+            }
+        }
+        for i in 0..n {
+            count[i + 1] += count[i];
+        }
+        let start = count.clone();
+        let mut fill = count;
+        let mut edges = vec![0; start[n]];
+        for (k, e) in live.iter().enumerate() {
+            edges[fill[e.a]] = k;
+            fill[e.a] += 1;
+            if e.b != e.a {
+                edges[fill[e.b]] = k;
+                fill[e.b] += 1;
+            }
+        }
+        let mut acount = vec![0usize; n + 1];
+        for &(i, _, _) in anchors {
+            acount[i + 1] += 1;
+        }
+        for i in 0..n {
+            acount[i + 1] += acount[i];
+        }
+        let anchor_start = acount.clone();
+        let mut afill = acount;
+        let mut list = vec![0; anchor_start[n]];
+        for (k, &(i, _, _)) in anchors.iter().enumerate() {
+            list[afill[i]] = k;
+            afill[i] += 1;
+        }
+        Self {
+            start,
+            edges,
+            anchor_start,
+            anchors: list,
+        }
+    }
+
+    /// The volumes joined to `i` by a conducting link.
+    fn neighbours<'a>(&'a self, i: usize, live: &'a [&Edge]) -> impl Iterator<Item = usize> + 'a {
+        self.edges[self.start[i]..self.start[i + 1]]
+            .iter()
+            .map(move |&k| if live[k].a == i { live[k].b } else { live[k].a })
+    }
+
+    /// Row `i` of the whole-system flux pass (`f`, `mag`), alone: the same terms in the same
+    /// order, so bit for bit the same values.
+    #[allow(clippy::too_many_arguments)]
+    fn flux_row(
+        &self,
+        i: usize,
+        x: &[f64],
+        live: &[&Edge],
+        anchors: &[(usize, f64, f64)],
+        datum: f64,
+        f: &mut [f64],
+        mag: &mut [f64],
+    ) {
+        let (mut fi, mut mi) = (0.0, 0.0);
+        for &k in &self.edges[self.start[i]..self.start[i + 1]] {
+            let e = live[k];
+            let v = e.w * (x[e.a] - x[e.b]);
+            if e.a == i {
+                fi += v;
+            }
+            if e.b == i {
+                fi -= v;
+            }
+            let m = v.abs() + 1e-2 * e.w * (x[e.a].abs() + x[e.b].abs());
+            mi += m;
+            if e.a == e.b {
+                mi += m;
+            }
+        }
+        for &k in &self.anchors[self.anchor_start[i]..self.anchor_start[i + 1]] {
+            let (_, w, head) = anchors[k];
+            let v = w * (x[i] - (head - datum));
+            fi += v;
+            mi += v.abs() + 1e-2 * w * (x[i].abs() + (head - datum).abs());
+        }
+        f[i] = fi;
+        mag[i] = mi;
+    }
+}
 
 /// How far above its bed each volume's inner iteration starts, m.
 const START_ABOVE_BED: f64 = 1e-6;
@@ -533,6 +650,7 @@ fn solve_known_beds<V: std::borrow::Borrow<VolumeFn>>(
                     cg_iterations: t.cg_iterations + st.cg_iterations,
                     plain_linear_solves: t.plain_linear_solves + st.plain_linear_solves,
                     plain_cg_iterations: t.plain_cg_iterations + st.plain_cg_iterations,
+                    local_linear_solves: t.local_linear_solves + st.local_linear_solves,
                     unconverged_linear_solves: t.unconverged_linear_solves
                         + st.unconverged_linear_solves,
                 },
@@ -662,6 +780,7 @@ fn solve_known_beds<V: std::borrow::Borrow<VolumeFn>>(
         cg_iterations: 0,
         plain_linear_solves: 0,
         plain_cg_iterations: 0,
+        local_linear_solves: 0,
         unconverged_linear_solves: 0,
     };
     // Each linear solve's matrix is T plus a diagonal: one copy of T, its diagonal reset in
@@ -677,6 +796,9 @@ fn solve_known_beds<V: std::borrow::Borrow<VolumeFn>>(
     let mut d = vec![0.0; n];
     let mut rhs = vec![0.0; n];
     let mut delta = vec![0.0; n];
+    // One multigrid for every linear solve of this solve: the matrix keeps T and changes only
+    // its diagonal from one to the next (spec 5.1).
+    let mut mg = Multigrid::default();
 
     // Step 2a: from a warm start, plain Newton on V itself, which converges quadratically from
     // a good start. It has no monotonicity guarantee (a kink can make it cycle), so it stops as
@@ -695,11 +817,12 @@ fn solve_known_beds<V: std::borrow::Borrow<VolumeFn>>(
                 }
             })
             .collect();
-        let mut best = f64::INFINITY;
-        let mut steps = 0;
-        loop {
-            flux(&x, &mut f, &mut mag);
-            for i in 0..n {
+        // Local steps (spec 5.2.1, step 2a): in a large system, each volume's conducting links
+        // and anchors in the order the whole-system flux takes them, so that one volume's flux
+        // can be recomputed alone, bit for bit as the whole-system pass gives it.
+        let local = (n >= LOCAL_MIN_ROWS).then(|| Incidence::new(n, &live, anchors));
+        let row =
+            |i: usize, x: &[f64], f: &[f64], mag: &[f64], r: &mut [f64], ratio: &mut [f64]| {
                 if connected[i] {
                     let (v, pv, qv) = vpq(i, x[i]);
                     r[i] = v + f[i] - b[i];
@@ -709,6 +832,32 @@ fn solve_known_beds<V: std::borrow::Borrow<VolumeFn>>(
                 } else {
                     r[i] = 0.0;
                     ratio[i] = 0.0;
+                }
+            };
+        let mut best = f64::INFINITY;
+        let mut steps = 0;
+        let mut whole_steps = 0;
+        // Rows whose level or a neighbour's moved in the last step; `None`: every row.
+        let mut dirty: Option<Vec<usize>> = None;
+        // The last step was local; a local step that fails to lower the largest residual ratio
+        // is followed by a whole-system step rather than ending the phase.
+        let mut was_local = false;
+        let mut force_whole = false;
+        let mut mark = vec![false; if local.is_some() { n } else { 0 }];
+        let mut sub_index = vec![usize::MAX; if local.is_some() { n } else { 0 }];
+        loop {
+            match (&dirty, &local) {
+                (Some(rows), Some(inc)) => {
+                    for &i in rows {
+                        inc.flux_row(i, &x, &live, anchors, datum, &mut f, &mut mag);
+                        row(i, &x, &f, &mag, &mut r, &mut ratio);
+                    }
+                }
+                _ => {
+                    flux(&x, &mut f, &mut mag);
+                    for i in 0..n {
+                        row(i, &x, &f, &mag, &mut r, &mut ratio);
+                    }
                 }
             }
             let worst = max_abs(&ratio);
@@ -720,41 +869,154 @@ fn solve_known_beds<V: std::borrow::Borrow<VolumeFn>>(
                 restore(eta, &x, datum);
                 return Ok(stats);
             }
-            if worst.is_nan() || worst >= best || steps == opts.plain_newton_steps {
+            if worst.is_nan()
+                || whole_steps == opts.plain_newton_steps
+                || steps == LOCAL_STEPS_FACTOR * opts.plain_newton_steps
+            {
                 break;
             }
-            best = worst;
+            if worst >= best {
+                if !was_local {
+                    break;
+                }
+                force_whole = true;
+            } else {
+                best = worst;
+            }
             // V's right derivative, as in the inner iteration's slope at a kink, except at a
             // volume at or below its bed that holds too little for its outflow (`r > 0`): the
             // step lowers it, and below the bed `V` is flat, so its slope there is the left
             // one, zero. The plan area held such a step to a fraction of the way down, and a
             // whole linear solve was spent on it (spec 5.2.1, step 2a). Only where the volume's
             // links give its row a diagonal of their own, so that the row is not zero.
-            for (i, di) in d.iter_mut().enumerate() {
-                *di = if !connected[i] {
+            let slope = |i: usize| -> f64 {
+                if !connected[i] {
                     1.0 // decoupled identity row; its residual is zero
                 } else if r[i] > 0.0 && x[i] <= bottom(i) && t_diag[i] > 0.0 {
                     0.0
                 } else {
                     let y = x[i] + SLOPE_PROBE * (1.0 + x[i].abs());
                     (p_slope(i, y) - q_slope(i, y)).max(0.0)
-                };
-            }
-            m.set_diagonal(&t, &diag_pos, &d);
-            for (h, v) in rhs.iter_mut().zip(&r) {
-                *h = -v;
-            }
-            delta.fill(0.0);
-            let cg = linear_solve(&m, &rhs, &mut delta, opts.cg);
+                }
+            };
+            // The rows still away from the solution and their neighbours, when few: only they
+            // move, the others held at their levels (spec 5.2.1, step 2a).
+            let active: Option<Vec<usize>> = if force_whole {
+                None
+            } else {
+                local.as_ref().and_then(|inc| {
+                    let mut act: Vec<usize> = (0..n)
+                        .filter(|&i| connected[i] && ratio[i] > LOCAL_RATIO)
+                        .collect();
+                    for &i in &act {
+                        mark[i] = true;
+                    }
+                    let mut from = 0;
+                    for _ in 0..LOCAL_RINGS {
+                        let to = act.len();
+                        for k in from..to {
+                            for j in inc.neighbours(act[k], &live) {
+                                if connected[j] && !mark[j] {
+                                    mark[j] = true;
+                                    act.push(j);
+                                }
+                            }
+                        }
+                        from = to;
+                    }
+                    for &i in &act {
+                        mark[i] = false;
+                    }
+                    (act.len() as f64 <= LOCAL_MAX_SHARE * n as f64).then_some(act)
+                })
+            };
+            force_whole = false;
+            let (cg, bad) = if let Some(mut act) = active {
+                // The principal submatrix on the active rows; the others' corrections are 0.
+                act.sort_unstable();
+                for (k, &i) in act.iter().enumerate() {
+                    sub_index[i] = k;
+                }
+                let mut entries = Vec::with_capacity(act.len() * 5);
+                for (k, &i) in act.iter().enumerate() {
+                    let mut diag = false;
+                    for (j, aij) in t.row(i) {
+                        let kj = sub_index[j];
+                        if kj == usize::MAX || kj > k {
+                            continue;
+                        }
+                        if j == i {
+                            diag = true;
+                            entries.push((k, k, aij + slope(i)));
+                        } else {
+                            entries.push((k, kj, aij));
+                        }
+                    }
+                    if !diag {
+                        entries.push((k, k, slope(i)));
+                    }
+                }
+                let sub = inundate_linalg::SymmetricCsr::from_entries(act.len(), &entries);
+                let sub_rhs: Vec<f64> = act.iter().map(|&i| -r[i]).collect();
+                let mut sub_delta = vec![0.0; act.len()];
+                let cg = inundate_linalg::solve(&sub, &sub_rhs, &mut sub_delta, opts.cg);
+                let bad =
+                    !cg.residual.is_finite() || cg.residual > 0.5 * inundate_linalg::norm(&sub_rhs);
+                delta.fill(0.0);
+                for (k, &i) in act.iter().enumerate() {
+                    delta[i] = sub_delta[k];
+                    sub_index[i] = usize::MAX;
+                }
+                // The rows whose flux the step changes: the active ones and their neighbours.
+                let inc = local.as_ref().expect("local steps");
+                let mut rows = act.clone();
+                for &i in &act {
+                    mark[i] = true;
+                }
+                for &i in &act {
+                    for j in inc.neighbours(i, &live) {
+                        if !mark[j] {
+                            mark[j] = true;
+                            rows.push(j);
+                        }
+                    }
+                }
+                for &i in &rows {
+                    mark[i] = false;
+                }
+                dirty = Some(rows);
+                was_local = true;
+                stats.local_linear_solves += 1;
+                (cg, bad)
+            } else {
+                for (i, di) in d.iter_mut().enumerate() {
+                    *di = slope(i);
+                }
+                m.set_diagonal(&t, &diag_pos, &d);
+                for (h, v) in rhs.iter_mut().zip(&r) {
+                    *h = -v;
+                }
+                delta.fill(0.0);
+                let cg = solve_reusing(&m, &rhs, &mut delta, opts.cg, &mut mg);
+                let bad =
+                    !cg.residual.is_finite() || cg.residual > 0.5 * inundate_linalg::norm(&rhs);
+                dirty = None;
+                was_local = false;
+                whole_steps += 1;
+                (cg, bad)
+            };
             stats.linear_solves += 1;
             stats.cg_iterations += cg.iterations;
             stats.plain_linear_solves += 1;
             stats.plain_cg_iterations += cg.iterations;
             stats.unconverged_linear_solves += usize::from(!cg.converged);
-            if !cg.residual.is_finite() || cg.residual > 0.5 * inundate_linalg::norm(&rhs) {
+            if bad {
                 break;
             }
             for i in 0..n {
+                if delta[i] == 0.0 {
+                    continue;
+                }
                 let from = x[i];
                 x[i] += delta[i];
                 // A step that would carry a dry volume above its bed stops at the bed. Below
@@ -860,7 +1122,7 @@ fn solve_known_beds<V: std::borrow::Borrow<VolumeFn>>(
                 *h = -v;
             }
             delta.fill(0.0);
-            let cg = linear_solve(&m, &rhs, &mut delta, opts.cg);
+            let cg = solve_reusing(&m, &rhs, &mut delta, opts.cg, &mut mg);
             stats.linear_solves += 1;
             stats.cg_iterations += cg.iterations;
             stats.unconverged_linear_solves += usize::from(!cg.converged);

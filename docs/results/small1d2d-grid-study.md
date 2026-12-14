@@ -1,10 +1,10 @@
 # Grid convergence on the small 1D/2D model: the manhole exchange law (2026-12-14)
 
-**Spreading each manhole's exchange over the cells under its opening (option `inlet_footprint`, spec 7) makes the result grid-stable on plane_h5 from 10.5 m cells down to 1.3 m cells, with either law (the 0.64 m footprint run is still to be added). With the orifice alone, M4 and M5 peak at 2.02 to 2.09 m and 1.87 to 2.04 m; With the lesser of a weir (`cw` 0.5) and the orifice, they peak at 1.01 to 1.21 m and 1.10 to 1.23 m. Without the option, a manhole exchanges with the one cell that holds its point, and the capture falls once the cells shrink to the opening's size: with the orifice alone M4 falls to 1.38 m on 1.3 m cells and 0.44 m on 0.64 m cells, and with the weir as well to 0.52 m on 1.3 m cells.**
+**Spreading each manhole's exchange over the cells under its opening (option `inlet_footprint`, spec 7) removes the collapse of single-cell exchange on fine grids, but the orifice alone is not yet grid-converged at 0.64 m cells. With the orifice alone and the footprint, M4 and M5 peak at 2.02 to 2.09 m and 1.87 to 2.04 m on cells of 10.5 to 1.3 m, then at 1.61 and 1.58 m on 0.64 m cells; their intakes fall by about a fifth from 1.3 m to 0.64 m cells (403 to 330 m³ and 388 to 351 m³). Without the footprint they fall to 0.44 and 0.58 m, and the intakes to a tenth (36 and 45 m³). With the lesser of a weir (`cw` 0.5) and the orifice, and the footprint, they peak at 1.01 to 1.21 m and 1.10 to 1.23 m from 10.5 m to 1.3 m cells (not run at 0.64 m). Without the footprint they fall to 0.52 and 0.83 m on 1.3 m cells.**
 
 **Why.** With one cell, a cell smaller than the inlet's opening (1 m² here, a disc of radius 0.56 m) is a point sink: its water is drawn down and refills only across its own faces. Spread over the cells under the disc, the opening draws from all of them, as the real grate does. On cells larger than the disc the option changes nothing unless the disc crosses a cell edge: M3 sits on a cell edge on every grid here, and all five manholes do on the 1.3 m grid.
 
-**Corrections.** The first version of this note (PR 143) took the 1.3 m orifice run as the converged answer. The second (PR 146) said single-cell exchange has no fine-grid limit. Both describe the single-cell law only; the footprint runs below are the grid study of the spread law. On the 1.3 m grid every manhole lies on a cell edge, so part of the single-cell drop there came from drawing on one side of the opening only.
+**Corrections.** The first version of this note (PR 143) took the 1.3 m orifice run as the converged answer. The second (PR 146) said single-cell exchange has no fine-grid limit. Both describe the single-cell law only; the footprint runs below are the grid study of the spread law. The first version with them (PR 148) went to 1.3 m cells and said the capture settles; the 0.64 m footprint run shows a further fall. On the 1.3 m grid every manhole lies on a cell edge, so part of the single-cell drop there came from drawing on one side of the opening only.
 
 ## Runs
 
@@ -30,6 +30,7 @@
 | footprint, orifice | 5.1 m | 2.118 | 2.088 | 2.105 | 2.082 | 2.037 | 1.045 |
 | footprint, orifice | 2.6 m | 2.115 | 2.090 | 2.109 | 2.032 | 1.917 | 1.017 |
 | footprint, orifice | 1.3 m | 2.120 | 2.098 | 2.111 | 2.018 | 1.871 | 1.005 |
+| footprint, orifice | 0.64 m | 2.124 | 2.098 | 2.098 | 1.613 | 1.581 | 0.930 |
 | footprint, weir and orifice | 10.5 m | 2.147 | 2.068 | 2.040 | 1.074 | 1.100 | 0.796 |
 | footprint, weir and orifice | 5.1 m | 2.130 | 2.087 | 2.077 | 1.206 | 1.225 | 0.831 |
 | footprint, weir and orifice | 2.6 m | 2.111 | 2.089 | 2.092 | 1.121 | 1.194 | 0.820 |
@@ -56,6 +57,7 @@ Inundate's peaks are from its one-minute output. OpenSWMM's report-file peaks (`
 | footprint, orifice | 5.1 m | −186 | 49 | 101 | 473 | 474 |
 | footprint, orifice | 2.6 m | −187 | 50 | 135 | 415 | 400 |
 | footprint, orifice | 1.3 m | −188 | 54 | 132 | 403 | 388 |
+| footprint, orifice | 0.64 m | −187 | 57 | 166 | 330 | 351 |
 | footprint, weir and orifice | 10.5 m | −169 | 40 | 119 | 230 | 166 |
 | footprint, weir and orifice | 5.1 m | −182 | 42 | 167 | 267 | 238 |
 | footprint, weir and orifice | 2.6 m | −185 | 42 | 192 | 244 | 261 |
@@ -79,13 +81,14 @@ Inundate's peaks are from its one-minute output. OpenSWMM's report-file peaks (`
 | footprint, orifice | 10.5 m | 0.081 | 0.095 | 0.117 | 0.263 | 0.175 | 0.049 |
 | footprint, orifice | 5.1 m | 0.104 | 0.126 | 0.145 | 0.268 | 0.207 | 0.058 |
 | footprint, orifice | 2.6 m | 0.062 | 0.068 | 0.076 | 0.053 | 0.048 | 0.013 |
+| footprint, orifice | 0.64 m | 0.026 | 0.027 | 0.035 | 0.184 | 0.120 | 0.034 |
 | footprint, weir and orifice | 10.5 m | 0.176 | 0.203 | 0.223 | 0.069 | 0.091 | 0.054 |
 | footprint, weir and orifice | 5.1 m | 0.016 | 0.021 | 0.038 | 0.086 | 0.045 | 0.017 |
 | footprint, weir and orifice | 2.6 m | 0.022 | 0.025 | 0.044 | 0.062 | 0.036 | 0.012 |
 
 ## Reading
 
-- **With the footprint, both laws settle as the cells shrink.** From 2.6 m to 1.3 m cells, M4 and M5 move by less than 0.06 m RMS with either law, and their intakes by less than 20 m³ of about 400 (orifice) and 250 (weir and orifice). Single-cell exchange lost a third of M4's intake over the same step.
+- **The footprint removes the collapse, but the orifice alone still drifts.** From 2.6 m to 1.3 m cells, M4 and M5 move by about 0.05 m RMS with either law. From 1.3 m to 0.64 m, with the orifice alone, they move by 0.18 and 0.12 m RMS and their intakes fall by about a fifth; single-cell exchange lost nine tenths over the same step. Why it still falls is not established. One reading, not tested: the orifice alone sees the depth in the cells over the opening, and finer cells resolve the drawdown there, so the head it sees falls. The weir and orifice was not run at 0.64 m (about 2.5 h on one thread).
 - **The orifice alone still over-captures on coarse cells,** by its nature: it draws from a cell many metres wide as if all that water stood over the inlet. The footprint cannot change that, since on cells wider than the opening it is the single cell. The weir and orifice holds within 0.1 m RMS at M4 and M5 from 10.5 m to 1.3 m cells.
 - **The two laws differ** by 0.75 to 1.0 m at M4 and M5 on 1.3 m cells. Which is right is a question about the inlet, not the grid: it needs a measured or resolved inlet, not a finer mesh.
 - **For OpenSWMM,** the flat-pond probe (`openswmm-exchange-probe.md`) stands as a reading of its outputs: its intake stays well below its own orifice. Its plane_h5 peaks at M4 and M5 at one-minute reports (1.20 and 1.35 m) are closer to Inundate's weir runs than to its orifice runs.
@@ -97,4 +100,4 @@ These are one-thread wall times, while other work shared the container, so they 
 
 - orifice: 0.9, 6.1, 67, 541 and 6,019 s for 10.5, 5.1, 2.6, 1.3 and 0.64 m cells (the last on 4 threads);
 - weir and orifice: 2.6, 9.3, 53 and 467 s for 10.5, 5.1, 2.6 and 1.3 m cells;
-- footprint, weir and orifice, 1.3 m: 433 s.
+- footprint, weir and orifice, 1.3 m: 433 s; footprint, orifice, 0.64 m: 8,521 s (after PR 147).

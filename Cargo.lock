@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "inundate-cli"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "inundate-hydraulics",
  "inundate-io",
@@ -12,14 +12,14 @@ dependencies = [
 
 [[package]]
 name = "inundate-geom"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "inundate-testkit",
 ]
 
 [[package]]
 name = "inundate-hydraulics"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "inundate-geom",
  "inundate-linalg",
@@ -28,11 +28,11 @@ dependencies = [
 
 [[package]]
 name = "inundate-hydrology"
-version = "0.0.1"
+version = "0.1.0"
 
 [[package]]
 name = "inundate-io"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "inundate-geom",
  "inundate-hydraulics",
@@ -44,14 +44,14 @@ dependencies = [
 
 [[package]]
 name = "inundate-linalg"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "inundate-testkit",
 ]
 
 [[package]]
 name = "inundate-mesh"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "inundate-geom",
  "inundate-hydraulics",
@@ -60,7 +60,7 @@ dependencies = [
 
 [[package]]
 name = "inundate-testkit"
-version = "0.0.1"
+version = "0.1.0"
 
 [[package]]
 name = "itoa"

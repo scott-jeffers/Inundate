@@ -926,8 +926,9 @@ pub struct CoupledSummary {
     pub outflow: f64,
     /// Solver work over all steps.
     pub work: SolverWork,
-    /// The explicit surface's base steps and face updates (spec 4.5), if it ran.
-    pub surface_work: (usize, usize),
+    /// The explicit surface's base steps, face updates and planned cycles (spec 4.5), if it
+    /// ran.
+    pub surface_work: (usize, usize, usize),
 }
 
 impl CoupledModel {
@@ -1132,7 +1133,7 @@ pub fn simulate_coupled_span(
         inflow: 0.0,
         outflow: 0.0,
         work: SolverWork::default(),
-        surface_work: (0, 0),
+        surface_work: (0, 0, 0),
     };
     let opts = &StepOptions { g: cm.g, ..*opts };
     let mut split = match cm.explicit_surface {
@@ -1209,6 +1210,7 @@ pub fn simulate_coupled_span(
                 .map(|(r, e)| {
                     sum.surface_work.0 += e.base_steps;
                     sum.surface_work.1 += e.face_updates;
+                    sum.surface_work.2 += e.plans;
                     r
                 }),
             None => step(&cm.model.net, state, &sources, dt, opts).map_err(|e| e.to_string()),
@@ -1468,7 +1470,10 @@ impl Split {
             .copied()
             .chain(self.cells.iter().map(|_| 0.0))
             .collect();
-        let mut r = step(&self.sub, &mut s, &sub_sources, dt, opts).map_err(|e| e.to_string())?;
+        // The network step is small (the network and its islands): threads only cost it.
+        let mut one = *opts;
+        one.newton.threads = 1;
+        let mut r = step(&self.sub, &mut s, &sub_sources, dt, &one).map_err(|e| e.to_string())?;
         state.eta[..self.nodes].copy_from_slice(&s.eta[..self.nodes]);
         for (k, &i) in self.cells.iter().enumerate() {
             state.eta[i] = s.eta[self.nodes + k];
@@ -1484,10 +1489,7 @@ impl Split {
             &sources[self.nodes..],
             dt,
             opts.g,
-            &ExplicitOptions {
-                threads: opts.newton.threads,
-                ..self.opts
-            },
+            &self.opts,
         );
         r.boundary_inflow += e.boundary_inflow - e.boundary_outflow;
         r.boundary_outflow += e.boundary_outflow;

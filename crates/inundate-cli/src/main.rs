@@ -351,8 +351,8 @@ surface {:.6})",
     );
     if a.explicit_surface {
         eprintln!(
-            "inundate explicit surface: {} base steps, {} face updates",
-            sum.surface_work.0, sum.surface_work.1
+            "inundate explicit surface: {} base steps, {} face updates, {} planned cycles",
+            sum.surface_work.0, sum.surface_work.1, sum.surface_work.2
         );
     }
     let w = sum.work;

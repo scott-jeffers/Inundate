@@ -50,6 +50,7 @@ fn pcg_matches_cholesky() {
                 atol: 0.0,
                 max_iter: 20 * n,
                 direct_rows: 0,
+                threads: 1,
             },
         );
         let err: Vec<f64> = x.iter().zip(&exact).map(|(x, y)| x - y).collect();

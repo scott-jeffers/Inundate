@@ -8,7 +8,11 @@
 #![forbid(unsafe_code)]
 
 pub mod amg;
+pub mod blocked;
 pub mod ldl;
+pub mod pool;
+
+pub use blocked::{DOT_BLOCK, PARALLEL_CG_ROWS};
 
 /// Coupled rows from which [`pcg`] preconditions by smoothed-aggregation multigrid instead of
 /// Jacobi (spec 5.1).
@@ -269,6 +273,12 @@ impl SymmetricCsr {
         }
     }
 
+    /// Stored entries of row `i`.
+    #[must_use]
+    pub fn row_len(&self, i: usize) -> usize {
+        self.row_ptr[i + 1] - self.row_ptr[i]
+    }
+
     /// The entries of row `i` as `(column, value)` pairs.
     pub fn row(&self, i: usize) -> impl Iterator<Item = (usize, f64)> + '_ {
         (self.row_ptr[i]..self.row_ptr[i + 1]).map(move |k| (self.col[k], self.val[k]))
@@ -349,6 +359,9 @@ pub struct CgOptions {
     /// In [`solve`], systems of at most this many coupled rows go to the direct solver
     /// whatever their density (spec 5.1); `0`: only sparse networks do.
     pub direct_rows: usize,
+    /// Threads a system of at least [`PARALLEL_CG_ROWS`] coupled rows may share its
+    /// iteration among. The result does not depend on it (spec 5.3).
+    pub threads: usize,
 }
 
 impl Default for CgOptions {
@@ -358,6 +371,7 @@ impl Default for CgOptions {
             atol: 0.0,
             max_iter: 10_000,
             direct_rows: 0,
+            threads: 1,
         }
     }
 }
@@ -443,7 +457,7 @@ pub fn pcg(a: &SymmetricCsr, b: &[f64], x: &mut [f64], opts: CgOptions) -> CgSta
 /// (spec 5.1).
 #[derive(Debug, Default)]
 pub struct Multigrid {
-    amg: Option<amg::Amg>,
+    amg: Option<std::sync::Arc<amg::Amg>>,
     /// Hierarchies built so far.
     pub builds: usize,
     /// Solves that used a kept hierarchy.
@@ -479,6 +493,9 @@ pub fn pcg_reusing(
         if diag[i] != 0.0 {
             x[i] = b[i] / diag[i];
         }
+    }
+    if active.len() >= PARALLEL_CG_ROWS {
+        return pcg_blocked(a, b, x, opts, mg, &active, &inv_d, target);
     }
     let mul_active = |v: &[f64], out: &mut [f64]| {
         for &i in &active {
@@ -529,7 +546,7 @@ pub fn pcg_reusing(
             mg.amg.take()
         } else {
             mg.builds += 1;
-            amg::Amg::new(a, &active)
+            amg::Amg::new(a, &active).map(std::sync::Arc::new)
         }
     });
     if let Some(None) = m {
@@ -584,13 +601,97 @@ pub fn pcg_reusing(
             mg.builds += 1;
             mg.stale += 1;
             match amg::Amg::new(a, &active) {
-                Some(m) => mg.amg = Some(m),
+                Some(m) => mg.amg = Some(std::sync::Arc::new(m)),
                 None => break,
             }
             fresh = true;
         }
     }
     // Report the true residual over every row, not the recurrence.
+    a.mul_vec(x, &mut r);
+    let residual = b
+        .iter()
+        .zip(&r)
+        .map(|(b, ax)| (b - ax) * (b - ax))
+        .sum::<f64>()
+        .sqrt();
+    CgStats {
+        iterations: it,
+        residual,
+        converged: residual <= target.max(f64::MIN_POSITIVE),
+    }
+}
+
+/// [`pcg_reusing`] on a system of at least [`PARALLEL_CG_ROWS`] coupled rows: the same
+/// phases, over the coupled rows alone, with inner products summed in blocks ([`blocked`]) and
+/// the iteration shared among `opts.threads` threads. The isolated rows are already solved.
+#[allow(clippy::too_many_arguments)]
+fn pcg_blocked(
+    a: &SymmetricCsr,
+    b: &[f64],
+    x: &mut [f64],
+    opts: CgOptions,
+    mg: &mut Multigrid,
+    active: &[usize],
+    inv_d: &[f64],
+    target: f64,
+) -> CgStats {
+    use blocked::{Coupled, Pre, cg_phase, dot};
+    use std::sync::Arc;
+    let n = a.dim();
+    let threads = opts.threads.max(1);
+    let c = Arc::new(Coupled::new(a, active, inv_d));
+    let mut xk: Vec<f64> = active.iter().map(|&i| x[i]).collect();
+    let bk: Vec<f64> = active.iter().map(|&i| b[i]).collect();
+    let mut rk = vec![0.0; active.len()];
+    c.residual(&bk, &xk, &mut rk);
+    let kept = mg.amg.as_ref().is_some_and(|m| m.active() == active);
+    let first = JACOBI_FIRST.min(opts.max_iter);
+    let mut it = cg_phase(&c, &Pre::Jacobi, &mut xk, &mut rk, target, first, threads);
+    let m = (it < opts.max_iter && dot(&rk, &rk).sqrt() > target).then(|| {
+        if kept {
+            mg.reuses += 1;
+            mg.amg.take()
+        } else {
+            mg.builds += 1;
+            amg::Amg::new(a, active).map(Arc::new)
+        }
+    });
+    if let Some(None) = m {
+        // Semidefinite: no multigrid; Jacobi goes on to the limit.
+        let limit = opts.max_iter - it;
+        it += cg_phase(&c, &Pre::Jacobi, &mut xk, &mut rk, target, limit, threads);
+    }
+    if let Some(Some(m)) = m {
+        mg.amg = Some(m);
+        // As in `pcg_reusing`: a kept hierarchy that has not finished within
+        // KEPT_MULTIGRID_ITERATIONS is replaced by one built for this matrix.
+        let mut fresh = !kept;
+        loop {
+            let pre = Pre::Multigrid(Arc::clone(mg.amg.as_ref().expect("a multigrid")));
+            let limit = if fresh {
+                opts.max_iter - it
+            } else {
+                KEPT_MULTIGRID_ITERATIONS.min(opts.max_iter - it)
+            };
+            it += cg_phase(&c, &pre, &mut xk, &mut rk, target, limit, threads);
+            if fresh || it >= opts.max_iter || dot(&rk, &rk).sqrt() <= target {
+                break;
+            }
+            mg.builds += 1;
+            mg.stale += 1;
+            match amg::Amg::new(a, active) {
+                Some(m) => mg.amg = Some(Arc::new(m)),
+                None => break,
+            }
+            fresh = true;
+        }
+    }
+    for (k, &i) in active.iter().enumerate() {
+        x[i] = xk[k];
+    }
+    // Report the true residual over every row, not the recurrence.
+    let mut r = vec![0.0; n];
     a.mul_vec(x, &mut r);
     let residual = b
         .iter()

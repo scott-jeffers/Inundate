@@ -5,7 +5,7 @@
 //! one written out in spec Section 5.2.1.
 
 use inundate_geom::VolumeFn;
-use inundate_linalg::{CgOptions, CsrBuilder, Multigrid, solve_reusing};
+use inundate_linalg::{CgOptions, CsrBuilder, Multigrid, PARALLEL_CG_ROWS, solve_reusing};
 use std::cell::RefCell;
 
 thread_local! {
@@ -56,8 +56,9 @@ pub const PARALLEL_MIN_SCALARS: usize = 512;
 type GroupResult = (Vec<f64>, Result<NewtonStats, SolveError>);
 
 /// Connected volumes below which a solve's groups are not shared among threads: thread
-/// start-up would cost more than the work.
-pub const PARALLEL_MIN_ROWS: usize = 256;
+/// start-up (about 90 µs for three threads, `docs/results/implicit-threads.md`) would cost
+/// more than the work. At 256 it made plane_h20 (722 cells) 18 % slower on 4 threads.
+pub const PARALLEL_MIN_ROWS: usize = 2048;
 
 /// Limits and tolerances for [`solve`].
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -90,6 +91,17 @@ pub struct NewtonOptions {
     pub threads: usize,
 }
 
+impl NewtonOptions {
+    /// The linear solver settings, with this solve's threads (spec 5.3).
+    #[must_use]
+    pub fn cg_shared(&self) -> CgOptions {
+        CgOptions {
+            threads: self.threads,
+            ..self.cg
+        }
+    }
+}
+
 impl Default for NewtonOptions {
     fn default() -> Self {
         Self {
@@ -105,6 +117,7 @@ impl Default for NewtonOptions {
                 atol: 0.0,
                 max_iter: 10_000,
                 direct_rows: 0,
+                threads: 1,
             },
             warm_start: true,
             plain_newton_steps: PLAIN_NEWTON_STEPS,
@@ -616,7 +629,7 @@ fn solve_known_beds<V: std::borrow::Borrow<VolumeFn>>(
                 .iter()
                 .map(|set| set.iter().map(|&i| volumes[i].borrow()).collect())
                 .collect();
-            let solve_group = |c: usize| {
+            let solve_group = |c: usize, opts: &NewtonOptions| {
                 let set = &members[c];
                 let sub_volumes = &group_volumes[c];
                 let sub_b = pooled_from(set.iter().map(|&i| b[i]));
@@ -651,11 +664,19 @@ fn solve_known_beds<V: std::borrow::Borrow<VolumeFn>>(
             let ng = members.len();
             let threads = opts.threads.clamp(1, ng);
             let mut results: Vec<Option<GroupResult>> = (0..ng).map(|_| None).collect();
-            if threads == 1 || m < PARALLEL_MIN_ROWS {
+            // A group large enough to share its own linear solves among the threads
+            // (PARALLEL_CG_ROWS) has them, and the groups are solved one after another;
+            // otherwise the groups are shared, each solved on one thread.
+            let largest = members.iter().map(Vec::len).max().unwrap_or(0);
+            if threads == 1 || m < PARALLEL_MIN_ROWS || largest >= PARALLEL_CG_ROWS {
                 for (c, slot) in results.iter_mut().enumerate() {
-                    *slot = Some(solve_group(c));
+                    *slot = Some(solve_group(c, opts));
                 }
             } else {
+                let one = NewtonOptions {
+                    threads: 1,
+                    ..*opts
+                };
                 // Largest groups first, each to the least-loaded thread: a fixed assignment.
                 let mut order: Vec<usize> = (0..ng).collect();
                 order.sort_by_key(|&c| std::cmp::Reverse(members[c].len()));
@@ -672,9 +693,10 @@ fn solve_known_beds<V: std::borrow::Borrow<VolumeFn>>(
                         .enumerate()
                         .map(|(t, cs)| {
                             let solve_group = &solve_group;
+                            let one = &one;
                             s.spawn(move || {
                                 with_worker_builder(t, || {
-                                    cs.iter().map(|&c| (c, solve_group(c))).collect()
+                                    cs.iter().map(|&c| (c, solve_group(c, one))).collect()
                                 })
                             })
                         })
@@ -1028,7 +1050,7 @@ fn solve_known_beds<V: std::borrow::Borrow<VolumeFn>>(
                 let sub = inundate_linalg::SymmetricCsr::from_entries(act.len(), &entries);
                 let sub_rhs: Vec<f64> = act.iter().map(|&i| -r[i]).collect();
                 let mut sub_delta = vec![0.0; act.len()];
-                let cg = inundate_linalg::solve(&sub, &sub_rhs, &mut sub_delta, opts.cg);
+                let cg = inundate_linalg::solve(&sub, &sub_rhs, &mut sub_delta, opts.cg_shared());
                 let bad =
                     !cg.residual.is_finite() || cg.residual > 0.5 * inundate_linalg::norm(&sub_rhs);
                 delta.fill(0.0);
@@ -1066,7 +1088,7 @@ fn solve_known_beds<V: std::borrow::Borrow<VolumeFn>>(
                     *h = -v;
                 }
                 delta.fill(0.0);
-                let cg = solve_reusing(m, &rhs, &mut delta, opts.cg, mg);
+                let cg = solve_reusing(m, &rhs, &mut delta, opts.cg_shared(), mg);
                 let bad =
                     !cg.residual.is_finite() || cg.residual > 0.5 * inundate_linalg::norm(&rhs);
                 dirty = None;
@@ -1205,7 +1227,7 @@ fn solve_known_beds<V: std::borrow::Borrow<VolumeFn>>(
                 *h = -v;
             }
             delta.fill(0.0);
-            let cg = solve_reusing(m, &rhs, &mut delta, opts.cg, mg);
+            let cg = solve_reusing(m, &rhs, &mut delta, opts.cg_shared(), mg);
             stats.linear_solves += 1;
             stats.cg_iterations += cg.iterations;
             stats.unconverged_linear_solves += usize::from(!cg.converged);

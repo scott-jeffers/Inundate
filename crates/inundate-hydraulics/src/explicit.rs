@@ -822,18 +822,29 @@ impl Geo {
                         let f = &self.faces[k];
                         let qk = get_q(fr, &local);
                         let mut v = qk * dtm;
-                        if v == 0.0 {
-                            continue;
-                        }
-                        if let Side::Cell(c) = upwind(f, v) {
+                        let mut q_end = qk;
+                        if v != 0.0
+                            && let Side::Cell(c) = upwind(f, v)
+                        {
                             let fc = sh.factor.get(c);
                             if fc < 1.0 {
-                                set_q(fr, qk * fc, &mut local);
+                                q_end = qk * fc;
+                                set_q(fr, q_end, &mut local);
                                 v *= fc;
                                 if fr.primary() {
                                     rep.limited += 1;
                                 }
                             }
+                        }
+                        // What advection reads of the face at the next base step: its flow
+                        // and velocity now (after the next barrier, as every face's update).
+                        if opts.advection && fr.primary() {
+                            sh.qs.set(k, q_end);
+                            sh.us
+                                .set(k, advecting_velocity(q_end, sh.fa.get(k), sh.fw.get(k)));
+                        }
+                        if v == 0.0 {
+                            continue;
                         }
                         for (s, sign) in [(f.from, -1.0), (f.to, 1.0)] {
                             match s {
@@ -855,16 +866,6 @@ impl Geo {
                                 }
                             }
                         }
-                    }
-                }
-                // What advection reads of the faces just stepped, for the next base step.
-                if opts.advection {
-                    for fr in by_tier[..=due].iter().flatten().filter(|r| r.primary()) {
-                        let k = fr.k as usize;
-                        let q_end = q.get(k);
-                        sh.qs.set(k, q_end);
-                        sh.us
-                            .set(k, advecting_velocity(q_end, sh.fa.get(k), sh.fw.get(k)));
                     }
                 }
                 for &c in &touched {

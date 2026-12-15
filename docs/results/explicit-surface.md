@@ -336,3 +336,43 @@ The largest cell difference falls from 4 to 5 cm to about 1 cm, and the cell RMS
 **The 1.3 m grid (h2): default steps are in the wrong regime, for both surfaces.** The implicit surface at 0.5 s steps took 822 s (4 threads). Its M4 and M5 peaks are 0.970 and 1.090 m; at default steps (about 1.3 s, Courant-limited) the implicit surface gives 1.499 and 1.470 m, main's explicit 1.477 and 1.450, this change 1.480 and 1.451. The explicit surface at `--dt-max` 1, 0.5 and 0.25 s gives M4 peaks of 1.480, 0.972 and 0.972 m: a jump between 1 and 0.5 s, not a gradual convergence. In the runs at 1 s, M3's intake runs about 13 % higher from t ≈ 1,140 s, M3 fills to its rim sooner and takes less, more street water reaches M4, and the surcharged pipes downstream back up into M3's outlet pipe (P3 carries 0.38 instead of 0.42 m³/s), which holds M3 full: a feedback with two outcomes, and the step decides which. At 0.5 s steps this change matches the reference to 0.002 m RMS on manholes and 0.003 m on cells. So the 0.3 to 0.5 m that the symmetric split's M4 peak differed from the implicit surface on this grid (section above) was the implicit surface's step error, not the symmetric split's: the symmetric split's peaks (0.980 and 1.097 m) are the reference's. Why a 1 s step tips M3's intake is not yet known; it is the next thing to look at, since it affects both surfaces at default steps. (Found and fixed the same day: the explicit-outflow limiter tripped on M3's nearly dry gully cell; `docs/results/surface-limiter.md`.)
 
 **Speed.** One thread, best of 3, idle 4-CPU VM, same session: plane_h10 0.52 s before, 0.50 s after; plane_h5 3.39 s before, 3.33 s after. No measurable cost.
+
+## Update 13: held cells move within the surface step (2026-12-15)
+
+After Update 12, Benchmark1D2D A12-011 (a flat 30 m yard, 1 m cells, n 0.02, 0.3 m deep at the start, draining through one manhole) passed under the explicit surface, but its yard never settled: grid-scale waves grew from the edge of the manhole's island and the cell depths at 7,200 s ranged 0.043 to 0.066 m, where the implicit surface is flat at 0.0532 m. The final level's error was +0.008 m against a tolerance of 0.01, and the run took 2,174 network steps, nearly all Courant-limited by the waves in the island. Main before Update 12 (`bcac580`) was flat at 0.0534 to 0.0537 m from 1,800 s on. Shorter sync steps calmed it (`--dt-max 1`: 0.053 to 0.054 m at 7,200 s) and longer ones made it worse (`--dt-max 2`; `--local-inertial`, whose sync steps are 10 s), and so did smaller islands (`--island-area` 0 and 100); an island covering the whole yard (1,000 m²) was flat. That is the signature of a Dirichlet–Neumann partitioned coupling: the surface step saw the island's level fixed for a whole sync step that the network step was about to change.
+
+Held cells are now stepped within the surface step, with the network step's own rate of change of their water over the last sync step (their exchange with the node, and their island's inner faces) as an extra source, and put back at its end (design Section 3, spec 4.5). The water counted for the network step leaves out the extra source, so the split conserves mass as before (A12-011 imbalance 3.6e-11 m³ of 270 m³).
+
+**A12-011, cell depth range (m):**
+
+| run | 60 s | 600 s | 1,800 s | 3,600 s | 7,200 s |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| main `4111600` (held still) | 0.201–0.426 | 0.137–0.280 | 0.062–0.119 | 0.048–0.084 | 0.043–0.066 |
+| held cells move, no extra source | 0.273–0.304 | 0.172–0.211 | 0.085–0.094 | 0.062–0.063 | 0.0534–0.0537 |
+| this change | 0.276–0.298 | 0.178–0.187 | 0.085–0.086 | 0.0614–0.0616 | 0.0532–0.0532 |
+| implicit surface | 0.281–0.285 | 0.178–0.186 | 0.085–0.086 | 0.0614–0.0615 | 0.0532–0.0532 |
+
+The gate's A12-011 final-level error is now 0.0032 m under both surfaces (the explicit one was 0.0080), and the run takes 882 network steps (329 Courant-limited) instead of 2,174.
+
+**Small models, against the implicit surface at 0.5 s steps** (`scripts/small1d2d/accuracy.py`, default steps, 4 threads; "held still" is main `4111600`):
+
+| grid | run | manhole peak diff (m) | manhole worst RMS / max (m) | cell depth RMS / max (m) |
+| :--- | :--- | ---: | ---: | ---: |
+| h20 | held still | 0.001 | 0.050 / 0.327 | 0.0003 / 0.008 |
+| h20 | moving, no extra source | 0.003 | 0.075 / 0.450 | 0.0009 / 0.028 |
+| h20 | this change | 0.001 | 0.048 / 0.338 | 0.0003 / 0.008 |
+| h10 | held still | 0.000 | 0.025 / 0.176 | 0.0002 / 0.009 |
+| h10 | moving, no extra source | 0.004 | 0.040 / 0.198 | 0.0010 / 0.037 |
+| h10 | this change | 0.000 | 0.025 / 0.176 | 0.0002 / 0.008 |
+| h5 | held still | 0.001 | 0.024 / 0.176 | 0.0001 / 0.012 |
+| h5 | moving, no extra source | 0.022 | 0.024 / 0.176 | 0.0005 / 0.027 |
+| h5 | this change | 0.001 | 0.024 / 0.176 | 0.0001 / 0.012 |
+| h2 | held still | 0.002 | 0.024 / 0.176 | 0.0001 / 0.013 |
+| h2 | moving, no extra source | 0.023 | 0.025 / 0.176 | 0.0004 / 0.020 |
+| h2 | this change | 0.007 | 0.024 / 0.176 | 0.0001 / 0.013 |
+
+Moving held cells with the surface step's fluxes alone was stable but left the island too high within the step (no manhole sink), which cost 2 cm of manhole peak on h5 and h2. With the extra source the accuracy is that of the held-still form; the h2 peak differs from the reference by 7 mm instead of 2. Results are the same bit for bit at 1 and 4 threads (h5).
+
+**Also tried, on A12-011, and dropped:** de Almeida et al. (2012) flow smoothing with weight 0.9 (0.048–0.063 m at 7,200 s) and 0.7 (0.049–0.057 m); held levels extrapolated at the network step's last rate (worse than main); one level for a whole island (0.042–0.071 m).
+
+**Gate** (local, benchmark1d2d `ee4ac22`): 13/13 expected passes for both surfaces. **Speed** (1 thread, best of 3, same session, alternating): plane_h10 0.507/0.515 s main, 0.522/0.529 s this change; plane_h5 3.30/3.40 s main, 3.28/3.34 s this change. No measurable cost.

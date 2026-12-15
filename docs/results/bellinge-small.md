@@ -64,9 +64,29 @@ Dropping the re-solve would take a third off the run, but the depths move 7 time
 | From the second re-solve on, take the pressure levels halfway between the last two passes (damping the 23 steps that cycle to the 8-pass cap) | Re-solves −19 % (`f74f360_1h`) and −7 % (whole network); wall time −6 % and 0 %, within the ±4 % spread of identical builds. The converged solution it reaches differs from the undamped one by 0.65 m at the G70F11P wet well (pump timing). Rejected. |
 | Reuse a row's `(V, P, Q)` within a plain Newton solve when its level has not changed (51 % of evaluations repeat the volume's last level, 18 % within one solve) | Bit-identical, wall time +0.4 %, +1.5 %, −0.6 %: no gain. Rejected. |
 
+## Structures in the water-level solve: ordered pass A (2026-12-15, later)
+
+Spec 6.1 solves free structures and depth pumps in two passes: pass A puts each structure's clipped outflow into its source volume's function, and pass B solves again with the volume found in pass A moved as a fixed transfer. Folding the structure laws into one nonlinear solve would make the system non-symmetric and need a new convergence argument, so we first tried a cheaper form. On `f74f360_1h` every pass B transfer (mostly pumps) runs between different solve groups, and the groups form chains. Solving the groups in upstream-to-downstream waves, each wave receiving the flows the waves above it have just found, makes pass B mostly redundant: chains were present in 62 % of passes, and a pass B group whose start already satisfies the residual (pumped wet wells below their beds) is now accepted without iterating.
+
+| `f74f360_1h` | Main (`1cb8600`) | Ordered pass A |
+| :--- | ---: | ---: |
+| Pass B linear solves | 11,946 | 5,672 |
+| Pass A linear solves | ~37,900 | ~37,900 |
+| Node depth RMS vs converged reference, median / p99 | 1.43e-5 / 9.58e-4 m | 1.42e-5 / 9.58e-4 m |
+
+Pass A still holds two thirds of the linear solves, so halving pass B saves little. Two alternating best-of-5 timings on an idle 4-CPU container, ordered pass A over main:
+
+| Deck | First | Second |
+| :--- | ---: | ---: |
+| `g71f060_2h` | 0.969 | 0.968 |
+| `f74f360_1h` | 0.996 | 1.026 |
+| whole network, 1 h | 0.986 | 1.037 |
+
+Both are within the ±4 % spread of identical builds. Depths moved by at most 6 mm (`g71f060_2h`) from main's. With no measurable gain, the change to the method was not adopted and spec 6.1 is unchanged. The prototype patch is kept outside the repository with the project files.
+
 ## What is left
 
-The remaining gap is the work per step: about 3.6 network solves to a 10⁻¹² tolerance with exact geometry, against EPA SWMM's few cheap Picard sweeps over tabulated geometry. The levers are the ones `docs/results/bellinge-step-cost.md` named: the pressure re-solve (a third of the run, measured above, and needed for accuracy), pass B (structure laws inside the nonlinear solve, spec 6.1), and the Newton tolerance. Each is a change to the method.
+The remaining gap is the work per step: about 3.6 network solves to a 10⁻¹² tolerance with exact geometry, against EPA SWMM's few cheap Picard sweeps over tabulated geometry. The levers are the ones `docs/results/bellinge-step-cost.md` named: the pressure re-solve (a third of the run, measured above, and needed for accuracy), pass B (ordered pass A removes half of it, measured above, without a wall-time gain), and the Newton tolerance. Pass A itself, plain Newton over small groups, is now the bulk of the work. Each is a change to the method.
 
 ## Reproduce
 

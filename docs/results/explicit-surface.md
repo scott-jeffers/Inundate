@@ -2,6 +2,27 @@
 
 **The explicit surface (`inundate couple --explicit-surface`, spec 4.5, design `docs/design/explicit-surface.md`) runs the three small MeshKit models in 0.15, 0.69 and 3.11 s on one thread, against 0.80, 5.40 and 27.87 s for the implicit surface and 0.14, 0.58 and 3.77 s for OpenSWMM 6 on one thread. So on one thread it is 5 to 9 times faster than the implicit surface, level with OpenSWMM on the two smaller models (1.07 and 1.20 times its time) and faster on the largest (0.82 times). Its manhole depths are as close to the implicit surface at 0.5 s steps as the implicit surface's own default run: worst root-mean-square difference 0.028, 0.024 and 0.025 m, against 0.035, 0.025 and 0.024 m. The explicit surface does not use threads yet, so against OpenSWMM on four threads it is 1.1 to 1.9 times slower.** The implicit surface stays the default and its results are unchanged (byte-identical output on plane_h20 and plane_h10).
 
+## Symmetric split: tried, not adopted (2026-12-15)
+
+The accuracy check above traced the explicit surface's local depth differences (4 to 8 cm at the upstream edge of manhole islands and at the outflow points) to the network-then-surface split. A symmetric (Strang) split was tried: half the network step, the surface step, then the other half, in as many equal steps as the network's Courant limit asks for after the surface step (branch `explicit-symmetric-split`, option `--symmetric-split`). Same grids, runs and script as the accuracy check; the default explicit output was unchanged.
+
+Against the 0.5 s implicit reference (h20 to h5) and, on the 1.3 m grid, against the implicit surface at its default steps:
+
+| grid | split | manhole peak diff (m) | manhole worst RMS / max (m) | cell depth RMS / max (m) |
+| :--- | :--- | ---: | ---: | ---: |
+| h20 | network, then surface | 0.004 | 0.025 / 0.176 | 0.0016 / 0.038 |
+| h20 | symmetric | 0.003 | 0.023 / 0.118 | 0.0006 / 0.010 |
+| h10 | network, then surface | 0.009 | 0.029 / 0.214 | 0.0015 / 0.050 |
+| h10 | symmetric | 0.006 | 0.021 / 0.087 | 0.0003 / 0.010 |
+| h5 | network, then surface | 0.039 | 0.024 / 0.176 | 0.0012 / 0.052 |
+| h5 | symmetric | 0.010 | 0.011 / 0.085 | 0.0003 / 0.010 |
+| 1.3 m | network, then surface | 0.022 | 0.009 / 0.049 | 0.0008 / 0.077 |
+| 1.3 m | symmetric | **0.519** | **0.220 / 0.521** | 0.0006 / 0.050 |
+| 1.3 m, inlet footprint | network, then surface | 0.007 | 0.014 / 0.098 | 0.0008 / 0.072 |
+| 1.3 m, inlet footprint | symmetric | **0.304** | **0.132 / 0.305** | 0.0005 / 0.019 |
+
+On the three coarser grids the symmetric split does what it should: the local cell differences fall from 4 to 5 cm to 1 cm, and the manhole depths come nearer the reference than the implicit surface's own. On the 1.3 m grid it captures less at M4 and M5 (about 0.18 against 0.26 m³/s at t = 1,440 s) and more at M3, and M4's peak falls 0.3 to 0.5 m below the implicit surface's, with the orifice alone and with the grid-stable inlet footprint (`--inlet-footprint`) alike. The split in which the network step comes first stays within 0.014 m RMS of the implicit surface there. The cause is not traced; on fine cells the capture is limited by the water a cell can supply, and the order in which the network step and the surface step see that water matters. A split that is right on coarse cells and wrong on fine ones is not a default, so the network-then-surface split stays, with its local depth differences documented above.
+
 ## Accuracy check: explicit against implicit on the small models (2026-12-15)
 
 Can the explicit surface become the default? Main `18b93eb`. The four grids were converted from the small 1D/2D decks with the current converter (`scripts/openswmm2d.py ... --cell 200/k --cell-px 1 --runoff inundate --output-interval 60`): plane_h20, plane_h10 and plane_h5 as in `bench.py` (722, 3,042 and 11,250 cells), and plane_h5's deck at 1.325 m cells (45,602 cells, "h2"). Each grid ran the implicit surface (default steps, 1 thread), the explicit surface (4 threads; its output does not depend on the thread count) and, on the three smaller grids, the implicit surface at 0.5 s steps as the reference. The 1.3 m grid's implicit run took 410 s; its reference at 0.5 s was not run. `scripts/small1d2d/accuracy.py REF RUN..` (new) makes the tables: manhole depths over the 1-minute reports, cell depths over every cell and report where either run is deeper than 1 mm, and the volumes at the end.
@@ -30,7 +51,7 @@ The references end with 78.7, 50.0 and 45.2 m³ on the surface and 2,327 to 2,36
    Both are the same splitting error: the network step and then the surface step (design Section 3), with the reports taken at the end of the second. Neither changes the flooded area much: fewer cells differ in being wet than for the implicit surface at its default steps on h10 and h5.
 3. *Speed* (recorded wall times on this VM, not a fair timing): 0.11, 0.31, 1.80 and 12.6 s explicit against 0.48, 3.38, 26.6 and 410 s implicit, h20 to the 1.3 m grid.
 
-**Recommendation.** For coupled 1D/2D runs like these, the explicit surface gives the same manhole depths, peaks and volumes as the implicit surface at a fraction of the time, and it passes the same 13 Benchmark1D2D cases. It can become the default for coupled runs once the splitting error behind the two local depth differences above is reduced. Two ways, to be designed and measured first: a symmetric (Strang) split, half a network step on each side of the surface step, which takes the reports between the two halves of the error at the cost of a second network step; or outflow points as explicit faces of the surface (their stable step comes from the rating's slope), which removes the outlet case alone. The implicit surface should stay available behind an option, as the reference and for runs where long steps matter more than speed per step. Not tested here: real terrain, buildings, and the long Exton/Bellinge models.
+**Recommendation.** For coupled 1D/2D runs like these, the explicit surface gives the same manhole depths, peaks and volumes as the implicit surface at a fraction of the time, and it passes the same 13 Benchmark1D2D cases. It can become the default for coupled runs once the splitting error behind the two local depth differences above is reduced. Two ways, to be designed and measured first: a symmetric (Strang) split, half a network step on each side of the surface step, which takes the reports between the two halves of the error at the cost of a second network step (tried since: right on coarse cells, wrong on fine ones; see the section above); or outflow points as explicit faces of the surface (their stable step comes from the rating's slope), which removes the outlet case alone. The implicit surface should stay available behind an option, as the reference and for runs where long steps matter more than speed per step. Not tested here: real terrain, buildings, and the long Exton/Bellinge models.
 
 ## Update 10: the advection snapshot is taken in the transfer pass (2026-12-15)
 

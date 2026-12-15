@@ -2,6 +2,36 @@
 
 **The explicit surface (`inundate couple --explicit-surface`, spec 4.5, design `docs/design/explicit-surface.md`) runs the three small MeshKit models in 0.15, 0.69 and 3.11 s on one thread, against 0.80, 5.40 and 27.87 s for the implicit surface and 0.14, 0.58 and 3.77 s for OpenSWMM 6 on one thread. So on one thread it is 5 to 9 times faster than the implicit surface, level with OpenSWMM on the two smaller models (1.07 and 1.20 times its time) and faster on the largest (0.82 times). Its manhole depths are as close to the implicit surface at 0.5 s steps as the implicit surface's own default run: worst root-mean-square difference 0.028, 0.024 and 0.025 m, against 0.035, 0.025 and 0.024 m. The explicit surface does not use threads yet, so against OpenSWMM on four threads it is 1.1 to 1.9 times slower.** The implicit surface stays the default and its results are unchanged (byte-identical output on plane_h20 and plane_h10).
 
+## Accuracy check: explicit against implicit on the small models (2026-12-15)
+
+Can the explicit surface become the default? Main `18b93eb`. The four grids were converted from the small 1D/2D decks with the current converter (`scripts/openswmm2d.py ... --cell 200/k --cell-px 1 --runoff inundate --output-interval 60`): plane_h20, plane_h10 and plane_h5 as in `bench.py` (722, 3,042 and 11,250 cells), and plane_h5's deck at 1.325 m cells (45,602 cells, "h2"). Each grid ran the implicit surface (default steps, 1 thread), the explicit surface (4 threads; its output does not depend on the thread count) and, on the three smaller grids, the implicit surface at 0.5 s steps as the reference. The 1.3 m grid's implicit run took 410 s; its reference at 0.5 s was not run. `scripts/small1d2d/accuracy.py REF RUN..` (new) makes the tables: manhole depths over the 1-minute reports, cell depths over every cell and report where either run is deeper than 1 mm, and the volumes at the end.
+
+**Against the 0.5 s reference, on the same grid:**
+
+| grid | run | manhole peak diff (m) | manhole worst RMS / max (m) | cell depth RMS / max (m) | wet cells diff (most) | surface / network / outflow diff at end (m³) |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: |
+| h20 | implicit | 0.004 | 0.049 / 0.365 | 0.0006 / 0.009 | 44 of 722 | −1.87 / −0.07 / +1.94 |
+| h20 | explicit | 0.004 | 0.025 / 0.176 | 0.0016 / 0.038 | 46 | −2.69 / −0.03 / +2.72 |
+| h10 | implicit | 0.000 | 0.029 / 0.193 | 0.0001 / 0.011 | 188 of 3,042 | −0.47 / −0.03 / +0.50 |
+| h10 | explicit | 0.009 | 0.029 / 0.214 | 0.0015 / 0.050 | 127 | −0.55 / +0.01 / +0.54 |
+| h5 | implicit | 0.024 | 0.024 / 0.176 | 0.0001 / 0.011 | 364 of 11,250 | −0.23 / −0.01 / +0.24 |
+| h5 | explicit | 0.039 | 0.024 / 0.176 | 0.0012 / 0.052 | 226 | −0.10 / −0.18 / +0.28 |
+
+The references end with 78.7, 50.0 and 45.2 m³ on the surface and 2,327 to 2,361 m³ of outflow (2,410 m³ in). Both surfaces conserve mass to 1e-7 m³ or better.
+
+**On the 1.3 m grid, explicit against implicit:** manhole peaks within 0.022 m, worst RMS 0.009 m (max 0.049 m); cell depth RMS 0.0008 m, max 0.077 m; at most 496 of 45,602 cells differ in being wet; end volumes within 0.1 m³.
+
+**What this shows.**
+
+1. *Manhole depths and volumes.* The explicit surface is as close to the reference as the implicit surface at its default steps: the same worst manhole RMS on h10 and h5, half on h20, and peaks within 0.04 m. Stored and discharged volumes differ by under 3 m³ of 2,410 m³ for both. The grid matters far more than the method: plane_h5's deck on the 1.3 m grid lowers the M4 and M5 peaks by 0.3 to 0.4 m for both surfaces alike (1.48 and 1.45 m explicit, 1.50 and 1.47 m implicit), the orifice-capture grid dependence of `docs/results/small1d2d-grid-study.md`.
+2. *Cell depths.* The explicit surface's cell depths differ from the reference about ten times more than the implicit surface's (RMS 1 to 2 mm against 0.1 to 0.6 mm), and up to 4 to 8 cm at a few cells. Those cells are of two kinds:
+   - *The upstream edge of a manhole's island* (x ≈ 268 and 348 m, two cells before M4 and M5) while street flow runs into it: 0.17 m against 0.12 m. Within the surface step the island's inner faces keep the flows the network step gave them, so the street flow arriving over the sync step stays in the edge cell until the next network step moves it on. The excess is about one sync step's inflow over the cell's area, and it is gone at the next network step; the manhole's own depth and capture are not affected (item 1). It is the coupling error of design Section 3, seen at the island's edge rather than its centre.
+   - *The street's outlet cells at the downstream edge* (x ≈ 399 m): 0.14 to 0.18 m against 0.09 to 0.10 m on h5 and the 1.3 m grid. The explicit surface ponds more against the outflow boundary than the implicit surface.
+   Neither changes the flooded area much: fewer cells differ in being wet than for the implicit surface at its default steps on h10 and h5.
+3. *Speed* (recorded wall times on this VM, not a fair timing): 0.11, 0.31, 1.80 and 12.6 s explicit against 0.48, 3.38, 26.6 and 410 s implicit, h20 to the 1.3 m grid.
+
+**Recommendation.** For coupled 1D/2D runs like these, the explicit surface gives the same manhole depths, peaks and volumes as the implicit surface at a fraction of the time, and it passes the same 13 Benchmark1D2D cases. It can become the default for coupled runs once the two local depth differences above are understood: the island-edge pooling is bounded by one sync step's inflow and could be removed by letting the island's faces carry on in the surface step; the outlet ponding has not been traced. The implicit surface should stay available behind an option, as the reference and for runs where long steps matter more than speed per step. Not tested here: real terrain, buildings, and the long Exton/Bellinge models.
+
 ## Update 10: the advection snapshot is taken in the transfer pass (2026-12-15)
 
 Each base step took the flows and velocities that advection reads (`qs`, `us`) in a third pass over the faces just stepped. They are now set in the transfer pass, where each face's flow takes its final value; the next base step reads them only after its barrier, as before. Output is byte-identical (plane_h20, plane_h10 and plane_h5 at 2 threads against main; plane_h5 at 1 and 4 threads). Callgrind on plane_h10: 5.22e9 → 5.15e9 instructions (−1.3 %).

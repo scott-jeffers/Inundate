@@ -17,6 +17,8 @@ use inundate_mesh::{Grid, build_with_n};
 use serde::Deserialize;
 use std::fmt::Write as _;
 
+use crate::fixed::push_fixed12;
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawCoupling {
@@ -1097,15 +1099,29 @@ impl CoupledModel {
                     (0.0, 0.0)
                 };
                 let (head, tail) = &labels[c];
-                let _ = writeln!(s, "{t_text},{head}{h:.12},{u:.12},{v:.12}{tail}");
+                // `{t},{head}{h:.12},{u:.12},{v:.12}{tail}`, without the formatting machinery.
+                s.push_str(&t_text);
+                s.push(',');
+                s.push_str(head);
+                push_fixed12(&mut s, h);
+                s.push(',');
+                push_fixed12(&mut s, u);
+                s.push(',');
+                push_fixed12(&mut s, v);
+                s.push_str(tail);
+                s.push('\n');
             }
         }
         for (i, id) in self.model.node_ids.iter().enumerate() {
             let h = (state.eta[i] - self.model.node_inverts[i]).max(0.0);
-            let _ = writeln!(s, "{t_text},{id},node,,,{h:.12},,,,,,");
+            let _ = write!(s, "{t_text},{id},node,,,");
+            push_fixed12(&mut s, h);
+            s.push_str(",,,,,,\n");
         }
         for (j, id) in self.model.link_ids.iter().enumerate() {
-            let _ = writeln!(s, "{t_text},{id},link,,,,,,,,{:.12},", state.q[j]);
+            let _ = write!(s, "{t_text},{id},link,,,,,,,,");
+            push_fixed12(&mut s, state.q[j]);
+            s.push_str(",\n");
         }
         for (id, links) in &self.exchanges {
             let q: f64 = links.iter().map(|&j| state.q[j]).sum();

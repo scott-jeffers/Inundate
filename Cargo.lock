@@ -38,6 +38,7 @@ dependencies = [
  "inundate-hydraulics",
  "inundate-hydrology",
  "inundate-mesh",
+ "inundate-testkit",
  "serde",
  "serde_json",
 ]

@@ -32,6 +32,8 @@ At 0.05 m³/s, 2.6 m cells read low, because a 2 m disc covers only a few such c
 
 ## plane_h5 (n 0.05; curve fitted on the probe with n 0.05, within 1.0 %)
 
+**Correction (2026-12-15).** plane_h5's street cells are n 0.03, not 0.05. The automatic fit with the right n is in `inlet-capture-auto.md`. The runs below stand as runs of a curve fitted for n 0.05.
+
 Every manhole has the same fitted curve and a 2 m disc. There is no weir, so flow out of a manhole is the orifice alone. Peak depths are in m (rims at 2.0) and P5's peak flow in m³/s:
 
 | capture | cells | M1 | M2 | M3 | M4 | M5 | P5 |
@@ -55,8 +57,7 @@ Water taken in over the hour (m³; M1 negative, as overflow onto the street) on 
 ## Commands
 
 ```
-python scripts/hec22_capture.py --sx 0.01 --sl 0.01 --n 0.05 --length 1.0 --width 1.0 --sides 2 --table-json > hec.json
-python scripts/small1d2d/calibrate_capture.py WORK --inundate BIN --hec hec.json --radius 2.0 --n 0.05 --cell 0.64 --flows 0.01 0.02 0.05 0.1 0.2 0.4 0.8
+python scripts/small1d2d/calibrate_capture.py WORK --inundate BIN --sl 0.01 --sx 0.01 --n 0.05 --sides 2 --radius 2.0 --cell 0.64 --flows 0.01 0.02 0.05 0.1 0.2 0.4 0.8
 python scripts/small1d2d/inlet_probe.py WORK --inundate BIN --capture WORK/capture.json --capture-radius 2.0 --q 0.05 --cells 2.6 1.3 0.64 0.32
 ```
 

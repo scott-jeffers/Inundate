@@ -7,7 +7,7 @@ plane_h5's) sits on the street at x = 20 and drains through a 0.6 m pipe to a
 free outfall, so it never surcharges: the capture is the inlet's alone.
 
     python scripts/small1d2d/inlet_probe.py WORK --inundate BIN [--cells 2.6 1.3 0.64 0.32]
-        [--q 0.05] [--cw 0.5] [--footprint] [--duration 1200]
+        [--q 0.05] [--cw 0.5] [--capture curve.json] [--footprint] [--duration 1200]
 
 Prints, per cell size, the steady intake (mean over the last 300 s), its share of the
 inflow, and the depth in the manhole's cell.
@@ -55,6 +55,8 @@ def case(work, d, a):
           "perimeter": 2 * math.sqrt(math.pi), "co": 0.65}
     if a.cw is not None:
         mh["cw"] = a.cw
+    if a.capture:
+        mh["capture"] = json.load(open(a.capture))
     c = {"surface": {"x0": 0.0, "x1": a.length, "y0": y0, "y1": y0 + ny * d, "cell_size": d,
                      "sub": 1, "manning_n": 0.015,
                      "bed": {"type": "ascii_grid", "path": "bed.asc"},
@@ -95,6 +97,8 @@ def main():
     ap.add_argument("--cells", type=float, nargs="+", default=[2.6, 1.3, 0.64, 0.32])
     ap.add_argument("--q", type=float, default=0.05)
     ap.add_argument("--cw", type=float, default=None)
+    ap.add_argument("--capture", default=None,
+                    help="JSON capture curve for the manhole (scripts/hec22_capture.py --json)")
     ap.add_argument("--x", type=float, default=20.0, help="manhole position along the street (m)")
     ap.add_argument("--length", type=float, default=40.0, help="domain length (m)")
     ap.add_argument("--width", type=float, default=20.0, help="domain width across the street (m)")

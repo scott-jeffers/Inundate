@@ -133,6 +133,11 @@ pub enum StructureKind {
         weir: f64,
         /// Orifice coefficient `c_o A √(2g)`, m^(5/2)/s.
         orifice: f64,
+        /// An inlet's capture curve (spec 7): `(head over the crest, flow)` points from
+        /// `(0, 0)`, flows non-decreasing, linear between points and along the last segment
+        /// beyond it. When given, it takes the weir's place for flow from the surface (`to`)
+        /// into the manhole; flow out of the manhole keeps the weir.
+        capture: Option<Vec<(f64, f64)>>,
     },
     /// EPA SWMM orifice (spec 6.1): a side or bottom opening, weir flow below its crown (side)
     /// or critical head (bottom), orifice flow above; two-way, from the higher level.
@@ -227,6 +232,36 @@ fn table_eval(t: &[(f64, f64)], h: f64) -> (f64, f64) {
     let ((x0, y0), (x1, y1)) = (t[i], t[i + 1]);
     let s = (y1 - y0) / (x1 - x0);
     (y0 + s * (h - x0), s)
+}
+
+/// An exchange's capture curve is usable: points from `(0, 0)`, heads increasing, flows
+/// finite and non-decreasing, and some flow (spec 7).
+fn capture_curve_is_valid(t: &[(f64, f64)]) -> bool {
+    t.len() >= 2
+        && t[0] == (0.0, 0.0)
+        && t.iter().all(|(h, q)| h.is_finite() && q.is_finite())
+        && t.windows(2).all(|w| w[1].0 > w[0].0 && w[1].1 >= w[0].1)
+        && t[t.len() - 1].1 > 0.0
+}
+
+/// A capture curve's flow and slope at head `h > 0`: linear between points, and along the
+/// last segment beyond the last point, so that it never caps the flow (spec 7). The slope at
+/// a point is that of the segment below it.
+fn capture_eval(t: &[(f64, f64)], h: f64) -> (f64, f64) {
+    let i = (t.partition_point(|&(x, _)| x < h).max(1) - 1).min(t.len() - 2);
+    let ((x0, y0), (x1, y1)) = (t[i], t[i + 1]);
+    let s = (y1 - y0) / (x1 - x0);
+    (y0 + s * (h - x0), s)
+}
+
+/// The weir term of an exchange at head `over > 0` above its crest, with its slope: the
+/// capture curve for flow into the manhole when the exchange has one, else the weir
+/// `weir · over^(3/2)` (infinite for the orifice alone, spec 7).
+fn exchange_cap(weir: f64, capture: Option<&[(f64, f64)]>, over: f64, into: bool) -> (f64, f64) {
+    match capture {
+        Some(t) if into => capture_eval(t, over),
+        _ => (weir * over.powf(1.5), 1.5 * weir * over.sqrt()),
+    }
 }
 
 /// A depth pump's flow at inlet depth `d` (spec 6.1): its table, and within `PUMP_DRY_DEPTH`
@@ -775,10 +810,19 @@ impl Structure {
                 crest,
                 weir,
                 orifice,
+                capture,
             } => {
                 if !(crest.is_finite() && *weir > 0.0 && *orifice > 0.0) {
                     return Err(format!(
                         "exchange needs a finite crest and positive coefficients: {self:?}"
+                    ));
+                }
+                if let Some(t) = capture
+                    && !capture_curve_is_valid(t)
+                {
+                    return Err(format!(
+                        "an exchange's capture curve needs points from (0, 0) with increasing \
+heads, non-decreasing finite flows and some flow: {self:?}"
                     ));
                 }
             }
@@ -927,6 +971,7 @@ setting in [0, 1]: {self:?}"
             crest,
             weir,
             orifice,
+            ref capture,
         } = self.kind
         else {
             return 0.0;
@@ -940,7 +985,9 @@ setting in [0, 1]: {self:?}"
         } else {
             orifice / EXCHANGE_H_REG.sqrt() * over
         };
-        (weir * over.powf(1.5)).min(qo)
+        exchange_cap(weir, capture.as_deref(), over, !forward)
+            .0
+            .min(qo)
     }
 
     /// The slope of [`Self::free_flow`] at `up`, in the direction `forward`.
@@ -968,6 +1015,7 @@ setting in [0, 1]: {self:?}"
             crest,
             weir,
             orifice,
+            ref capture,
         } = self.kind
         else {
             return 0.0;
@@ -976,7 +1024,7 @@ setting in [0, 1]: {self:?}"
         if over <= 0.0 {
             return 0.0;
         }
-        let (qw, dqw) = (weir * over.powf(1.5), 1.5 * weir * over.sqrt());
+        let (qw, dqw) = exchange_cap(weir, capture.as_deref(), over, !forward);
         let (qo, dqo) = if over >= EXCHANGE_H_REG {
             (orifice * over.sqrt(), 0.5 * orifice / over.sqrt())
         } else {
@@ -1015,6 +1063,7 @@ setting in [0, 1]: {self:?}"
                 crest,
                 weir,
                 orifice,
+                capture,
             } => {
                 let (up, down) = (eta_from.max(eta_to), eta_from.min(eta_to));
                 let sign = if eta_from >= eta_to { 1.0 } else { -1.0 };
@@ -1022,9 +1071,9 @@ setting in [0, 1]: {self:?}"
                 if over <= 0.0 {
                     return (0.0, 0.0);
                 }
-                // Weir branch (depends on the higher level only).
-                let qw = weir * over.powf(1.5);
-                let dqw = 1.5 * weir * over.sqrt();
+                // Weir branch, or the capture curve into the manhole (depends on the higher
+                // level only).
+                let (qw, dqw) = exchange_cap(*weir, capture.as_deref(), over, eta_to > eta_from);
                 // Orifice branch on up − max(down, crest), regularized below EXCHANGE_H_REG.
                 let head = up - down.max(*crest);
                 let (qo, dqo) = if head >= EXCHANGE_H_REG {

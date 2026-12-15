@@ -358,6 +358,7 @@ fn exchange(crest: f64) -> StructureKind {
         crest,
         weir: 0.5 * 1.884_956 * (2.0 * 9.806_65_f64).sqrt(),
         orifice: 0.6 * 0.282_743 * (2.0 * 9.806_65_f64).sqrt(),
+        capture: None,
     }
 }
 
@@ -545,6 +546,7 @@ fn free_exchange_never_pushes_water_uphill() {
                     crest: 0.0,
                     weir: 8.0,
                     orifice: 2.66,
+                    capture: None,
                 },
             }],
             faces: Vec::new(),
@@ -642,6 +644,7 @@ fn structures_keep_to_their_law_and_never_push_water_uphill() {
                 crest,
                 weir: rng.range(0.5, 20.0),
                 orifice: rng.range(0.1, 5.0),
+                capture: (rng.unit() < 0.5).then(|| random_capture(&mut rng)),
             }
         };
         let net = Network {
@@ -698,6 +701,71 @@ fn structures_keep_to_their_law_and_never_push_water_uphill() {
             );
         }
     }
+}
+
+/// A random capture curve (spec 7): two to five points from `(0, 0)`, heads increasing and
+/// flows non-decreasing, some of them flat.
+fn random_capture(rng: &mut Rng) -> Vec<(f64, f64)> {
+    let mut t = vec![(0.0, 0.0)];
+    let n = 1 + (rng.unit() * 4.0) as usize;
+    for _ in 0..n {
+        let (h, q) = t[t.len() - 1];
+        let dq = if rng.unit() < 0.2 {
+            0.0
+        } else {
+            rng.range(0.0, 2.0)
+        };
+        t.push((h + rng.range(0.01, 1.0), q + dq));
+    }
+    if t[t.len() - 1].1 == 0.0 {
+        t.push((t[t.len() - 1].0 + 0.1, 0.5));
+    }
+    t
+}
+
+/// An exchange's capture curve (spec 7) sets the flow into the manhole as the lesser of the
+/// curve and the orifice; out of the manhole the weir applies; beyond its last point the curve
+/// runs on along its last segment.
+#[test]
+fn a_capture_curve_takes_the_weirs_place_for_flow_into_the_manhole() {
+    let root2g = (2.0 * 9.806_65_f64).sqrt();
+    let orifice = 0.65 * root2g;
+    let weir = 0.5 * 3.5 * root2g;
+    let st = Structure {
+        from: End::Volume(0),
+        to: End::Volume(1),
+        kind: StructureKind::Exchange {
+            crest: 1.0,
+            weir,
+            orifice,
+            capture: Some(vec![(0.0, 0.0), (0.02, 0.01), (0.1, 0.05)]),
+        },
+    };
+    // Surface (to) at 1.01 m over a low manhole: half-way along the first segment.
+    let q = st.free_flow(1.01, false);
+    assert!((q - 0.005).abs() < 1e-15, "{q}");
+    let (a, k) = st.linearize(0.5, 1.01);
+    assert!((a + k * (0.5 - 1.01) + 0.005).abs() < 1e-15, "{a} {k}");
+    // Beyond the last point, along the last segment (slope 0.5): 0.05 + 0.5 · 0.1.
+    let q = st.free_flow(1.2, false);
+    assert!((q - 0.1).abs() < 1e-12, "{q}");
+    // Deep water: the orifice is the lesser.
+    let q = st.free_flow(301.0, false);
+    assert!((q - orifice * 300f64.sqrt()).abs() < 1e-12, "{q}");
+    // Out of the manhole (from up): the weir, not the curve.
+    let q = st.free_flow(1.01, true);
+    let w = weir * 0.01f64.powf(1.5);
+    assert!((q - w.min(orifice * 0.1)).abs() < 1e-15, "{q} {w}");
+    // A curve that does not start at (0, 0) is refused.
+    let mut bad = st.clone();
+    bad.kind = StructureKind::Exchange {
+        crest: 1.0,
+        weir,
+        orifice,
+        capture: Some(vec![(0.01, 0.0), (0.1, 0.05)]),
+    };
+    assert!(bad.validate().is_err());
+    assert!(st.validate().is_ok());
 }
 
 /// A random EPA SWMM orifice, side or bottom, with its crest at `crest`.
@@ -1842,6 +1910,7 @@ fn an_exchange_without_a_weir_is_the_orifice_alone() {
             crest: 1.0,
             weir: f64::INFINITY,
             orifice,
+            capture: None,
         },
     };
     assert!(st(0.0, 0.0).validate().is_ok());

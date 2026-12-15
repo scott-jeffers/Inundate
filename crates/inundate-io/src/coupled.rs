@@ -238,6 +238,10 @@ struct RawManhole {
     #[serde(default)]
     cw: Option<f64>,
     co: f64,
+    /// Capture curve `[head over the rim (m), flow (m³/s)]` from `[0, 0]`: the inlet's flow
+    /// into the manhole in place of the weir (spec 7); absent for the weir or orifice law.
+    #[serde(default)]
+    capture: Option<Vec<[f64; 2]>>,
 }
 
 /// An edge inflow into one cell: the cell, its share of the hydrograph, and the hydrograph
@@ -547,6 +551,11 @@ pub fn parse_coupling_in(json: &str, base: &std::path::Path) -> Result<CoupledMo
                         .cw
                         .map_or(f64::INFINITY, |c| c * share * m.perimeter * root2g),
                     orifice: m.co * share * m.area * root2g,
+                    // A cell's share of the opening takes that share of the capture.
+                    capture: m
+                        .capture
+                        .as_ref()
+                        .map(|c| c.iter().map(|&[h, q]| (h, q * share)).collect()),
                 },
             };
             st.validate()
@@ -1786,6 +1795,54 @@ mod tests {
         assert!(imbalance.abs() < 1e-9, "imbalance {imbalance}");
         assert!(q4 < 0.0 && q1 < 0.0, "exchange {q4} and {q1}");
         assert!((s4 - s1).abs() < 1e-3 * s1, "surface {s4} against {s1}");
+    }
+
+    #[test]
+    fn a_capture_curve_sets_the_intake_and_is_spread_with_the_footprint() {
+        // A curve far below the weir and orifice: the intake follows it, and with the opening
+        // spread over four cells each link takes a quarter of it, so the total is the same.
+        let curve = r#""co": 0.6, "capture": [[0, 0], [0.5, 0.002]]"#;
+        let one = YARD.replace(r#""co": 0.6"#, curve);
+        let four = one.replace(
+            "\"duration_s\": 900",
+            "\"duration_s\": 900, \"inlet_footprint\": true",
+        );
+        let intake = |text: &str| {
+            let mut cm = parse_coupling(text).expect("parses");
+            let mut s = cm.initial_state();
+            let (csv, sum) = simulate_coupled(&mut cm, &mut s, 10.0, 0.9, &StepOptions::default())
+                .expect("runs");
+            assert!(sum.mass_error < 1e-9, "{sum:?}");
+            let q: f64 = csv
+                .lines()
+                .find(|l| l.starts_with("60,M1,exchange,"))
+                .and_then(|l| l.split(',').nth(10))
+                .and_then(|v| v.parse().ok())
+                .expect("exchange row");
+            (q, accounts(&csv, "60")[0])
+        };
+        let (q1, s1) = intake(&one);
+        let (q4, s4) = intake(&four);
+        let (q0, _) = intake(YARD);
+        assert!(q1 < 0.0 && q4 < 0.0, "{q1} {q4}");
+        // Into the manhole at no more than the curve's flow at the surface's head.
+        assert!(-q1 <= 0.002 * (0.2 - 0.05) / 0.5 + 1e-12, "{q1}");
+        assert!(
+            q0 < q1,
+            "the curve takes less than the weir and orifice: {q0} {q1}"
+        );
+        assert!(
+            (q4 - q1).abs() < 1e-6 && (s4 - s1).abs() < 1e-6 * s1,
+            "{q1} {q4} {s1} {s4}"
+        );
+        let bad = YARD.replace(
+            r#""co": 0.6"#,
+            r#""co": 0.6, "capture": [[0.1, 0], [0.5, 1]]"#,
+        );
+        assert!(matches!(
+            parse_coupling(&bad),
+            Err(ModelError::Unsupported(_))
+        ));
     }
 
     #[test]

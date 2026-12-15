@@ -47,9 +47,26 @@ Instructions on `f74f360_1h.inp`: 18.50 × 10⁹ → 16.54 × 10⁹ (−11 %). A
 | Predict the first pass's levels by extrapolating the last step's change, in place of the explicit Euler step | Re-solves 593 → 616. Rejected. |
 | Judge a conduit by the flow change its area change makes, `θ Δt g ΔĀ Δη / L`, against `3 × 10⁻³ A_full √(g D)` | Counted only: steps needing a re-solve 593 → 416. The drop along a steep pipe makes `Δη` large, so steep shallow pipes still trigger. Not pursued. |
 
+## After the closed form: what the pressure passes cost (2026-12-15, later)
+
+On `main` at `1cb8600` (PR 169), `f74f360_1h.inp`, best of 3. The reference is the same build with the pressure tolerance at 10⁻⁶ of full area and up to 60 passes; depths are compared at every 60 s report.
+
+| Pressure passes | Wall | Node RMS vs reference: median, p99, max | Largest difference |
+| :--- | ---: | :--- | ---: |
+| up to 8 (spec 4.2, `main`) | 1.44 s | 1.4 × 10⁻⁵, 9.6 × 10⁻⁴, 3.2 × 10⁻³ m | 0.025 m |
+| up to 2 | 1.31 s | 1.2 × 10⁻⁴, 9.4 × 10⁻², 0.40 m | 1.21 m |
+| 1 (no re-solve) | 0.96 s | 1.1 × 10⁻⁴, 6.4 × 10⁻³, 0.071 m | 0.36 m |
+
+Dropping the re-solve would take a third off the run, but the depths move 7 times as far from the converged solution at the 99th percentile (100 times with two passes), and the pressurization-front test fails (`bellinge-step-cost.md`). It stays. The largest differences are at the G70F11P pump station, whose pumps switch a step earlier or later.
+
+| Also tried | Result |
+| :--- | :--- |
+| From the second re-solve on, take the pressure levels halfway between the last two passes (damping the 23 steps that cycle to the 8-pass cap) | Re-solves −19 % (`f74f360_1h`) and −7 % (whole network); wall time −6 % and 0 %, within the ±4 % spread of identical builds. The converged solution it reaches differs from the undamped one by 0.65 m at the G70F11P wet well (pump timing). Rejected. |
+| Reuse a row's `(V, P, Q)` within a plain Newton solve when its level has not changed (51 % of evaluations repeat the volume's last level, 18 % within one solve) | Bit-identical, wall time +0.4 %, +1.5 %, −0.6 %: no gain. Rejected. |
+
 ## What is left
 
-The remaining gap is the work per step: about 3.6 network solves to a 10⁻¹² tolerance with exact geometry, against EPA SWMM's few cheap Picard sweeps over tabulated geometry. The levers are the ones `docs/results/bellinge-step-cost.md` named: the pressure re-solve test (now known to be driven by nearly dry small pipes whose weight flips), pass B (structure laws inside the nonlinear solve), and the Newton tolerance. Each is a change to the method.
+The remaining gap is the work per step: about 3.6 network solves to a 10⁻¹² tolerance with exact geometry, against EPA SWMM's few cheap Picard sweeps over tabulated geometry. The levers are the ones `docs/results/bellinge-step-cost.md` named: the pressure re-solve (a third of the run, measured above, and needed for accuracy), pass B (structure laws inside the nonlinear solve, spec 6.1), and the Newton tolerance. Each is a change to the method.
 
 ## Reproduce
 

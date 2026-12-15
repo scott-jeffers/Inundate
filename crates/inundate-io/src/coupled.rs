@@ -1466,10 +1466,12 @@ const NETWORK_STEP_DIRECT_ROWS: usize = 2000;
 /// implicit surface's (`docs/design/explicit-surface.md`).
 const MIN_ISLAND_RINGS: usize = 2;
 
-/// A coupled step split in two (spec 4.5, `docs/design/explicit-surface.md`): the network's
-/// implicit step, with the surface cells its links touch, and an island of cells around each
-/// cell a network node exchanges with, as volumes joined by their faces; then the explicit
-/// surface over the same interval, with the island faces left as the network step set them.
+/// A coupled step split in two (spec 4.5, `docs/design/explicit-surface.md`): the
+/// explicit surface, with the island faces left as the network step sets them and the
+/// network step's cells held at their levels; then the network's implicit step over the same
+/// interval, with the surface cells its links touch, and an island of cells around each cell a
+/// network node exchanges with, as volumes joined by their faces, which takes the water the
+/// surface step brought those cells as a source.
 struct Split {
     surface: ExplicitSurface,
     opts: ExplicitOptions,
@@ -1567,7 +1569,13 @@ impl Split {
         for &k in &faces {
             frozen[k] = true;
         }
-        let surface = ExplicitSurface::new(net, nodes, &frozen)?;
+        // The network step's cells are held in the surface step: their levels are the
+        // network step's to set.
+        let mut held = vec![false; ncell];
+        for &i in &cells {
+            held[i - nodes] = true;
+        }
+        let surface = ExplicitSurface::new(net, nodes, &frozen)?.with_held(&held);
         let map_face = |k: Option<usize>| k.and_then(|k| faces.binary_search(&k).ok());
         let outside = |k: Option<usize>| k.filter(|k| faces.binary_search(k).is_err());
         let outer = faces
@@ -1671,6 +1679,23 @@ impl Split {
         dt: f64,
         opts: &StepOptions,
     ) -> Result<(inundate_hydraulics::step::StepReport, ExplicitReport), String> {
+        // The surface step first, with the network step's cells held at their levels; the
+        // water their faces and sources bring them over the step is then the network step's
+        // source, so the network step leaves them, and the report, consistent (design
+        // Section 3).
+        let mut held_net = vec![0.0; self.surface.cells()];
+        let e = self.surface.advance(
+            &mut state.eta,
+            &mut state.q,
+            &sources[self.nodes..],
+            dt,
+            opts.g,
+            &ExplicitOptions {
+                threads: opts.newton.threads,
+                ..self.opts
+            },
+            &mut held_net,
+        );
         self.refresh(net);
         let links = self.sub.conduits.len() + self.sub.structures.len();
         for (f, out) in self.sub.faces.iter_mut().zip(&self.outer) {
@@ -1680,7 +1705,7 @@ impl Split {
         let sub_sources: Vec<f64> = sources[..self.nodes]
             .iter()
             .copied()
-            .chain(self.cells.iter().map(|_| 0.0))
+            .chain(self.cells.iter().map(|&i| held_net[i - self.nodes] / dt))
             .collect();
         // The network step is small (the network and its islands): threads only cost it
         // (`docs/results/explicit-surface.md`).
@@ -1699,17 +1724,6 @@ impl Split {
             state.q[links + f] = s.q[links + k];
         }
         state.conduit_area = s.conduit_area;
-        let e = self.surface.advance(
-            &mut state.eta,
-            &mut state.q,
-            &sources[self.nodes..],
-            dt,
-            opts.g,
-            &ExplicitOptions {
-                threads: opts.newton.threads,
-                ..self.opts
-            },
-        );
         r.boundary_inflow += e.boundary_inflow - e.boundary_outflow;
         r.boundary_outflow += e.boundary_outflow;
         r.mass_error += e.unmet_sinks;

@@ -4,6 +4,8 @@
 
 ## Symmetric split: tried, not adopted (2026-12-15)
 
+*Correction (Update 12, same day):* the 1.3 m grid's implicit run at 0.5 s steps puts M4 and M5 peaks at 0.970 and 1.090 m. The symmetric split's peaks below (0.98 m) are those; the implicit surface's at its default steps (1.50 m) were off by its own step error. The split adopted instead (surface first, network-step cells held) needs no second network step and matches the 0.5 s reference at 0.5 s steps.
+
 The accuracy check above traced the explicit surface's local depth differences (4 to 8 cm at the upstream edge of manhole islands and at the outflow points) to the network-then-surface split. A symmetric (Strang) split was tried: half the network step, the surface step, then the other half, in as many equal steps as the network's Courant limit asks for after the surface step (branch `explicit-symmetric-split`, option `--symmetric-split`). Same grids, runs and script as the accuracy check; the default explicit output was unchanged.
 
 Against the 0.5 s implicit reference (h20 to h5) and, on the 1.3 m grid, against the implicit surface at its default steps:
@@ -309,3 +311,28 @@ python3 scripts/small1d2d/compare.py ref05.csv implicit.csv explicit.csv --opens
 ## Update 11: the default for coupled runs (2026-12-15)
 
 Scott chose to make the explicit surface the default for `inundate couple` after the accuracy check above (spec Section 12, decision 9). `--implicit-surface` runs the implicit surface, whose results are unchanged; `--explicit-surface` is still accepted. The Benchmark1D2D gate in CI now scores the default (explicit) run in full and the implicit one with `COUPLE_FLAGS=--implicit-surface`. `scripts/small1d2d/bench.py`, `inlet_probe.py` and `exchange_probe.py` pass `--implicit-surface` where they ran the implicit surface before, so their recorded results stand. The library's `CoupledModel` still defaults to the implicit surface, so the Rust tests are unchanged.
+
+## Update 12: the surface step first, with the network step's cells held (2026-12-15)
+
+The accuracy check above traced the explicit surface's 4 to 8 cm cell-depth differences to the order of the split: the network step, then the surface step, with the report after the second. Each sync step now runs the surface step first, with the network step's cells (islands, link cells, outflow-point cells) held at their levels; the water their faces and rain bring them is counted and handed to the network step as a source (design Section 3, spec 4.5). The network step's outflow limiter now counts a negative source against the volume's water (spec 4.2); the implicit surface's output is byte-identical to main's on plane_h10, plane_h5 and plane_h5 with `--inlet-footprint` (4 threads), so no implicit run had one.
+
+Same grids and runs as the accuracy check, branch `explicit-island-bias` against main `bcac580`; `scripts/small1d2d/accuracy.py`. "Before" is main's explicit surface, "after" this change, both at default steps, 4 threads.
+
+**Against the implicit surface at 0.5 s steps (the reference):**
+
+| grid | run | manhole peak diff (m) | manhole worst RMS / max (m) | cell depth RMS / max (m) | wet cells diff (most) |
+| :--- | :--- | ---: | ---: | ---: | ---: |
+| h20 | before | 0.004 | 0.025 / 0.176 | 0.0016 / 0.038 | 46 of 722 |
+| h20 | after | 0.001 | 0.049 / 0.327 | 0.0003 / 0.008 | 46 |
+| h10 | before | 0.009 | 0.029 / 0.214 | 0.0015 / 0.050 | 127 of 3,042 |
+| h10 | after | 0.000 | 0.024 / 0.176 | 0.0002 / 0.012 | 125 |
+| h5 | before | 0.039 | 0.024 / 0.176 | 0.0012 / 0.052 | 226 of 11,250 |
+| h5 | after | 0.023 | 0.024 / 0.176 | 0.0001 / 0.012 | 227 |
+
+The largest cell difference falls from 4 to 5 cm to about 1 cm, and the cell RMS to the implicit surface's own at its default steps (0.1 to 0.6 mm, accuracy check). Manhole errors are the same order as before, and as the implicit surface's at its default steps (h20: 0.049 / 0.365). On plane_h5's deck with `--inlet-footprint` (f5), against the implicit surface at default steps: cell max 0.052 → 0.008 m, manhole worst RMS 0.021 → 0.012 m.
+
+**At 0.5 s steps the split matches the reference.** Run at the reference's own steps (`--dt-max 0.5`), the explicit surface sits within 3 to 7 mm RMS of it on manholes (worst max 0.046 m on h20) and within 3 to 6 mm on every cell, on all three grids.
+
+**The 1.3 m grid (h2): default steps are in the wrong regime, for both surfaces.** The implicit surface at 0.5 s steps took 822 s (4 threads). Its M4 and M5 peaks are 0.970 and 1.090 m; at default steps (about 1.3 s, Courant-limited) the implicit surface gives 1.499 and 1.470 m, main's explicit 1.477 and 1.450, this change 1.480 and 1.451. The explicit surface at `--dt-max` 1, 0.5 and 0.25 s gives M4 peaks of 1.480, 0.972 and 0.972 m: a jump between 1 and 0.5 s, not a gradual convergence. In the runs at 1 s, M3's intake runs about 13 % higher from t ≈ 1,140 s, M3 fills to its rim sooner and takes less, more street water reaches M4, and the surcharged pipes downstream back up into M3's outlet pipe (P3 carries 0.38 instead of 0.42 m³/s), which holds M3 full: a feedback with two outcomes, and the step decides which. At 0.5 s steps this change matches the reference to 0.002 m RMS on manholes and 0.003 m on cells. So the 0.3 to 0.5 m that the symmetric split's M4 peak differed from the implicit surface on this grid (section above) was the implicit surface's step error, not the symmetric split's: the symmetric split's peaks (0.980 and 1.097 m) are the reference's. Why a 1 s step tips M3's intake is not yet known; it is the next thing to look at, since it affects both surfaces at default steps.
+
+**Speed.** One thread, best of 3, idle 4-CPU VM, same session: plane_h10 0.52 s before, 0.50 s after; plane_h5 3.39 s before, 3.33 s after. No measurable cost.

@@ -2795,7 +2795,7 @@ fn solve_links(
         }
         let mut factor: Vec<f64> = (0..nv)
             .map(|i| {
-                let avail = vol_n[i] + dt * sources[i].max(0.0);
+                let avail = (vol_n[i] + dt * sources[i]).max(0.0);
                 if out[i] > avail { avail / out[i] } else { 1.0 }
             })
             .collect();
@@ -2822,7 +2822,7 @@ fn solve_links(
                 }
                 let mut settled = true;
                 for i in 0..nv {
-                    let avail = vol_n[i] + dt * sources[i].max(0.0) + inflow[i];
+                    let avail = (vol_n[i] + dt * sources[i]).max(0.0) + inflow[i];
                     let next = if out[i] > avail { avail / out[i] } else { 1.0 };
                     if next != f[i] {
                         settled = false;
@@ -3180,7 +3180,7 @@ fn solve_links(
             }
             for (j, moved, _) in &mut t {
                 let u = upstream(*j);
-                let avail = vol_n[u] + dt * sources[u].max(0.0);
+                let avail = (vol_n[u] + dt * sources[u]).max(0.0);
                 let n_opts = &opts.newton;
                 let tol = n_opts.atol_level * (net.volumes[u].full_area() + slope[u])
                     + n_opts.rtol * (avail + sent[u] + carried[u])

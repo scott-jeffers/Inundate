@@ -1488,6 +1488,10 @@ struct Split {
     /// The network step's volumes and faces; its conduits and structures are copied from the
     /// model's before each step, as controls change their settings.
     sub: Network,
+    /// Per surface cell, the network step's own rate of change of its water in the last
+    /// step (its exchange with the network and its islands' inner faces), m³/s: the held
+    /// cells' extra source in the next surface step (design Section 3). Empty at first.
+    held_src: Vec<f64>,
 }
 
 impl Split {
@@ -1619,6 +1623,7 @@ impl Split {
             faces,
             outer,
             sub,
+            held_src: Vec::new(),
         })
     }
 
@@ -1679,10 +1684,11 @@ impl Split {
         dt: f64,
         opts: &StepOptions,
     ) -> Result<(inundate_hydraulics::step::StepReport, ExplicitReport), String> {
-        // The surface step first, with the network step's cells held at their levels; the
-        // water their faces and sources bring them over the step is then the network step's
-        // source, so the network step leaves them, and the report, consistent (design
-        // Section 3).
+        // The surface step first, with the network step's cells held: they move within it, with
+        // the network step's own rate from the last step as an extra source, and go back to
+        // their levels at its end; the water their faces and sources brought them over the
+        // step is then the network step's source, so the network step leaves them, and the
+        // report, consistent (design Section 3).
         let mut held_net = vec![0.0; self.surface.cells()];
         let e = self.surface.advance(
             &mut state.eta,
@@ -1695,6 +1701,7 @@ impl Split {
                 ..self.opts
             },
             &mut held_net,
+            &self.held_src,
         );
         self.refresh(net);
         let links = self.sub.conduits.len() + self.sub.structures.len();
@@ -1702,6 +1709,7 @@ impl Split {
             f.beyond = out.map(|k| k.map(|k| state.q[links + k]));
         }
         let mut s = self.sub_state(state);
+        let before: Vec<f64> = self.cells.iter().map(|&i| state.eta[i]).collect();
         let sub_sources: Vec<f64> = sources[..self.nodes]
             .iter()
             .copied()
@@ -1724,6 +1732,13 @@ impl Split {
             state.q[links + f] = s.q[links + k];
         }
         state.conduit_area = s.conduit_area;
+        self.held_src.resize(self.surface.cells(), 0.0);
+        for (k, &i) in self.cells.iter().enumerate() {
+            let c = i - self.nodes;
+            let gained =
+                self.surface.cell_volume(c, state.eta[i]) - self.surface.cell_volume(c, before[k]);
+            self.held_src[c] = (gained - held_net[c]) / dt;
+        }
         r.boundary_inflow += e.boundary_inflow - e.boundary_outflow;
         r.boundary_outflow += e.boundary_outflow;
         r.mass_error += e.unmet_sinks;

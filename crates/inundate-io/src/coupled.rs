@@ -242,6 +242,10 @@ struct RawManhole {
     /// into the manhole in place of the weir (spec 7); absent for the weir or orifice law.
     #[serde(default)]
     capture: Option<Vec<[f64; 2]>>,
+    /// Radius (m) of the disc of cells the capture curve's links spread over, centred on the
+    /// manhole, in place of its opening (spec 7); needs `capture`.
+    #[serde(default)]
+    capture_radius: Option<f64>,
 }
 
 /// An edge inflow into one cell: the cell, its share of the hydrograph, and the hydrograph
@@ -526,7 +530,26 @@ pub fn parse_coupling_in(json: &str, base: &std::path::Path) -> Result<CoupledMo
         }
         // The cells it exchanges with and each one's share of its opening: the cell holding
         // its point, or with `inlet_footprint` the cells under its opening (spec 7).
-        let shares = if raw.inlet_footprint {
+        if let Some(r) = m.capture_radius
+            && (m.capture.is_none() || !(r.is_finite() && r > 0.0))
+        {
+            return Err(ModelError::Unsupported(format!(
+                "manhole {}: capture_radius needs a capture curve and a positive radius",
+                m.id
+            )));
+        }
+        let shares = if let Some(r) = m.capture_radius {
+            footprint_shares(
+                m.x,
+                m.y,
+                std::f64::consts::PI * r * r,
+                sf.x0,
+                sf.y0,
+                dx,
+                grid.nx,
+                grid.ny,
+            )
+        } else if raw.inlet_footprint {
             footprint_shares(m.x, m.y, m.area, sf.x0, sf.y0, dx, grid.nx, grid.ny)
         } else {
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -1835,6 +1858,20 @@ mod tests {
             (q4 - q1).abs() < 1e-6 && (s4 - s1).abs() < 1e-6 * s1,
             "{q1} {q4} {s1} {s4}"
         );
+        // Spread over a disc of 1.2 m radius: the cells under it share the same curve.
+        let ring = one.replace(
+            r#"[0.5, 0.002]]"#,
+            r#"[0.5, 0.002]], "capture_radius": 1.2"#,
+        );
+        let cm = parse_coupling(&ring).expect("parses");
+        assert!(cm.exchanges[0].1.len() >= 4, "{:?}", cm.exchanges);
+        let (qr, _) = intake(&ring);
+        assert!((qr - q1).abs() < 1e-6, "{qr} {q1}");
+        let no_curve = YARD.replace(r#""co": 0.6"#, r#""co": 0.6, "capture_radius": 1.2"#);
+        assert!(matches!(
+            parse_coupling(&no_curve),
+            Err(ModelError::Unsupported(_))
+        ));
         let bad = YARD.replace(
             r#""co": 0.6"#,
             r#""co": 0.6, "capture": [[0.1, 0], [0.5, 1]]"#,

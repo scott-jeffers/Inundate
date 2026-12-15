@@ -51,14 +51,16 @@ def case(work, d, a):
             f.write(" ".join(f"{ground((i + 0.5) * d, y0 + (j + 0.5) * d):.6f}"
                              for i in range(nx)) + "\n")
     open(os.path.join(work, "network.inp"), "w").write(NET)
-    mh = {"id": "M1", "x": a.x, "y": 100.0, "crest": 99.8, "area": 1.0,
+    mh = {"id": "M1", "x": a.x, "y": 100.0, "crest": 99.8, "area": getattr(a, "area", 1.0),
           "perimeter": 2 * math.sqrt(math.pi), "co": 0.65}
     if a.cw is not None:
         mh["cw"] = a.cw
     if a.capture:
         mh["capture"] = json.load(open(a.capture))
+    if getattr(a, "capture_radius", None):
+        mh["capture_radius"] = a.capture_radius
     c = {"surface": {"x0": 0.0, "x1": a.length, "y0": y0, "y1": y0 + ny * d, "cell_size": d,
-                     "sub": 1, "manning_n": 0.015,
+                     "sub": 1, "manning_n": getattr(a, "n", 0.015),
                      "bed": {"type": "ascii_grid", "path": "bed.asc"},
                      "boundaries": {"left": {"type": "inflow", "series": [[0, a.q], [1e9, a.q]]},
                                     "right": "wall", "top": "wall", "bottom": "wall"}},
@@ -103,6 +105,10 @@ def main():
     ap.add_argument("--length", type=float, default=40.0, help="domain length (m)")
     ap.add_argument("--width", type=float, default=20.0, help="domain width across the street (m)")
     ap.add_argument("--footprint", action="store_true")
+    ap.add_argument("--area", type=float, default=1.0, help="manhole opening area (m²)")
+    ap.add_argument("--n", type=float, default=0.015, help="Manning's n of the ground")
+    ap.add_argument("--capture-radius", type=float, default=None,
+                    help="spread the capture curve over a disc of this radius (m)")
     ap.add_argument("--duration", type=float, default=1200.0)
     a = ap.parse_args()
     print("| cell (m) | intake (m³/s) | share of inflow | depth in manhole cell (m) | wall (s) |")

@@ -151,6 +151,31 @@ impl CustomCurve {
         self.w_lo[k] + (h - y0) / (y1 - y0) * (self.w_hi[k] - self.w_lo[k])
     }
 
+    /// `∫ A dh` from `lo` to `hi`, `0 ≤ lo ≤ hi ≤ full`, exactly, piece by piece. On piece `k`
+    /// the width is linear, so the area is the quadratic `A_k + w_k t + s_k t² / 2` of
+    /// [`CustomCurve::area_perim`], `t` the depth above knot `k` and `s_k` the width's slope.
+    fn area_integral(&self, lo: f64, hi: f64) -> f64 {
+        let mut total = 0.0;
+        let mut k = self.piece(lo);
+        loop {
+            let (y0, y1) = (self.knots[k], self.knots[k + 1]);
+            let (ta, tb) = (lo.max(y0) - y0, hi.min(y1) - y0);
+            if tb > ta {
+                let w0 = self.w_lo[k];
+                let sl = (self.w_hi[k] - w0) / (y1 - y0);
+                total += (tb - ta)
+                    * (self.area[k]
+                        + 0.5 * w0 * (ta + tb)
+                        + sl / 6.0 * (ta * ta + ta * tb + tb * tb));
+            }
+            if hi <= y1 || k + 2 >= self.knots.len() {
+                break;
+            }
+            k += 1;
+        }
+        total
+    }
+
     /// Exact area and wetted perimeter (no lid) at `h` in `[0, full]`.
     fn area_perim(&self, h: f64) -> (f64, f64) {
         let k = self.piece(h);
@@ -956,16 +981,20 @@ impl Shape {
     }
 
     /// `∫ A dh` from `lo` to `hi` (`0 ≤ lo ≤ hi`), the full area above full depth, in closed
-    /// form where the shape has one: an `IRREGULAR` transect, whose area is piecewise
-    /// quadratic in depth. `None` for other shapes.
+    /// form where the shape has one: an `IRREGULAR` transect or a `CUSTOM` polyline, whose
+    /// areas are piecewise quadratic in depth. `None` for other shapes.
     #[must_use]
     pub fn area_integral(&self, lo: f64, hi: f64) -> Option<f64> {
-        let t = self.transect.as_ref()?;
+        if self.transect.is_none() && self.curve.is_none() {
+            return None;
+        }
         let yf = self.y_full;
-        let below = if lo < yf {
+        let below = if lo >= yf {
+            0.0
+        } else if let Some(t) = self.transect.as_ref() {
             t.area_integral(lo, hi.min(yf))
         } else {
-            0.0
+            self.curve.as_ref()?.area_integral(lo, hi.min(yf))
         };
         Some(below + self.a_full * (hi - lo.max(yf)).max(0.0))
     }
@@ -1588,6 +1617,41 @@ mod tests {
                     let (x0, x1) = (f64::from(i) * dl, f64::from(i + 1) * dl);
                     let y = tab[i_] + (x - x0) * (tab[i_ + 1] - tab[i_]) / dl;
                     assert!(y + (x - x0) * (x - x1) / (dl * dl) * c > 0.0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn custom_area_integral_matches_quadrature() {
+        // A ledge, a widening and a narrowing piece, and a curve that starts above the invert.
+        let shapes = [
+            Shape::custom(2.0, &[(0.0, 0.2), (0.3, 1.0), (0.5, 1.1), (0.9, 0.4)]).expect("ok"),
+            Shape::custom(1.5, &[(0.2, 0.6), (0.7, 0.8), (1.4, 0.0)]).expect("ok"),
+            Shape::custom(1.0, &[(0.0, 0.5), (0.4, 0.5), (0.4, 1.0), (1.0, 0.2)]).expect("ok"),
+        ];
+        for (case, s) in shapes.iter().enumerate() {
+            let full = s.depth();
+            let scale = s.full_area().max(1.0);
+            for i in 0..=20 {
+                let h = full * f64::from(i) / 17.0;
+                for j in 0..=8 {
+                    let lo = h * f64::from(j) / 8.0;
+                    let hi = h + 0.3 * full;
+                    let exact = s.area_integral(lo, hi).expect("custom");
+                    let mut edges = vec![lo];
+                    edges.extend(s.knots().into_iter().filter(|&k| k > lo && k < hi));
+                    edges.push(hi);
+                    let quad: f64 = edges
+                        .windows(2)
+                        .map(|e| {
+                            crate::adaptive_gauss8(&|y| s.area(y), e[0], e[1], 1e-14 * scale, 40)
+                        })
+                        .sum();
+                    assert!(
+                        (exact - quad).abs() < 1e-12 * scale * (hi - lo + 1e-3),
+                        "case {case}: integral {lo}..{hi}: {exact} vs {quad}"
+                    );
                 }
             }
         }

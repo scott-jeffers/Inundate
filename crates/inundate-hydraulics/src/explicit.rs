@@ -6,7 +6,7 @@
 //! A prototype, off by default: the implicit surface of [`crate::step`] is the engine's own.
 
 use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize};
 use std::sync::{Arc, Mutex};
 
 use inundate_geom::{Pixels, VolumeFn};
@@ -361,14 +361,15 @@ impl ExplicitSurface {
                 sh.vol.set(c, geo.cells[c].volume(e));
             }
             sh.src.set(c, sources[c]);
-            sh.factor.set(c, 1.0);
-            sh.unmet.set(c, 0.0);
         }
         let moved = &plan.moved;
         let at_moved = |s: Side| matches!(s, Side::Cell(c) if moved[c]);
-        for (k, &x) in q.iter().enumerate() {
+        // Only the faces at a fixed head carry boundary flow.
+        for &k in &plan.heads {
             sh.inflow.set(k, 0.0);
             sh.outflow.set(k, 0.0);
+        }
+        for (k, &x) in q.iter().enumerate() {
             let f = &geo.faces[k];
             if primed
                 && sh.q.get(k).to_bits() == x.to_bits()
@@ -416,8 +417,15 @@ impl ExplicitSurface {
             rep.limited += r.limited;
             rep.over_limit += r.over_limit;
         }
-        rep.unmet_sinks = (0..nc).map(|c| sh.unmet.get(c)).sum();
-        for k in 0..nf {
+        // Sinks a cell could not supply are rare: the cells are summed, and cleared for the
+        // next sync step, only when there were some.
+        if sh.any_unmet.swap(false, Relaxed) {
+            rep.unmet_sinks = (0..nc).map(|c| sh.unmet.get(c)).sum();
+            for c in 0..nc {
+                sh.unmet.set(c, 0.0);
+            }
+        }
+        for &k in &plan.heads {
             rep.boundary_inflow += sh.inflow.get(k);
             rep.boundary_outflow += sh.outflow.get(k);
         }
@@ -575,6 +583,7 @@ impl Geo {
                         // A sink the cell could not supply (the limiter keeps transfers
                         // within what a cell holds).
                         sh.unmet.set(c, sh.unmet.get(c) - v);
+                        sh.any_unmet.store(true, Relaxed);
                         v = 0.0;
                     }
                     vol.set(c, v);
@@ -888,6 +897,10 @@ impl Geo {
                 t += delta * cycle as f64;
             }
         }
+        // The limiter's factors of the last step go back to one, for the next sync step.
+        for &c in &was_touched {
+            sh.factor.set(c, 1.0);
+        }
         rep
     }
 }
@@ -956,6 +969,8 @@ struct Shared {
     tier: Vec<AtomicU32>,
     factor: Floats,
     unmet: Floats,
+    /// Whether any cell has an unmet sink in this sync step.
+    any_unmet: AtomicBool,
     inflow: Floats,
     outflow: Floats,
     /// Each face's flow and advecting velocity at the end of the last base step: what
@@ -1059,6 +1074,9 @@ struct Plan {
     primed: bool,
     /// Scratch: the cells whose level differs from the one the last advance left.
     moved: Vec<bool>,
+    /// The faces with a fixed head on a side, in increasing order: the only ones whose
+    /// boundary inflow and outflow can be other than zero.
+    heads: Vec<usize>,
 }
 
 impl Plan {
@@ -1107,6 +1125,7 @@ impl Plan {
             tier: (0..nc).map(|_| AtomicU32::new(0)).collect(),
             factor: Floats::filled(nc, 1.0),
             unmet: Floats::filled(nc, 0.0),
+            any_unmet: AtomicBool::new(false),
             inflow: Floats::filled(nf, 0.0),
             qs: Floats::filled(nf, 0.0),
             us: Floats::filled(nf, 0.0),
@@ -1172,6 +1191,13 @@ impl Plan {
             workers,
             primed: false,
             moved: vec![false; nc],
+            heads: geo
+                .faces
+                .iter()
+                .enumerate()
+                .filter(|(_, f)| matches!(f.from, Side::Head(_)) || matches!(f.to, Side::Head(_)))
+                .map(|(k, _)| k)
+                .collect(),
         }
     }
 }

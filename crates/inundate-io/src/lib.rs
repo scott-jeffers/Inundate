@@ -10,6 +10,7 @@
 
 pub mod controls;
 pub mod coupled;
+mod fixed;
 pub mod hydrology;
 pub mod inp;
 pub use inundate_hydrology::mathexpr;

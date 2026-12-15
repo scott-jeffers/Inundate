@@ -1570,6 +1570,9 @@ pub struct SolverWork {
     pub pass_b_resolves: usize,
     /// Solves after culverts entered or left inlet control (spec 6.1).
     pub culvert_resolves: usize,
+    /// Solves after a volume the explicit-outflow limiter had left alone emptied below its
+    /// bed (spec 4.2).
+    pub limiter_resolves: usize,
 }
 
 impl SolverWork {
@@ -1600,6 +1603,7 @@ impl SolverWork {
         self.regime_resolves += w.regime_resolves;
         self.pass_b_resolves += w.pass_b_resolves;
         self.culvert_resolves += w.culvert_resolves;
+        self.limiter_resolves += w.limiter_resolves;
     }
 
     /// Solves after a step's first, of all causes.
@@ -1610,6 +1614,7 @@ impl SolverWork {
             + self.regime_resolves
             + self.pass_b_resolves
             + self.culvert_resolves
+            + self.limiter_resolves
     }
 
     /// The breakdown of the counts, as `inundate` prints it after its work line: the
@@ -1618,7 +1623,7 @@ impl SolverWork {
     pub fn breakdown(&self) -> String {
         format!(
             "plain Newton {} linear solves ({} local), {} cg iterations; {} unconverged linear solves; \
-re-solves {} pressure, {} reversal, {} regime, {} pass B, {} culvert",
+re-solves {} pressure, {} reversal, {} regime, {} pass B, {} culvert, {} limiter",
             self.plain_linear_solves,
             self.local_linear_solves,
             self.plain_cg_iterations,
@@ -1627,7 +1632,8 @@ re-solves {} pressure, {} reversal, {} regime, {} pass B, {} culvert",
             self.reversal_resolves,
             self.regime_resolves,
             self.pass_b_resolves,
-            self.culvert_resolves
+            self.culvert_resolves,
+            self.limiter_resolves
         )
     }
 }
@@ -2420,24 +2426,39 @@ fn step_once(
         c[j] = k / (theta_j * dt);
         q_old[j] = q_now;
     }
-    let sol = solve_links(
-        net,
-        state,
-        sources,
-        dt,
-        opts,
-        &ends,
-        nc,
-        net.structures.len(),
-        &th,
-        &big_g,
-        &c,
-        &q_old,
-        guess,
-        culverts,
-        vol_n,
-        bed,
-    )?;
+    let solve = |lazy: bool, culverts: &mut CulvertPasses| {
+        solve_links(
+            net,
+            state,
+            sources,
+            dt,
+            opts,
+            &ends,
+            nc,
+            net.structures.len(),
+            &th,
+            &big_g,
+            &c,
+            &q_old,
+            guess,
+            culverts,
+            vol_n,
+            bed,
+            lazy,
+        )
+    };
+    // Surface cells are limited only where the solve needs it (spec 4.2). If that solve
+    // fails, the step is solved again with every volume limited as before.
+    let sol = {
+        let mut tried = culverts.clone();
+        match solve(true, &mut tried) {
+            Ok(s) => {
+                *culverts = tried;
+                s
+            }
+            Err(_) => solve(false, culverts)?,
+        }
+    };
     let v_new: f64 = (0..nv).map(|i| net.volumes[i].volume(sol.eta[i])).sum();
     let mass_error = v_new - v_old - dt * sources.iter().sum::<f64>() - sol.boundary_inflow;
     state.eta = sol.eta;
@@ -2500,6 +2521,7 @@ fn solve_links(
     culverts: &mut CulvertPasses,
     vol_n: &[f64],
     bed: &[f64],
+    lazy: bool,
 ) -> Result<Solved, SolveError> {
     // One-way links (outlets and pumps, spec 6.1) whose new flow comes out negative are closed
     // and the step is solved again. Structures between two volumes whose regime changes within
@@ -2684,6 +2706,14 @@ fn solve_links(
     let mut transfers: Option<Vec<(usize, f64, f64)>> = None;
     // Levels of the last solve in this step: pass A, or a solve before a one-way re-solve.
     let mut last: Option<Vec<f64>> = None;
+    // Only surface cells (pixel volumes) wait for the solve: their faces' explicit parts
+    // leave out gravity, which the solve adds (spec 4.2).
+    let mut limit_on: Vec<bool> = net
+        .volumes
+        .iter()
+        .map(|v| !(lazy && matches!(v, VolumeFn::Pixels(_))))
+        .collect();
+    let mut cand: Vec<f64> = Vec::new();
     loop {
         let mut big_g = big_g.to_vec();
         let mut c = c.to_vec();
@@ -2835,6 +2865,14 @@ fn solve_links(
                 }
             }
         }
+        if lazy {
+            cand.clone_from(&factor);
+            for i in 0..nv {
+                if !limit_on[i] {
+                    factor[i] = 1.0;
+                }
+            }
+        }
         let limited_volumes: Vec<usize> = (0..nv).filter(|&i| factor[i] < 1.0).collect();
         let mut limited = 0;
         for (j, &(from, to)) in live.iter().map(|&j| (j, &ends[j])) {
@@ -2927,7 +2965,7 @@ fn solve_links(
         // Volumes with clipped outflows solve with their outflow term added (spec 6.1); the
         // mass account below uses the real volumes.
         let augmented: Vec<std::borrow::Cow<VolumeFn>>;
-        let newton = if extra.iter().all(Vec::is_empty) {
+        let solved = if extra.iter().all(Vec::is_empty) {
             solve_with_beds(
                 &net.volumes,
                 bed,
@@ -2936,7 +2974,7 @@ fn solve_links(
                 &b,
                 &mut eta,
                 &opts.newton,
-            )?
+            )
         } else {
             // An added outflow term can reach below the volume's own bed: such a volume is
             // never left out.
@@ -2969,7 +3007,27 @@ fn solve_links(
                 &b,
                 &mut eta,
                 &opts.newton,
-            )?
+            )
+        };
+        let newton = match solved {
+            Ok(n) => n,
+            // An unlimited explicit part asked a volume for water it cannot give: limit it
+            // and solve again.
+            Err(SolveError::Infeasible { index, .. }) if lazy && !limit_on[index] => {
+                limit_on[index] = true;
+                transfers = None;
+                continue;
+            }
+            // Any other failure of the unlimited solve: limit every volume the limiter
+            // would, as without the lazy check, and solve again.
+            Err(_) if lazy && (0..nv).any(|i| !limit_on[i] && cand[i] < 1.0) => {
+                for i in 0..nv {
+                    limit_on[i] |= cand[i] < 1.0;
+                }
+                transfers = None;
+                continue;
+            }
+            Err(e) => return Err(e),
         };
         last = Some(eta.clone());
         work.add(&newton);
@@ -3238,6 +3296,21 @@ fn solve_links(
             work.culvert_resolves += 1;
             transfers = None;
             continue;
+        }
+        if lazy {
+            let tol = opts.newton.atol_level;
+            let mut more = false;
+            for i in 0..nv {
+                if !limit_on[i] && cand[i] < 1.0 && eta[i] < bed[i] - tol {
+                    limit_on[i] = true;
+                    more = true;
+                }
+            }
+            if more {
+                work.limiter_resolves += 1;
+                transfers = None;
+                continue;
+            }
         }
         culverts.inlet_control = (0..nc)
             .map(|j| culvert(j).is_some() && matches!(regime[j], Regime::Exact))

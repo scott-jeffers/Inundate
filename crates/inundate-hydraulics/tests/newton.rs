@@ -505,8 +505,9 @@ fn separate_groups_solve_alone_whatever_the_threads() {
     for case in 0..6 {
         let (mut vv, mut ee, mut bb, mut ss) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let mut alone = Vec::new();
-        for _ in 0..8 {
-            let n = 20 + rng.index(60);
+        // Enough groups to pass PARALLEL_MIN_ROWS, each below PARALLEL_CG_ROWS.
+        for _ in 0..40 {
+            let n = 52 + rng.index(60);
             let (v, e) = network(&mut rng, n, &kinds);
             let truth: Vec<f64> = v
                 .iter()

@@ -1471,6 +1471,9 @@ const MIN_ISLAND_RINGS: usize = 2;
 /// cell a network node exchanges with, as volumes joined by their faces; then the explicit
 /// surface over the same interval, with the island faces left as the network step set them.
 struct Split {
+    /// The advective Courant number the driver steps the network at (from its last
+    /// [`Split::stable_dt`] call).
+    courant: f64,
     surface: ExplicitSurface,
     opts: ExplicitOptions,
     /// Number of network nodes (the first volumes).
@@ -1611,6 +1614,7 @@ impl Split {
             faces,
             outer,
             sub,
+            courant: 1.0,
         })
     }
 
@@ -1659,6 +1663,7 @@ impl Split {
     /// The network step's Courant limit: the surface outside the islands sets none (its
     /// local steps keep it stable within any sync step).
     fn stable_dt(&mut self, net: &Network, state: &State, opts: &StepOptions, courant: f64) -> f64 {
+        self.courant = courant;
         self.refresh(net);
         stable_dt(&self.sub, &self.sub_state(state), opts, courant)
     }
@@ -1672,11 +1677,6 @@ impl Split {
         opts: &StepOptions,
     ) -> Result<(inundate_hydraulics::step::StepReport, ExplicitReport), String> {
         self.refresh(net);
-        let links = self.sub.conduits.len() + self.sub.structures.len();
-        for (f, out) in self.sub.faces.iter_mut().zip(&self.outer) {
-            f.beyond = out.map(|k| k.map(|k| state.q[links + k]));
-        }
-        let mut s = self.sub_state(state);
         let sub_sources: Vec<f64> = sources[..self.nodes]
             .iter()
             .copied()
@@ -1689,16 +1689,10 @@ impl Split {
         // Its groups are small (a network and its islands, up to a few hundred rows): the
         // direct solver takes them all, the islands' 2D rows too (spec 5.1).
         one.newton.cg.direct_rows = NETWORK_STEP_DIRECT_ROWS;
-        let mut r = step(&self.sub, &mut s, &sub_sources, dt, &one).map_err(|e| e.to_string())?;
-        state.eta[..self.nodes].copy_from_slice(&s.eta[..self.nodes]);
-        for (k, &i) in self.cells.iter().enumerate() {
-            state.eta[i] = s.eta[self.nodes + k];
-        }
-        state.q[..links].copy_from_slice(&s.q[..links]);
-        for (k, &f) in self.faces.iter().enumerate() {
-            state.q[links + f] = s.q[links + k];
-        }
-        state.conduit_area = s.conduit_area;
+        // A symmetric split (design Section 3) takes half the network step on each side of
+        // the surface step; otherwise the whole network step comes first.
+        let first = if self.opts.symmetric { 0.5 * dt } else { dt };
+        let mut r = self.network_step(state, &sub_sources, first, &one)?;
         let e = self.surface.advance(
             &mut state.eta,
             &mut state.q,
@@ -1714,7 +1708,96 @@ impl Split {
         r.boundary_outflow += e.boundary_outflow;
         r.mass_error += e.unmet_sinks;
         r.limited_links += e.limited;
+        if self.opts.symmetric {
+            let limit = stable_dt(&self.sub, &self.sub_state(state), &one, self.courant);
+            let r2 = self.network_steps(state, &sub_sources, dt - first, limit, &one)?;
+            r.boundary_inflow += r2.boundary_inflow;
+            r.boundary_outflow += r2.boundary_outflow;
+            r.mass_error += r2.mass_error;
+            r.limited_links += r2.limited_links;
+            r.work.add_work(&r2.work);
+        }
         Ok((r, e))
+    }
+
+    /// The second half of a symmetric split: the network over `total` in equal steps, as
+    /// many as its Courant limit `limit` at the start asks for, and twice as many again while
+    /// a step finds the limit exceeded within it (the surface step moved the islands'
+    /// surroundings since the driver chose the step).
+    fn network_steps(
+        &mut self,
+        state: &mut State,
+        sub_sources: &[f64],
+        total: f64,
+        limit: f64,
+        one: &StepOptions,
+    ) -> Result<inundate_hydraulics::step::StepReport, String> {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let mut n = if limit.is_finite() && limit > 0.0 {
+            ((total / limit).ceil() as usize).max(1)
+        } else {
+            1
+        };
+        let start = state.clone();
+        loop {
+            #[allow(clippy::cast_precision_loss)]
+            let h = total / n as f64;
+            let mut sum: Option<inundate_hydraulics::step::StepReport> = None;
+            let mut failed = None;
+            for _ in 0..n {
+                match self.network_step(state, sub_sources, h, one) {
+                    Ok(r) => match sum.as_mut() {
+                        None => sum = Some(r),
+                        Some(sum) => {
+                            sum.boundary_inflow += r.boundary_inflow;
+                            sum.boundary_outflow += r.boundary_outflow;
+                            sum.mass_error += r.mass_error;
+                            sum.limited_links += r.limited_links;
+                            sum.work.add_work(&r.work);
+                        }
+                    },
+                    Err(e) => {
+                        failed = Some(e);
+                        break;
+                    }
+                }
+            }
+            match failed {
+                None => return Ok(sum.expect("at least one step")),
+                Some(e) if e.contains("Courant") && n < 1024 => {
+                    state.clone_from(&start);
+                    n *= 2;
+                }
+                Some(e) => return Err(e),
+            }
+        }
+    }
+
+    /// The network's implicit step over `dt`, with the surface cells it touches and the
+    /// islands, from and back into `state`.
+    fn network_step(
+        &mut self,
+        state: &mut State,
+        sub_sources: &[f64],
+        dt: f64,
+        one: &StepOptions,
+    ) -> Result<inundate_hydraulics::step::StepReport, String> {
+        let links = self.sub.conduits.len() + self.sub.structures.len();
+        for (f, out) in self.sub.faces.iter_mut().zip(&self.outer) {
+            f.beyond = out.map(|k| k.map(|k| state.q[links + k]));
+        }
+        let mut s = self.sub_state(state);
+        let r = step(&self.sub, &mut s, sub_sources, dt, one).map_err(|e| e.to_string())?;
+        state.eta[..self.nodes].copy_from_slice(&s.eta[..self.nodes]);
+        for (k, &i) in self.cells.iter().enumerate() {
+            state.eta[i] = s.eta[self.nodes + k];
+        }
+        state.q[..links].copy_from_slice(&s.q[..links]);
+        for (k, &f) in self.faces.iter().enumerate() {
+            state.q[links + f] = s.q[links + k];
+        }
+        state.conduit_area = s.conduit_area;
+        Ok(r)
     }
 }
 

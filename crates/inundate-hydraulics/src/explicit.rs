@@ -28,6 +28,9 @@ pub struct ExplicitOptions {
     /// Advection of momentum in the face update (spec 4.3's Stelling-Duinmeijer form, design
     /// Section 1); `false`: local inertial.
     pub advection: bool,
+    /// A symmetric (Strang) split of each coupled step: half the network step, the
+    /// surface, the other half (`docs/design/explicit-surface.md` Section 3).
+    pub symmetric: bool,
 }
 
 impl Default for ExplicitOptions {
@@ -38,6 +41,7 @@ impl Default for ExplicitOptions {
             threads: 1,
             island_area: 300.0,
             advection: true,
+            symmetric: false,
         }
     }
 }

@@ -85,6 +85,8 @@ struct Args {
     routing_step_cap: bool,
     courant: f64,
     local_inertial: bool,
+    /// `--symmetric-split`: a symmetric split of the explicit surface's coupled step.
+    symmetric_split: bool,
     swmm5: bool,
     partial_damping: bool,
     mean_areas: bool,
@@ -134,6 +136,7 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
         routing_step_cap: false,
         courant: 0.9,
         local_inertial: false,
+        symmetric_split: false,
         swmm5: false,
         partial_damping: false,
         mean_areas: false,
@@ -166,6 +169,7 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
             "--routing-step-cap" => a.routing_step_cap = true,
             "--courant" => a.courant = num(it.next(), "--courant")?,
             "--local-inertial" => a.local_inertial = true,
+            "--symmetric-split" => a.symmetric_split = true,
             "--damped-advection" => a.damped = true,
             // Stage 1a conduit advection, for comparison (spec 4.3).
             "--end-area-advection" => a.end_area = true,
@@ -294,6 +298,7 @@ fn couple(a: &Args) -> Result<(), String> {
             threads: a.threads,
             island_area: a.island_area.unwrap_or(d.island_area),
             advection: !a.local_inertial,
+            symmetric: a.symmetric_split,
         });
     } else if a.lts_levels.is_some() || a.surface_cfl.is_some() || a.island_area.is_some() {
         return Err(

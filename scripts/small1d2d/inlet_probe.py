@@ -85,7 +85,9 @@ def case(work, d, a):
         c["inlet_footprint"] = True
     json.dump(c, open(os.path.join(work, "coupling.json"), "w"), indent=1)
     t0 = time.time()
-    r = subprocess.run([a.inundate, "couple", "coupling.json", "--threads", "1", "--out",
+    r = subprocess.run([a.inundate, "couple", "coupling.json", "--threads", "1",
+                        # the surface its recorded results used
+                        "--implicit-surface", "--out",
                         "out.csv"], cwd=work, capture_output=True, text=True)
     wall = time.time() - t0
     if r.returncode:

@@ -60,7 +60,7 @@ It is a usable research engine, not yet one for engineering use.
 cargo test --workspace                       # unit, property and benchmark tests
 cargo run --release -p inundate-cli -- run path/to/network.json --out results.csv
 cargo run --release -p inundate-cli -- run path/to/model.inp --out results.csv      # EPA SWMM 5 input
-cargo run --release -p inundate-cli -- couple path/to/coupling.json --out results.csv
+cargo run --release -p inundate-cli -- couple path/to/coupling.json --out results.csv   # explicit surface; --implicit-surface for the implicit one
 scripts/score_benchmark1d2d.sh /path/to/benchmark1d2d   # score with Benchmark1D2D's scorer
 ```
 

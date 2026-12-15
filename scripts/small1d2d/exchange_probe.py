@@ -141,7 +141,9 @@ def inundate(d, binary):
     subprocess.run([sys.executable, os.path.join(HERE, "..", "openswmm2d.py"),
                     os.path.join(d, "flat.inp"), "mesh", conv, "--cell", "5", "--cell-px", "1",
                     "--runoff", "inundate"], check=True, capture_output=True)
-    subprocess.run([binary, "couple", "coupling.json", "--threads", "1", "--out", "out.csv"],
+    subprocess.run([binary, "couple", "coupling.json", "--threads", "1",
+                    # the surface its recorded results used
+                    "--implicit-surface", "--out", "out.csv"],
                    cwd=conv, check=True, capture_output=True)
     ex, depth = {}, {}
     with open(os.path.join(conv, "out.csv")) as f:

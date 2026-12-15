@@ -51,11 +51,11 @@ jobs:
       - run: |
           set -o pipefail
           SKIP_SLOW=1 scripts/score_benchmark1d2d.sh benchmark1d2d target/benchmark1d2d | tee score.log
-      # The same gate under the explicit surface (spec 4.5), so that it is held to the cases
-      # the implicit surface passes.
+      # The same gate under the implicit surface (spec 4.1; the explicit surface of spec 4.5 is
+      # the default for `couple`), so that both surfaces are held to the same cases.
       - run: |
           set -o pipefail
-          COUPLE_FLAGS=--explicit-surface SKIP_SLOW=1 scripts/score_benchmark1d2d.sh benchmark1d2d target/benchmark1d2d-explicit | tee score-explicit.log
+          COUPLE_FLAGS=--implicit-surface SKIP_SLOW=1 scripts/score_benchmark1d2d.sh benchmark1d2d target/benchmark1d2d-implicit | tee score-implicit.log
   qaqc:
     # The QA/QC dashboard (tools/qaqc): its readers, comparison and API, and an end-to-end run of
     # EPA SWMM 5.2.4, OpenSWMM 6 and Inundate on the EXTRAN example.

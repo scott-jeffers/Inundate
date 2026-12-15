@@ -6,7 +6,7 @@
 //!                             [--wave-courant C] [--theta T] [--threads N] [--max-segment M|none] [--swmm5] [--routing-step-cap] [--out results.csv]
 //! inundate couple <coupling.json> [--dt-max S] [--courant C] [--local-inertial]
 //!                             [--damped-advection] [--end-area-advection] [--mean-areas] [--entrance] [--wave-courant C] [--theta T] [--threads N]
-//!                             [--explicit-surface [--lts-levels M] [--surface-cfl A] [--island-area M2]] [--out results.csv]
+//!                             [--implicit-surface | [--lts-levels M] [--surface-cfl A] [--island-area M2]] [--out results.csv]
 //! inundate couple <coupling.json> --save-at T --save-state snapshot.txt [options]
 //! inundate couple <coupling.json> --state snapshot.txt [--for S | --steps N] [--final-state final.txt] [--out results.csv] [options]
 //! inundate run <model.inp> --save-at T --save-state snapshot.txt [options]
@@ -64,7 +64,7 @@ const DT_MAX: f64 = 10.0;
 
 const USAGE: &str = "usage: inundate run <network.json | model.inp> [--duration S] \
 [--dt-max S] [--courant C] [--local-inertial] [--damped-advection] [--end-area-advection] [--partial-damping] [--mean-areas] [--entrance] [--wave-courant C] [--theta T] [--threads N] [--max-segment M|none] [--swmm5] [--routing-step-cap] [--level-tol M] [--out results.csv]\n       inundate couple <coupling.json> \
-[--dt-max S] [--courant C] [--local-inertial] [--damped-advection] [--end-area-advection] [--mean-areas] [--entrance] [--wave-courant C] [--theta T] [--threads N] [--explicit-surface [--lts-levels M] [--surface-cfl A] [--island-area M2]] [--out results.csv]\n       inundate couple <coupling.json> --save-at T --save-state snapshot.txt [options]\n       inundate couple <coupling.json> --state snapshot.txt [--for S | --steps N] [--final-state final.txt] [--out results.csv] [options]\n       inundate run <model.inp> --save-at T --save-state snapshot.txt [options]\n       inundate bench <model.inp> --state snapshot.txt (--steps N | --for S) [--out final-state.txt] [--bottoms bottoms.txt] [options]";
+[--dt-max S] [--courant C] [--local-inertial] [--damped-advection] [--end-area-advection] [--mean-areas] [--entrance] [--wave-courant C] [--theta T] [--threads N] [--implicit-surface | [--lts-levels M] [--surface-cfl A] [--island-area M2]] [--out results.csv]\n       inundate couple <coupling.json> --save-at T --save-state snapshot.txt [options]\n       inundate couple <coupling.json> --state snapshot.txt [--for S | --steps N] [--final-state final.txt] [--out results.csv] [options]\n       inundate run <model.inp> --save-at T --save-state snapshot.txt [options]\n       inundate bench <model.inp> --state snapshot.txt (--steps N | --for S) [--out final-state.txt] [--bottoms bottoms.txt] [options]";
 
 struct Args {
     coupled: bool,
@@ -101,8 +101,9 @@ struct Args {
     bottoms: Option<String>,
     /// Where `couple` writes the state it stops at.
     final_state: Option<String>,
-    /// `couple --explicit-surface`: the explicit surface prototype (spec 4.5).
-    explicit_surface: bool,
+    /// `couple --implicit-surface`: solve the 2D surface implicitly with the network (spec 4.1)
+    /// instead of the default explicit surface (spec 4.5).
+    implicit_surface: bool,
     /// `--lts-levels`: its number of local time-step tiers.
     lts_levels: Option<u32>,
     /// `--surface-cfl`: its Courant number.
@@ -147,7 +148,7 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
         out: None,
         bottoms: None,
         final_state: None,
-        explicit_surface: false,
+        implicit_surface: false,
         lts_levels: None,
         surface_cfl: None,
         island_area: None,
@@ -177,7 +178,9 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
             "--stelling-duinmeijer" => a.damped = false,
             "--wave-courant" => a.wave_courant = Some(num(it.next(), "--wave-courant")?),
             "--swmm5" => a.swmm5 = true,
-            "--explicit-surface" => a.explicit_surface = true,
+            "--implicit-surface" => a.implicit_surface = true,
+            // The default for `couple` since 15 Dec 2026 (spec 4.5); still accepted.
+            "--explicit-surface" => a.implicit_surface = false,
             "--lts-levels" => {
                 let v = num(it.next(), "--lts-levels")?;
                 if !(v >= 1.0 && v.fract() == 0.0 && v <= 16.0) {
@@ -280,26 +283,36 @@ fn options(a: &Args) -> StepOptions {
     }
 }
 
+/// The coupled run's 2D surface: the explicit surface of spec 4.5 by default, or `None` (the
+/// implicit surface of spec 4.1) with `--implicit-surface`.
+fn surface(a: &Args) -> Result<Option<ExplicitOptions>, String> {
+    if a.implicit_surface {
+        if a.lts_levels.is_some() || a.surface_cfl.is_some() || a.island_area.is_some() {
+            return Err(
+                "--lts-levels, --surface-cfl and --island-area apply to the explicit \
+surface, not with --implicit-surface"
+                    .into(),
+            );
+        }
+        return Ok(None);
+    }
+    let d = ExplicitOptions::default();
+    Ok(Some(ExplicitOptions {
+        levels: a.lts_levels.unwrap_or(d.levels),
+        cfl: a.surface_cfl.unwrap_or(d.cfl),
+        threads: a.threads,
+        island_area: a.island_area.unwrap_or(d.island_area),
+        advection: !a.local_inertial,
+    }))
+}
+
 fn couple(a: &Args) -> Result<(), String> {
     let text = std::fs::read_to_string(&a.network).map_err(|e| format!("{}: {e}", a.network))?;
     let base = std::path::Path::new(&a.network)
         .parent()
         .unwrap_or_else(|| std::path::Path::new("."));
     let mut cm = parse_coupling_in(&text, base).map_err(|e| e.to_string())?;
-    if a.explicit_surface {
-        let d = ExplicitOptions::default();
-        cm.explicit_surface = Some(ExplicitOptions {
-            levels: a.lts_levels.unwrap_or(d.levels),
-            cfl: a.surface_cfl.unwrap_or(d.cfl),
-            threads: a.threads,
-            island_area: a.island_area.unwrap_or(d.island_area),
-            advection: !a.local_inertial,
-        });
-    } else if a.lts_levels.is_some() || a.surface_cfl.is_some() || a.island_area.is_some() {
-        return Err(
-            "--lts-levels, --surface-cfl and --island-area apply with --explicit-surface".into(),
-        );
-    }
+    cm.explicit_surface = surface(a)?;
     if a.duration.is_some() {
         return Err("couple takes its duration from the file".into());
     }
@@ -350,7 +363,7 @@ surface {:.6})",
         network,
         surface
     );
-    if a.explicit_surface {
+    if !a.implicit_surface {
         eprintln!(
             "inundate explicit surface: {} base steps, {} face updates ({} over their stable step)",
             sum.surface_work.0, sum.surface_work.1, sum.surface_work.2
@@ -650,6 +663,50 @@ mod tests {
         assert_eq!(
             args(&["run", "m.inp", "--max-segment", "none"]).max_segment,
             None
+        );
+    }
+    #[test]
+    fn couple_runs_the_explicit_surface_by_default() {
+        let e = surface(&args(&["couple", "c.json", "--threads", "3"]))
+            .expect("surface")
+            .expect("explicit by default");
+        let d = ExplicitOptions::default();
+        assert_eq!(
+            (e.levels, e.cfl, e.island_area, e.threads),
+            (d.levels, d.cfl, d.island_area, 3)
+        );
+        assert!(e.advection);
+        // The old switch is still accepted and changes nothing.
+        let old = surface(&args(&[
+            "couple",
+            "c.json",
+            "--explicit-surface",
+            "--lts-levels",
+            "2",
+        ]))
+        .expect("surface")
+        .expect("explicit");
+        assert_eq!(old.levels, 2);
+        assert!(
+            !surface(&args(&["couple", "c.json", "--local-inertial"]))
+                .expect("surface")
+                .expect("explicit")
+                .advection
+        );
+        assert!(
+            surface(&args(&["couple", "c.json", "--implicit-surface"]))
+                .expect("surface")
+                .is_none()
+        );
+        assert!(
+            surface(&args(&[
+                "couple",
+                "c.json",
+                "--implicit-surface",
+                "--surface-cfl",
+                "0.5"
+            ]))
+            .is_err()
         );
     }
 }

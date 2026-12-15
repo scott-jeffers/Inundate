@@ -11,10 +11,11 @@ OpenSWMM's threads spin-wait and slow down badly when another job holds a core):
 - the deck converted by ``scripts/openswmm2d.py NAME.inp mesh inundate/ --runoff inundate``
   with square cells sized so that their number matches the triangles' (and the street line
   y = 100 m falls mid-cell), each cell one subgrid pixel;
-- Inundate ``couple`` coupled, then on the surface alone (no manholes), and ``run`` on the
+- Inundate ``couple --implicit-surface`` coupled, then on the surface alone (no manholes), and ``run`` on the
   pipes alone, with ``--threads`` set to each ``--threads``.
 
-With ``--explicit`` it also runs ``couple --explicit-surface`` (spec 4.5); with
+With ``--explicit`` it also runs ``couple --explicit-surface`` (spec 4.5, the default since
+15 Dec 2026); with
 ``--explicit-only`` only OpenSWMM and that.
 
 It prints a Markdown table of wall times (best of ``--repeat``) and Inundate's work counts,
@@ -116,7 +117,7 @@ def main():
                    "threads": t, "openswmm_s": ow, "openswmm_steps": osteps}
             if not a.explicit_only:
                 iw, iwork = inundate([exe, "couple", "coupling.json", "--threads", str(t),
-                                      "--out", "coupled.csv"], out, a.repeat)
+                                      "--implicit-surface", "--out", "coupled.csv"], out, a.repeat)
                 row.update({"inundate_s": iw, **{f"coupled_{k}": v for k, v in iwork.items()}})
             if a.explicit or a.explicit_only:
                 ew, ework = inundate([exe, "couple", "coupling.json", "--threads", str(t),
@@ -125,7 +126,7 @@ def main():
                 row.update({"explicit_s": ew, "explicit_steps": ework.get("steps")})
             if not (a.quick or a.explicit_only):
                 sw, swork = inundate([exe, "couple", "surface_only.json", "--threads", str(t),
-                                      "--out", "surface.csv"], out, a.repeat)
+                                      "--implicit-surface", "--out", "surface.csv"], out, a.repeat)
                 pw, pwork = inundate([exe, "run", "network.inp", "--threads", str(t),
                                       "--out", "pipes.csv"], out, a.repeat)
                 row.update({"surface_s": sw, "pipes_s": pw,

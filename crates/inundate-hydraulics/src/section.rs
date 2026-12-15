@@ -110,35 +110,38 @@ pub fn critical_depth(section: &Section, q: f64, g: f64) -> f64 {
 }
 
 /// Critical depth in a circle of diameter `d`, as [`critical_depth`] defines it, by Newton's
-/// method on `F(h) = q² T − g A³` safeguarded by a bracket.
+/// method on `φ(h) = ln(q² T) − ln(g A³)` safeguarded by a bracket.
 ///
-/// `F' = q² T' − 3 g A² T`, with `T = 2 w`, `w = √(h (d − h))` and `T' = (d − 2 h) / w`. The
-/// first guess is the small-flow limit `h = (9 q² / (8 g d))^{1/4}`, where `A ≈ (4/3) √d h^{3/2}`
-/// and `T ≈ 2 √(d h)`; it is within a few per cent over most of the pipe. A Newton step that
-/// leaves the bracket is replaced by its geometric midpoint, as the root may lie decades below
+/// `φ' = T'/T − 3 T/A`, with `T = 2 w`, `w = √(h (d − h))` and `T' = (d − 2 h) / w`. `φ` is
+/// nearly linear in `h` where `F = q² T − g A³` is not (`A³` grows as `h^{4.5}` near the
+/// invert), so Newton converges from the first guess in about four evaluations of the circle,
+/// where Newton on `F` took about twelve (`docs/results/bellinge-small.md`). The first guess is
+/// Straub's (1978) fit `h = 1.01 d^{−0.26} (q²/g)^{1/4}`, in any consistent units, clamped into
+/// the bracket. `φ > 0` below the root and `φ < 0` above it; a Newton step that leaves the
+/// bracket known so far is replaced by its geometric midpoint, as the root may lie decades below
 /// the crown. It stops when a step moves `h` by less than `1e-13` of itself, so the error is of
-/// the order of that step squared: rounding.
+/// the order of that step squared: rounding. The bracket's ends, `10⁻¹² d` and `(1 − 10⁻¹²) d`,
+/// are evaluated only when the iteration reaches them: a root outside them gives that end, as
+/// before, and a root inside never reads them.
 fn circle_critical_depth(d: f64, q: f64, g: f64) -> f64 {
     let (lo, hi) = (1e-12 * d, (1.0 - 1e-12) * d);
     let q2 = q * q;
-    let f = |h: f64| {
+    let ln_q2_g = q2.ln() - g.ln();
+    // `(φ, φ')`; `φ` as `F`'s sign: NaN or infinite only at the bracket's ends.
+    let phi = |h: f64| {
         let (a, t) = inundate_geom::circle_area_width(d, h);
-        let fv = q2 * t - g * a * a * a;
         let dt = (d - 2.0 * h) / (0.5 * t);
-        (fv, q2 * dt - 3.0 * g * a * a * t)
+        (ln_q2_g + t.ln() - 3.0 * a.ln(), dt / t - 3.0 * t / a)
     };
-    if f(hi).0 > 0.0 {
-        return hi;
-    }
-    let f_lo = f(lo).0;
-    if f_lo.is_nan() || f_lo <= 0.0 {
-        return lo;
-    }
-    // `F > 0` below the root, `F < 0` above.
+    // `F`'s sign at an end of the bracket, exactly as `F = q² T − g A³` gives it.
+    let f_at = |h: f64| {
+        let (a, t) = inundate_geom::circle_area_width(d, h);
+        q2 * t - g * a * a * a
+    };
     let (mut a, mut b) = (lo, hi);
-    let mut h = (9.0 * q2 / (8.0 * g * d)).sqrt().sqrt().clamp(lo, hi);
+    let mut h = (1.01 * d.powf(-0.26) * (q2 / g).sqrt().sqrt()).clamp(lo, hi);
     for _ in 0..100 {
-        let (fv, dfv) = f(h);
+        let (fv, dfv) = phi(h);
         if fv == 0.0 {
             return h;
         }
@@ -153,11 +156,23 @@ fn circle_critical_depth(d: f64, q: f64, g: f64) -> f64 {
                 return next;
             }
             h = next;
-        } else if b - a <= 4.0 * f64::EPSILON * a {
-            return h;
-        } else {
-            h = (a * b).sqrt();
+            continue;
         }
+        // The step left the bracket: past an end that is still the bracket's, the root may lie
+        // outside it.
+        if b == hi && next >= hi && f_at(hi) > 0.0 {
+            return hi;
+        }
+        if a == lo && next <= lo {
+            let f_lo = f_at(lo);
+            if f_lo.is_nan() || f_lo <= 0.0 {
+                return lo;
+            }
+        }
+        if b - a <= 4.0 * f64::EPSILON * a {
+            return h;
+        }
+        h = (a * b).sqrt();
     }
     h
 }

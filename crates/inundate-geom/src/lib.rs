@@ -122,6 +122,24 @@ impl VolumeFn {
         }
     }
 
+    /// `(p(η), q(η))` in one evaluation, each bit-identical to [`Self::p_slope`] and
+    /// [`Self::q_slope`]: a shaped conduit or a storage unit finds its piece once for both, and
+    /// a manhole walks its parts once.
+    #[must_use]
+    pub fn pq_slope(&self, eta: f64) -> (f64, f64) {
+        match self {
+            Self::Shaped(s) => s.pq_slope(eta),
+            Self::Storage(s) => s.pq_slope(eta),
+            Self::Hinges(s) => s.pq_slope(eta),
+            // As `Iterator::sum` for `f64`, which starts from `-0.0`.
+            Self::Sum(v) => v.iter().fold((-0.0, -0.0), |(a, b), f| {
+                let (x, y) = f.pq_slope(eta);
+                (a + x, b + y)
+            }),
+            _ => (self.p_slope(eta), self.q_slope(eta)),
+        }
+    }
+
     /// `(V(η), P(η), Q(η))` in one evaluation, each bit-identical to [`Self::volume`],
     /// [`Self::p`] and [`Self::q`]: a circular or shaped conduit computes its flow area once
     /// for all three, which is most of their cost.
@@ -130,6 +148,7 @@ impl VolumeFn {
         match self {
             Self::Circular(s) => s.vpq(eta),
             Self::Shaped(s) => s.vpq(eta),
+            Self::Storage(s) => s.vpq(eta),
             // As `Iterator::sum` for `f64`, which starts from `-0.0`.
             Self::Sum(v) => v.iter().fold((-0.0, -0.0, -0.0), |(a, b, c), f| {
                 let (x, y, z) = f.vpq(eta);
@@ -455,6 +474,13 @@ impl Hinges {
     #[must_use]
     pub fn q_slope(&self, eta: f64) -> f64 {
         self.scale * self.cum_q[self.count(eta)]
+    }
+
+    /// `(P'(η), Q'(η))`, as [`Self::p_slope`] and [`Self::q_slope`] compute them.
+    #[must_use]
+    pub fn pq_slope(&self, eta: f64) -> (f64, f64) {
+        let k = self.count(eta);
+        (self.scale * self.cum_p[k], self.scale * self.cum_q[k])
     }
 
     /// `V(η)`, evaluated on its segment.

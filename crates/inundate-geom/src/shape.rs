@@ -1516,6 +1516,12 @@ impl ShapedVolume {
         let (_, _, p, q) = self.eval(eta - self.invert);
         self.length * (p - q)
     }
+
+    /// `(p, q)`, as [`Self::p_slope`] and [`Self::q_slope`] compute them.
+    pub(crate) fn pq_slope(&self, eta: f64) -> (f64, f64) {
+        let (_, _, p, q) = self.eval(eta - self.invert);
+        (self.length * p, self.length * q.max(0.0))
+    }
 }
 
 #[cfg(test)]

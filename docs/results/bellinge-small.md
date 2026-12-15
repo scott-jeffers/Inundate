@@ -84,6 +84,35 @@ Pass A still holds two thirds of the linear solves, so halving pass B saves litt
 
 Both are within the ±4 % spread of identical builds. Depths moved by at most 6 mm (`g71f060_2h`) from main's. With no measurable gain, the change to the method was not adopted and spec 6.1 is unchanged. The prototype patch is kept outside the repository with the project files.
 
+## Where a step's wall time goes, and exact savings (2026-12-15, later)
+
+Wall-clock timers around each phase (`f74f360_1h`, 1.47 s, one thread), and doubling each volume-function evaluation in the Newton loop to price it:
+
+| Part of the run | Share of wall time |
+| :--- | ---: |
+| Group solves (plain Newton per connected group) | 41 % |
+| of which volume-function geometry (`vpq`, `p`, `q` slopes) | 19 % |
+| of which linear solves | 8 % |
+| Conduit momentum terms, structures and pass set-up per pass | 17 % |
+| Node fluxes at time `n` (critical depth for each conduit) | 12 % |
+| Splitting each solve into groups and merging | 10 % |
+| Outside the step (time-step control, output, parsing) | 12 % |
+
+No part is large enough to close the gap to EPA SWMM by itself. Two probes bounded the method-level levers: re-solving only the regions whose pressure areas moved would still touch 60 to 84 % of the volumes downstream through structures (100 % when structure flows depend on both ends), and starting each step's Newton iteration from levels extrapolated from the last step saved 9 % of linear solves but 2 to 4 % of group-solve time. Scott chose to stack exact savings instead (2026-12-15):
+
+- A part's `p` and `q` slopes are read together (`VolumeFn::pq_slope`; a shaped conduit or storage unit finds its piece once), a storage unit's `(V, P, Q)` likewise, and each volume's bottom and full plan area are found once per step instead of on every solve (`solve_with_known`). Bit-identical.
+- A circle's critical depth by Newton on `ln(q² T) − ln(g A³)` from Straub's (1978) fit: 4.8 evaluations of the circle per call where Newton on `q² T − g A³` took 10.9 (330,991 calls on `f74f360_1h`). The bracket's ends are read only when the iteration reaches them. The root moves by rounding.
+- A pressure re-solve reuses each conduit's time-`n` momentum terms (depth weight, friction, advection, Courant number, entrance) from the step's first pass, and the pressure areas the pass test already found at the new levels. Bit-identical (checked by `debug_assert` against recomputing).
+- A call that splits into groups no longer lists its whole matrix's entries.
+
+| Deck | Main (`9e48957`) | This | Ratio |
+| :--- | ---: | ---: | ---: |
+| `g71f060_2h` | 0.199 s | 0.186 s | 0.94 |
+| `f74f360_1h` | 1.427 s | 1.349 s | 0.95 |
+| whole network, 1 h | 6.055 s | 5.742 s | 0.95 |
+
+Best of 7, alternating, idle 4-CPU container. Depths: `g71f060_2h` and `f74f360_1h` within 2 × 10⁻⁹ m of main at every node and report time (`f74f360_1h` RMS against the converged reference unchanged, median 1.43 × 10⁻⁵ m, p99 9.58 × 10⁻⁴ m); the whole network within 1.7 mm (median node RMS 7 × 10⁻⁹ m), where the critical depth's rounding shifts a pump's switching step. The remaining exact savings found in the profile are each 1 to 3 % (the matrix pattern per group, pass B's unchanged groups, the general section's critical depth).
+
 ## What is left
 
 The remaining gap is the work per step: about 3.6 network solves to a 10⁻¹² tolerance with exact geometry, against EPA SWMM's few cheap Picard sweeps over tabulated geometry. The levers are the ones `docs/results/bellinge-step-cost.md` named: the pressure re-solve (a third of the run, measured above, and needed for accuracy), pass B (ordered pass A removes half of it, measured above, without a wall-time gain), and the Newton tolerance. Pass A itself, plain Newton over small groups, is now the bulk of the work. Each is a change to the method.

@@ -360,6 +360,58 @@ pub fn solve_with_beds<V: std::borrow::Borrow<VolumeFn>>(
     eta: &mut [f64],
     opts: &NewtonOptions,
 ) -> Result<NewtonStats, SolveError> {
+    still_left_out(volumes, beds, None, edges, anchors, b, eta, opts)
+}
+
+/// [`solve_with_beds`], given each volume's `VolumeFn::bottom` and `VolumeFn::full_area`
+/// exactly in `bottoms` and `full_areas`, as the step keeps them for its fixed volume
+/// functions. `beds` is as for [`solve_with_beds`]. Neither is evaluated again on any solve of
+/// the step's passes: a manhole's bottom and full area walk all its parts. The levels,
+/// statistics and errors are those of [`solve_with_beds`], bit for bit.
+///
+/// # Errors
+///
+/// As [`solve`].
+#[allow(clippy::too_many_arguments)]
+pub fn solve_with_known<V: std::borrow::Borrow<VolumeFn>>(
+    volumes: &[V],
+    beds: &[f64],
+    bottoms: &[f64],
+    full_areas: &[f64],
+    edges: &[Edge],
+    anchors: &[(usize, f64, f64)],
+    b: &[f64],
+    eta: &mut [f64],
+    opts: &NewtonOptions,
+) -> Result<NewtonStats, SolveError> {
+    if bottoms.len() != volumes.len() || full_areas.len() != volumes.len() {
+        return Err(SolveError::BadInput(
+            "volumes, bottoms and full areas must have equal length".into(),
+        ));
+    }
+    still_left_out(
+        volumes,
+        beds,
+        Some((bottoms, full_areas)),
+        edges,
+        anchors,
+        b,
+        eta,
+        opts,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn still_left_out<V: std::borrow::Borrow<VolumeFn>>(
+    volumes: &[V],
+    beds: &[f64],
+    known: Option<(&[f64], &[f64])>,
+    edges: &[Edge],
+    anchors: &[(usize, f64, f64)],
+    b: &[f64],
+    eta: &mut [f64],
+    opts: &NewtonOptions,
+) -> Result<NewtonStats, SolveError> {
     let n = volumes.len();
     if b.len() != n || eta.len() != n || beds.len() != n {
         return Err(SolveError::BadInput(
@@ -396,7 +448,20 @@ pub fn solve_with_beds<V: std::borrow::Borrow<VolumeFn>>(
         })
         .collect();
     if keep.len() == n {
-        return solve(volumes, edges, anchors, b, eta, opts);
+        return match known {
+            Some((bottoms, fulls)) => solve_known_beds(
+                volumes,
+                bottoms,
+                Some(fulls),
+                edges,
+                anchors,
+                b,
+                eta,
+                opts,
+                false,
+            ),
+            None => solve(volumes, edges, anchors, b, eta, opts),
+        };
     }
     let mut local = vec![usize::MAX; n];
     for (k, &i) in keep.iter().enumerate() {
@@ -416,14 +481,31 @@ pub fn solve_with_beds<V: std::borrow::Borrow<VolumeFn>>(
         .collect();
     let sub_b: Vec<f64> = keep.iter().map(|&i| b[i]).collect();
     let mut sub_eta: Vec<f64> = keep.iter().map(|&i| eta[i]).collect();
-    let r = solve(
-        &sub_volumes,
-        &sub_edges,
-        &sub_anchors,
-        &sub_b,
-        &mut sub_eta,
-        opts,
-    );
+    let r = match known {
+        Some((bottoms, fulls)) => {
+            let sub_bottoms: Vec<f64> = keep.iter().map(|&i| bottoms[i]).collect();
+            let sub_fulls: Vec<f64> = keep.iter().map(|&i| fulls[i]).collect();
+            solve_known_beds(
+                &sub_volumes,
+                &sub_bottoms,
+                Some(&sub_fulls),
+                &sub_edges,
+                &sub_anchors,
+                &sub_b,
+                &mut sub_eta,
+                opts,
+                false,
+            )
+        }
+        None => solve(
+            &sub_volumes,
+            &sub_edges,
+            &sub_anchors,
+            &sub_b,
+            &mut sub_eta,
+            opts,
+        ),
+    };
     for (k, &i) in keep.iter().enumerate() {
         eta[i] = sub_eta[k];
     }
@@ -456,7 +538,7 @@ pub fn solve<V: std::borrow::Borrow<VolumeFn>>(
     opts: &NewtonOptions,
 ) -> Result<NewtonStats, SolveError> {
     let beds: Vec<f64> = volumes.iter().map(|v| v.borrow().bottom()).collect();
-    solve_known_beds(volumes, &beds, edges, anchors, b, eta, opts, false)
+    solve_known_beds(volumes, &beds, None, edges, anchors, b, eta, opts, false)
 }
 
 /// [`solve`], given each volume's `VolumeFn::bottom` in `beds`, exactly. A manhole's bottom is
@@ -467,6 +549,7 @@ pub fn solve<V: std::borrow::Borrow<VolumeFn>>(
 fn solve_known_beds<V: std::borrow::Borrow<VolumeFn>>(
     volumes: &[V],
     beds: &[f64],
+    full_areas: Option<&[f64]>,
     edges: &[Edge],
     anchors: &[(usize, f64, f64)],
     b: &[f64],
@@ -486,10 +569,6 @@ fn solve_known_beds<V: std::borrow::Borrow<VolumeFn>>(
         ));
     }
     let mut connected = vec![false; n];
-    // Sized once: growing it entry by entry cost a small solve more than its arithmetic.
-    let mut entries: Vec<(usize, usize, f64)> =
-        Vec::with_capacity(n + anchors.len() + 3 * edges.len());
-    entries.extend((0..n).map(|i| (i, i, 0.0)));
     for &(i, w, head) in anchors {
         if i >= n || !(w.is_finite() && w >= 0.0) || !head.is_finite() {
             return Err(SolveError::BadInput(format!(
@@ -498,7 +577,6 @@ fn solve_known_beds<V: std::borrow::Borrow<VolumeFn>>(
         }
         if w > 0.0 {
             connected[i] = true;
-            entries.push((i, i, w));
         }
     }
     for e in edges {
@@ -508,7 +586,6 @@ fn solve_known_beds<V: std::borrow::Borrow<VolumeFn>>(
         if e.w > 0.0 {
             connected[e.a] = true;
             connected[e.b] = true;
-            entries.extend([(e.a, e.a, e.w), (e.b, e.b, e.w), (e.a, e.b, -e.w)]);
         }
     }
     if b.iter().chain(eta.iter()).any(|x| !x.is_finite()) {
@@ -517,7 +594,13 @@ fn solve_known_beds<V: std::borrow::Borrow<VolumeFn>>(
         ));
     }
     // Absolute tolerance of a volume: a level tolerance over its full plan area.
-    let atol_of = |v: &VolumeFn| opts.atol_level * v.full_area() + ATOL_FLOOR;
+    // Given in `full_areas`, exactly, when the caller keeps them.
+    debug_assert!(full_areas.is_none_or(|f| f.len() == n
+        && (0..n).all(|i| f[i].to_bits() == volumes[i].borrow().full_area().to_bits())));
+    let atol_of = |i: usize, v: &VolumeFn| {
+        let full = full_areas.map_or_else(|| v.full_area(), |f| f[i]);
+        opts.atol_level * full + ATOL_FLOOR
+    };
 
     // Step 4: isolated volumes are scalar equations, each solved alone. On a wet surface
     // whose cells do not yet conduct, most volumes are such, and each solve is a bisection, so
@@ -527,7 +610,7 @@ fn solve_known_beds<V: std::borrow::Borrow<VolumeFn>>(
     let iso_volumes: Vec<&VolumeFn> = isolated.iter().map(|&i| volumes[i].borrow()).collect();
     let scalar = |k: usize| {
         let (i, v) = (isolated[k], iso_volumes[k]);
-        let tol = atol_of(v) + opts.rtol * b[i].abs();
+        let tol = atol_of(i, v) + opts.rtol * b[i].abs();
         solve_scalar(v, b[i], eta[i], tol)
     };
     let threads = opts.threads.max(1);
@@ -634,10 +717,12 @@ fn solve_known_beds<V: std::borrow::Borrow<VolumeFn>>(
                 let sub_volumes = &group_volumes[c];
                 let sub_b = pooled_from(set.iter().map(|&i| b[i]));
                 let sub_beds = pooled_from(set.iter().map(|&i| beds[i]));
+                let sub_fulls = full_areas.map(|f| pooled_from(set.iter().map(|&i| f[i])));
                 let mut sub_eta: Vec<f64> = set.iter().map(|&i| eta[i]).collect();
                 let r = solve_known_beds(
                     sub_volumes,
                     &sub_beds,
+                    sub_fulls.as_ref().map(|f| &f[..]),
                     &sub_edges[c],
                     &sub_anchors[c],
                     &sub_b,
@@ -759,6 +844,21 @@ fn solve_known_beds<V: std::borrow::Borrow<VolumeFn>>(
     // step to step, so the sorted pattern is kept (bit-identical to
     // `SymmetricCsr::from_entries`).
     let build = || {
+        // T's entries, listed here rather than before the groups are split: a call that splits
+        // into groups never builds its whole matrix.
+        // Sized once: growing it entry by entry cost a small solve more than its arithmetic.
+        let mut entries: Vec<(usize, usize, f64)> =
+            Vec::with_capacity(n + anchors.len() + 3 * edges.len());
+        entries.extend((0..n).map(|i| (i, i, 0.0)));
+        entries.extend(
+            anchors
+                .iter()
+                .filter(|a| a.1 > 0.0)
+                .map(|&(i, w, _)| (i, i, w)),
+        );
+        for e in edges.iter().filter(|e| e.w > 0.0) {
+            entries.extend([(e.a, e.a, e.w), (e.b, e.b, e.w), (e.a, e.b, -e.w)]);
+        }
         let t = CSR_BUILDER.with(|b| b.borrow_mut().build(n, &entries));
         Matrices {
             diag_pos: t.diagonal_positions(),
@@ -771,7 +871,7 @@ fn solve_known_beds<V: std::borrow::Borrow<VolumeFn>>(
         }
     };
     let mut mats: Option<Matrices> = None;
-    let atol = pooled_from(volumes.iter().map(|v| atol_of(v.borrow())));
+    let atol = pooled_from((0..n).map(|i| atol_of(i, volumes[i].borrow())));
     for x in eta.iter_mut() {
         *x -= datum;
     }
@@ -781,6 +881,8 @@ fn solve_known_beds<V: std::borrow::Borrow<VolumeFn>>(
     let big_q = |i: usize, y: f64| volumes[i].borrow().q(y + datum);
     let p_slope = |i: usize, y: f64| volumes[i].borrow().p_slope(y + datum);
     let q_slope = |i: usize, y: f64| volumes[i].borrow().q_slope(y + datum);
+    // p and q together: a part's piece found once for both (bit-identical).
+    let pq_slope = |i: usize, y: f64| volumes[i].borrow().pq_slope(y + datum);
     // Each volume's bottom, once: a manhole's is the lowest of its parts, found by a search.
     let bottoms = pooled_from(beds.iter().map(|&z| z - datum));
     let bottom = |i: usize| bottoms[i];
@@ -987,7 +1089,8 @@ fn solve_known_beds<V: std::borrow::Borrow<VolumeFn>>(
                     0.0
                 } else {
                     let y = x[i] + SLOPE_PROBE * (1.0 + x[i].abs());
-                    (p_slope(i, y) - q_slope(i, y)).max(0.0)
+                    let (p, q) = pq_slope(i, y);
+                    (p - q).max(0.0)
                 }
             };
             // The rows still away from the solution and their neighbours, when few: only they

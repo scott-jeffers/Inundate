@@ -318,6 +318,18 @@ impl StorageVolume {
         p - q
     }
 
+    /// `(p, q)`, as [`Self::p_slope`] and [`Self::q_slope`] compute them.
+    pub(crate) fn pq_slope(&self, eta: f64) -> (f64, f64) {
+        let (_, _, p, q) = self.eval(eta - self.invert);
+        (p, q.max(0.0))
+    }
+
+    /// `(V, P, Q)`, as [`Self::volume`], [`Self::p`] and [`Self::q`] compute them.
+    pub(crate) fn vpq(&self, eta: f64) -> (f64, f64, f64) {
+        let (big_p, big_q, _, _) = self.eval(eta - self.invert);
+        (self.volume(eta), big_p, big_q.max(0.0))
+    }
+
     /// The largest `p` up to full depth (`p` never falls): the full plan area.
     pub(crate) fn full_area(&self) -> f64 {
         self.eval(self.full_depth).2

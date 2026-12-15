@@ -10,7 +10,7 @@
 //! that end's invert). Advection is `Δt (Q²/A_to − Q²/A_from) / L` with the end areas, at time
 //! `n`. These choices were measured on Benchmark1D2D A1D-005; see spec 4.3.
 
-use crate::newton::{ATOL_FLOOR, Edge, NewtonOptions, NewtonStats, SolveError, solve_with_beds};
+use crate::newton::{ATOL_FLOOR, Edge, NewtonOptions, NewtonStats, SolveError, solve_with_known};
 use crate::section::critical_depth;
 use crate::swmm5;
 pub use crate::swmm5::NormalFlowLimit;
@@ -1682,6 +1682,27 @@ struct TimeN {
     /// Each volume's bed, `VolumeFn::bottom`: the solve leaves out the volumes that are dry,
     /// still and at or below it (spec 5.2.1, step 4) without reading their geometry.
     bed: Vec<f64>,
+    /// Each volume's full plan area, `VolumeFn::full_area`, which scales its tolerance in every
+    /// solve of the step (spec 5.2.1): found once, as a manhole's walks all its parts.
+    full: Vec<f64>,
+}
+
+/// What a conduit's momentum takes from time `n` alone (spec 4.1, 4.3): everything but its
+/// pressure area. Found in a step's first pass; its pressure re-solves reuse it (spec 4.2).
+#[derive(Debug, Clone, Copy)]
+struct ConduitPre {
+    /// The weight of the upstream end's depth in the conduit's depth (spec 3.1).
+    rho: f64,
+    /// The conduit's entrance at time `n` (spec 3.1, entrance energy).
+    entrance: Option<Entrance>,
+    /// Its advective Courant number (spec 4.4); zero for a film.
+    courant: f64,
+    /// `1 + (1 + w) Δt γ`, friction's share of the denominator (spec 4.1).
+    denom: f64,
+    /// The flow carried from time `n`, with friction's `w` (spec 4.1).
+    carried: f64,
+    /// The advective term (spec 4.3).
+    adv: f64,
 }
 
 /// What a step's pressure passes hand on to the next (spec 6.1): each culvert's regime at the
@@ -1757,7 +1778,9 @@ pub fn step(
             opts,
             None,
             None,
+            None,
             &mut time_n,
+            &mut Vec::new(),
             &mut CulvertPasses::default(),
         )
         .map(|(r, _)| r)?;
@@ -1772,6 +1795,8 @@ pub fn step(
     // Culvert regimes carry from pass to pass: a culvert leaves inlet control at most once in
     // a step, not once in each pass (spec 6.1).
     let mut culverts = CulvertPasses::default();
+    // Each conduit's time-n part of its momentum, found in the first pass (spec 4.2).
+    let mut conduit_pre = Vec::new();
     // In a network without 2D faces the first pass takes its pressure areas at predicted
     // levels rather than at time n (spec 4.2): the fixed point below then usually holds after
     // one solve. On the coupled Exton run the prediction cost more re-solves than it saved, so a
@@ -1788,7 +1813,9 @@ pub fn step(
         opts,
         predicted.as_deref(),
         None,
+        None,
         &mut time_n,
+        &mut conduit_pre,
         &mut culverts,
     )?;
     for _ in 0..MAX_PRESSURE_RESOLVES {
@@ -1799,7 +1826,8 @@ pub fn step(
             .zip(&start.eta)
             .map(|(&new, &old)| theta * new + (1.0 - theta) * old)
             .collect();
-        if !pressure_areas_moved(net, &used, &levels) {
+        let (moved, areas) = pressure_areas_moved(net, &used, &levels);
+        if !moved {
             break;
         }
         let mut next = start.clone();
@@ -1812,8 +1840,10 @@ pub fn step(
             dt,
             opts,
             Some(&levels),
+            Some(&areas),
             Some(&state.eta),
             &mut time_n,
+            &mut conduit_pre,
             &mut culverts,
         )?;
         *state = next;
@@ -1893,20 +1923,33 @@ fn settle_empty(eta: &mut [f64], eta_n: &[f64], bed: &[f64]) {
     }
 }
 
-/// Whether any conduit's pressure area at `levels` differs from the one its step was solved
-/// with (`used`, `None` for conduits without a pressure term) by more than `PRESSURE_TOL` of
-/// its full area (spec 4.2).
-fn pressure_areas_moved(net: &Network, used: &[Option<(f64, AreaWeight)>], levels: &[f64]) -> bool {
+/// Each conduit's pressure area at `levels`, by the weight its step was solved with (`used`,
+/// `None` for conduits without a pressure term), and whether any differs from the area it was
+/// solved with by more than `PRESSURE_TOL` of its full area (spec 4.2). A re-solve takes its
+/// pressure areas at these same levels, by the same weights, so it reuses them.
+fn pressure_areas_moved(
+    net: &Network,
+    used: &[Option<(f64, AreaWeight)>],
+    levels: &[f64],
+) -> (bool, Vec<Option<f64>>) {
     let at = |e: End| match e {
         End::Volume(i) => levels[i],
         End::Head(h) => h,
     };
-    net.conduits.iter().zip(used).any(|(k, &old)| {
-        old.is_some_and(|(old, weight)| {
-            let new = weight.pressure_area(k, at(k.from) - k.z_from, at(k.to) - k.z_to);
-            (new - old).abs() > PRESSURE_TOL * k.section.area(k.section.depth())
+    let mut moved = false;
+    let areas = net
+        .conduits
+        .iter()
+        .zip(used)
+        .map(|(k, &old)| {
+            old.map(|(old, weight)| {
+                let new = weight.pressure_area(k, at(k.from) - k.z_from, at(k.to) - k.z_to);
+                moved |= (new - old).abs() > PRESSURE_TOL * k.section.area(k.section.depth());
+                new
+            })
         })
-    })
+        .collect();
+    (moved, areas)
 }
 
 /// One solve of the step, with the conduits' pressure areas at `pressure_levels` (the time-`n`
@@ -1920,8 +1963,10 @@ fn step_once(
     dt: f64,
     opts: &StepOptions,
     pressure_levels: Option<&[f64]>,
+    known_areas: Option<&[Option<f64>]>,
     guess: Option<&[f64]>,
     time_n: &mut TimeN,
+    conduit_pre: &mut Vec<Option<Option<ConduitPre>>>,
     culverts: &mut CulvertPasses,
 ) -> Result<(StepReport, PressureAreas), SolveError> {
     let nv = net.volumes.len();
@@ -1957,11 +2002,16 @@ fn step_once(
         End::Volume(i) => state.eta[i],
         End::Head(h) => h,
     };
-    let approach = if opts.upwind_area && !opts.swmm_momentum {
-        approach_speeds(net, state)
-    } else {
-        Vec::new()
-    };
+    if conduit_pre.len() != nc {
+        *conduit_pre = vec![None; nc];
+    }
+    // Read only where a conduit's time-n part is not yet known: in a step's first pass.
+    let approach =
+        if opts.upwind_area && !opts.swmm_momentum && conduit_pre.iter().any(Option::is_none) {
+            approach_speeds(net, state)
+        } else {
+            Vec::new()
+        };
 
     // Momentum coefficients: Q^{n+1} = G − θ Δt c (η_to − η_from).
     // A link that is dry at time n carries no flow in this step, explicit part included:
@@ -2001,9 +2051,11 @@ fn step_once(
             .map(|i| net.volumes[i].volume(state.eta[i]))
             .collect();
         time_n.bed = net.volumes.iter().map(VolumeFn::bottom).collect();
+        time_n.full = net.volumes.iter().map(VolumeFn::full_area).collect();
     }
     let vol_n = &time_n.volume[..];
     let bed = &time_n.bed[..];
+    let full = &time_n.full[..];
     let node_flux = time_n.node_flux.as_deref().unwrap_or_default();
     let a_crit_cache = &mut time_n.a_crit;
     for (j, k) in net.conduits.iter().enumerate() {
@@ -2046,65 +2098,158 @@ fn step_once(
                 }
             }
         } else {
-            // A conduit that carried flow at time n stays wet while the node it drains has just
-            // emptied (its level at its bed): dry, it carried nothing for a step, the node
-            // filled, and the next step drained it at twice the flow, without end (spec 4.1).
-            let carrying = q != 0.0;
-            if k.section.area(h_up) <= 0.0
-                && (!carrying || k.section.area(0.5 * (h_from.max(0.0) + h_to.max(0.0))) <= 0.0)
-            {
+            // What the conduit's momentum takes from time n alone, found in the step's first
+            // pass and reused by its pressure re-solves, which change only the pressure area
+            // (spec 4.2). `None`: dry, no flow and no conductance in this step.
+            let pre = match conduit_pre[j] {
+                Some(pre) => pre,
+                None => {
+                    let pre = 'pre: {
+                        // A conduit that carried flow at time n stays wet while the node it drains has just
+                        // emptied (its level at its bed): dry, it carried nothing for a step, the node
+                        // filled, and the next step drained it at twice the flow, without end (spec 4.1).
+                        let carrying = q != 0.0;
+                        if k.section.area(h_up) <= 0.0
+                            && (!carrying
+                                || k.section.area(0.5 * (h_from.max(0.0) + h_to.max(0.0))) <= 0.0)
+                        {
+                            break 'pre None; // dry link: no flow, no conductance
+                        }
+                        // Water crosses a conduit only over its higher end: while neither level reaches that
+                        // end's invert, no water can leave by it, and the conduit carries no flow. Without
+                        // this a rising pipe passed water out of its raised end to a lower node, driven by
+                        // the level difference of its nodes (spec 4.1). A level at that invert is wet for a
+                        // conduit carrying flow, as above.
+                        let (top, lip) = (eta_f.max(eta_t), k.z_from.max(k.z_to));
+                        if top < lip || (top == lip && !carrying) {
+                            break 'pre None;
+                        }
+                        // Entrance energy (spec 3.1): the depth at the conduit's entrance, a velocity head
+                        // below its node's level where the water accelerates into it.
+                        let entrance = time_n.entrances.get(j).copied().flatten();
+                        let (h_from, h_to) = match entrance {
+                            Some(en) if q > 0.0 => (h_from - en.drop, h_to),
+                            Some(en) => (h_from, h_to - en.drop),
+                            None => (h_from, h_to),
+                        };
+                        // Past an entrance the water moves at the conduit's own speed there, `Q / A(y_e)`.
+                        let u_in = arrival_speed(&approach, k, q)
+                            .map(|u| if entrance.is_some() { f64::INFINITY } else { u });
+                        let (h, rho) = conduit_depth(k, q, h_from, h_to, g, u_in);
+                        let area = k.section.area(h);
+                        let r = area / k.section.perimeter(h);
+                        let u = q / area;
+                        let mut courant = 0.0;
+                        // A film under `SD_FILM_DEPTH` carries no advection, so it sets no Courant limit
+                        // (spec 4.3, 4.4): there `q / A` is unbounded as the depth goes to zero.
+                        if h >= SD_FILM_DEPTH {
+                            // The speed the advection transports: the flow over the larger of its area and
+                            // its area at critical depth, as in the node fluxes (spec 4.3, 4.4).
+                            let speed = if q == 0.0 {
+                                0.0
+                            } else {
+                                q.abs() / area.max(critical_area(a_crit_cache, j, &k.section, q, g))
+                            };
+                            courant = speed * dt / k.length;
+                        }
+                        let gamma = friction_rate(g, k.n, u, r);
+                        // Friction `γ Q`, with `γ ∝ |Q|`, as `γ^n ((1 + w) Q^{n+1} − w Q^n)` (spec 4.1). With
+                        // `w = 0` (`γ^n Q^{n+1}`) a friction balance is approached with the factor
+                        // `(1 − Δt γ) / (1 + Δt γ)` a step, which alternates once `Δt γ > 1`; `w = 1 − 1 / (Δt γ)`
+                        // there makes the factor zero. An infinite rate (a vanishing film) still stops the flow.
+                        let x = dt * gamma;
+                        let w = if x > 1.0 && x.is_finite() {
+                            1.0 - 1.0 / x
+                        } else {
+                            0.0
+                        };
+                        let denom = 1.0 + (1.0 + w) * x;
+                        let carried = if w > 0.0 { q * (1.0 + w * x) } else { q };
+                        let mut adv = 0.0;
+                        if opts.momentum == Momentum::Full {
+                            let sigma = if opts.conduit_damping {
+                                inertial_damping(u, area, k.section.top_width(h), g)
+                            } else {
+                                1.0
+                            };
+                            if sigma > 0.0 && q != 0.0 && h >= SD_FILM_DEPTH {
+                                // An end shallower than the flow's critical depth passes it at critical depth
+                                // (a free overfall or inlet control): the momentum flux there is at most
+                                // Q²/A_c. Without this floor, Q²/A grows without bound as an end's depth goes
+                                // to zero, and can hold a conduit's flow out of a nearly dry node (spec 4.3).
+                                // As in EPA SWMM 5's UP_CRITICAL and DN_CRITICAL ends (dwflow.c, public
+                                // domain), which it applies only where the conduit is offset.
+                                let mut end_area = |h: f64| {
+                                    let a = k.section.area(h.max(0.0));
+                                    if q * q * k.section.top_width(h.max(0.0)) >= g * a * a * a {
+                                        critical_area(a_crit_cache, j, &k.section, q, g)
+                                    } else {
+                                        a
+                                    }
+                                };
+                                let (af, at) = (end_area(h_from), end_area(h_to));
+                                if af > 0.0 && at > 0.0 {
+                                    adv = if node_flux.is_empty() {
+                                        sigma * dt * q * q * (1.0 / at - 1.0 / af) / k.length
+                                    } else {
+                                        // The momentum flux at each end is upwinded. Where this conduit
+                                        // feeds its node, it is its own `Q u`. Where it drains a node that
+                                        // conduits feed, it is its share (its flow over the flow leaving the
+                                        // node through conduits and structures) of the feeders' flux and of
+                                        // the other inflow at its own speed. A node fed by no conduit, or a
+                                        // head boundary, passes this conduit's own `Q u` (spec 4.3).
+                                        let u_own = q.abs()
+                                            / area.max(critical_area(
+                                                a_crit_cache,
+                                                j,
+                                                &k.section,
+                                                q,
+                                                g,
+                                            ));
+                                        let own = q.abs() * u_own;
+                                        let flux = |e: End, feeds: bool| match (e, feeds) {
+                                            // Water accelerated at the entrance (`entrance`) carries
+                                            // the conduit's own flux in.
+                                            (End::Volume(_), false) if entrance.is_some() => own,
+                                            (End::Volume(i), false) => {
+                                                node_flux[i].map_or(own, |n| n.drained(q, u_own))
+                                            }
+                                            _ => own,
+                                        };
+                                        // A positive flow feeds its `to` node and drains its `from` node.
+                                        let fwd = q > 0.0;
+                                        sigma * dt * (flux(k.to, fwd) - flux(k.from, !fwd))
+                                            / k.length
+                                    };
+                                }
+                            }
+                        }
+                        Some(ConduitPre {
+                            rho,
+                            entrance,
+                            courant,
+                            denom,
+                            carried,
+                            adv,
+                        })
+                    };
+                    conduit_pre[j] = Some(pre);
+                    pre
+                }
+            };
+            let Some(ConduitPre {
+                rho,
+                entrance,
+                courant,
+                denom,
+                carried,
+                adv,
+            }) = pre
+            else {
                 continue; // dry link: no flow, no conductance
-            }
-            // Water crosses a conduit only over its higher end: while neither level reaches that
-            // end's invert, no water can leave by it, and the conduit carries no flow. Without
-            // this a rising pipe passed water out of its raised end to a lower node, driven by
-            // the level difference of its nodes (spec 4.1). A level at that invert is wet for a
-            // conduit carrying flow, as above.
-            let (top, lip) = (eta_f.max(eta_t), k.z_from.max(k.z_to));
-            if top < lip || (top == lip && !carrying) {
-                continue;
-            }
+            };
             q_old[j] = q;
-            // Entrance energy (spec 3.1): the depth at the conduit's entrance, a velocity head
-            // below its node's level where the water accelerates into it.
-            let entrance = time_n.entrances.get(j).copied().flatten();
-            let (h_from, h_to) = match entrance {
-                Some(en) if q > 0.0 => (h_from - en.drop, h_to),
-                Some(en) => (h_from, h_to - en.drop),
-                None => (h_from, h_to),
-            };
-            // Past an entrance the water moves at the conduit's own speed there, `Q / A(y_e)`.
-            let u_in = arrival_speed(&approach, k, q)
-                .map(|u| if entrance.is_some() { f64::INFINITY } else { u });
-            let (h, rho) = conduit_depth(k, q, h_from, h_to, g, u_in);
-            let area = k.section.area(h);
-            let r = area / k.section.perimeter(h);
-            let u = q / area;
-            // A film under `SD_FILM_DEPTH` carries no advection, so it sets no Courant limit
-            // (spec 4.3, 4.4): there `q / A` is unbounded as the depth goes to zero.
-            if h >= SD_FILM_DEPTH {
-                // The speed the advection transports: the flow over the larger of its area and
-                // its area at critical depth, as in the node fluxes (spec 4.3, 4.4).
-                let speed = if q == 0.0 {
-                    0.0
-                } else {
-                    q.abs() / area.max(critical_area(a_crit_cache, j, &k.section, q, g))
-                };
-                max_courant = max_courant.max(speed * dt / k.length);
-            }
-            let gamma = friction_rate(g, k.n, u, r);
-            // Friction `γ Q`, with `γ ∝ |Q|`, as `γ^n ((1 + w) Q^{n+1} − w Q^n)` (spec 4.1). With
-            // `w = 0` (`γ^n Q^{n+1}`) a friction balance is approached with the factor
-            // `(1 − Δt γ) / (1 + Δt γ)` a step, which alternates once `Δt γ > 1`; `w = 1 − 1 / (Δt γ)`
-            // there makes the factor zero. An infinite rate (a vanishing film) still stops the flow.
-            let x = dt * gamma;
-            let w = if x > 1.0 && x.is_finite() {
-                1.0 - 1.0 / x
-            } else {
-                0.0
-            };
-            let denom = 1.0 + (1.0 + w) * x;
-            let carried = if w > 0.0 { q * (1.0 + w * x) } else { q };
+            max_courant = max_courant.max(courant);
             // The pressure area: the mean flow area over the two ends' depths (spec 4.2).
             let (p_from, p_to) = match pressure_levels {
                 Some(l) => {
@@ -2123,61 +2268,18 @@ fn step_once(
                 forward: q >= 0.0,
                 drop: entrance.map_or(0.0, |en| en.drop),
             };
-            let area_p = weight.pressure_area(k, p_from, p_to);
+            // Found already by the pass test, at these levels and by this weight, for a
+            // conduit that had a pressure term in the last pass.
+            let area_p = known_areas
+                .and_then(|a| a[j])
+                .unwrap_or_else(|| weight.pressure_area(k, p_from, p_to));
+            debug_assert_eq!(
+                area_p.to_bits(),
+                weight.pressure_area(k, p_from, p_to).to_bits(),
+                "a pass test's pressure area must be the re-solve's"
+            );
             pressure_area[j] = Some((area_p, weight));
             c[j] = g * area_p / (k.length * denom);
-            let mut adv = 0.0;
-            if opts.momentum == Momentum::Full {
-                let sigma = if opts.conduit_damping {
-                    inertial_damping(u, area, k.section.top_width(h), g)
-                } else {
-                    1.0
-                };
-                if sigma > 0.0 && q != 0.0 && h >= SD_FILM_DEPTH {
-                    // An end shallower than the flow's critical depth passes it at critical depth
-                    // (a free overfall or inlet control): the momentum flux there is at most
-                    // Q²/A_c. Without this floor, Q²/A grows without bound as an end's depth goes
-                    // to zero, and can hold a conduit's flow out of a nearly dry node (spec 4.3).
-                    // As in EPA SWMM 5's UP_CRITICAL and DN_CRITICAL ends (dwflow.c, public
-                    // domain), which it applies only where the conduit is offset.
-                    let mut end_area = |h: f64| {
-                        let a = k.section.area(h.max(0.0));
-                        if q * q * k.section.top_width(h.max(0.0)) >= g * a * a * a {
-                            critical_area(a_crit_cache, j, &k.section, q, g)
-                        } else {
-                            a
-                        }
-                    };
-                    let (af, at) = (end_area(h_from), end_area(h_to));
-                    if af > 0.0 && at > 0.0 {
-                        adv = if node_flux.is_empty() {
-                            sigma * dt * q * q * (1.0 / at - 1.0 / af) / k.length
-                        } else {
-                            // The momentum flux at each end is upwinded. Where this conduit
-                            // feeds its node, it is its own `Q u`. Where it drains a node that
-                            // conduits feed, it is its share (its flow over the flow leaving the
-                            // node through conduits and structures) of the feeders' flux and of
-                            // the other inflow at its own speed. A node fed by no conduit, or a
-                            // head boundary, passes this conduit's own `Q u` (spec 4.3).
-                            let u_own = q.abs()
-                                / area.max(critical_area(a_crit_cache, j, &k.section, q, g));
-                            let own = q.abs() * u_own;
-                            let flux = |e: End, feeds: bool| match (e, feeds) {
-                                // Water accelerated at the entrance (`entrance`) carries
-                                // the conduit's own flux in.
-                                (End::Volume(_), false) if entrance.is_some() => own,
-                                (End::Volume(i), false) => {
-                                    node_flux[i].map_or(own, |n| n.drained(q, u_own))
-                                }
-                                _ => own,
-                            };
-                            // A positive flow feeds its `to` node and drains its `from` node.
-                            let fwd = q > 0.0;
-                            sigma * dt * (flux(k.to, fwd) - flux(k.from, !fwd)) / k.length
-                        };
-                    }
-                }
-            }
             // The entrance's velocity head, as a lower level at the upstream end.
             let drop_term = entrance.map_or(0.0, |en| {
                 let sign = if q > 0.0 { 1.0 } else { -1.0 };
@@ -2444,6 +2546,7 @@ fn step_once(
             culverts,
             vol_n,
             bed,
+            full,
             lazy,
         )
     };
@@ -2521,6 +2624,7 @@ fn solve_links(
     culverts: &mut CulvertPasses,
     vol_n: &[f64],
     bed: &[f64],
+    full: &[f64],
     lazy: bool,
 ) -> Result<Solved, SolveError> {
     // One-way links (outlets and pumps, spec 6.1) whose new flow comes out negative are closed
@@ -2966,9 +3070,11 @@ fn solve_links(
         // mass account below uses the real volumes.
         let augmented: Vec<std::borrow::Cow<VolumeFn>>;
         let solved = if extra.iter().all(Vec::is_empty) {
-            solve_with_beds(
+            solve_with_known(
                 &net.volumes,
                 bed,
+                bed,
+                full,
                 &edges,
                 &anchors,
                 &b,
@@ -2999,9 +3105,20 @@ fn solve_links(
                     }
                 })
                 .collect();
-            solve_with_beds(
+            // Their own bottoms and full areas where something is added; the step's where not.
+            let (bottoms, fulls): (Vec<f64>, Vec<f64>) = augmented
+                .iter()
+                .enumerate()
+                .map(|(i, v)| match v {
+                    std::borrow::Cow::Borrowed(_) => (bed[i], full[i]),
+                    std::borrow::Cow::Owned(v) => (v.bottom(), v.full_area()),
+                })
+                .unzip();
+            solve_with_known(
                 &augmented,
                 &beds,
+                &bottoms,
+                &fulls,
                 &edges,
                 &anchors,
                 &b,

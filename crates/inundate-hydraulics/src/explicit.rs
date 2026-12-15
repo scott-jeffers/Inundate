@@ -187,6 +187,9 @@ impl Clone for ExplicitSurface {
 struct Geo {
     cells: Vec<Geom>,
     faces: Vec<EFace>,
+    /// Cells whose level another solver sets (`ExplicitSurface::with_held`): this one keeps
+    /// it fixed and only counts the water its faces and sources bring.
+    held: Vec<bool>,
     /// Per cell, the faces that touch it: `adj[adj_start[c]..adj_start[c + 1]]`.
     adj_start: Vec<usize>,
     adj: Vec<usize>,
@@ -299,6 +302,7 @@ impl ExplicitSurface {
             first,
             first_link: net.conduits.len() + net.structures.len(),
             geo: Arc::new(Geo {
+                held: vec![false; cells.len()],
                 cells,
                 faces,
                 adj_start,
@@ -307,6 +311,25 @@ impl ExplicitSurface {
             }),
             plan: Mutex::new(None),
         })
+    }
+
+    /// The same surface with the cells `held` marks held: [`Self::advance`] keeps their levels
+    /// as they are, so that their faces see a fixed level over the step, and reports the
+    /// volume their faces and sources brought them (negative if they lost water) in
+    /// `held_net` instead of adding it. Their outflows are still limited to what they hold
+    /// (design Section 3: the split's network-step cells).
+    ///
+    /// # Panics
+    ///
+    /// If the surface is shared (a clone exists).
+    #[must_use]
+    pub fn with_held(mut self, held: &[bool]) -> Self {
+        let geo = Arc::get_mut(&mut self.geo).expect("an unshared surface");
+        for (c, h) in geo.held.iter_mut().enumerate() {
+            *h = held.get(c).copied().unwrap_or(false);
+        }
+        self.plan = Mutex::new(None);
+        self
     }
 
     /// Number of surface cells.
@@ -322,6 +345,7 @@ impl ExplicitSurface {
     /// With `opts.threads` above one, the cells are split into that many contiguous blocks,
     /// each stepped by its own thread (design Section 4). The levels and flows it leaves do not
     /// depend on the number of threads, bit for bit.
+    #[allow(clippy::too_many_arguments)] // the state, the step and its outputs
     pub fn advance(
         &self,
         eta: &mut [f64],
@@ -330,6 +354,7 @@ impl ExplicitSurface {
         dt: f64,
         g: f64,
         opts: &ExplicitOptions,
+        held_net: &mut [f64],
     ) -> ExplicitReport {
         let geo = &*self.geo;
         let nc = geo.cells.len();
@@ -389,6 +414,11 @@ impl ExplicitSurface {
             sh.us.set(k, advecting_velocity(x, a, w));
         }
         plan.primed = true;
+        // A held cell's volume at the start: its faces' limiter draws on what it holds, and
+        // its volume goes back to this at the end, as its level stays.
+        for (c, h) in held_net.iter_mut().enumerate() {
+            *h = if geo.held[c] { sh.vol.get(c) } else { 0.0 };
+        }
         let plan = &*plan;
         let job = Job { dt, g, opts: *opts };
         sh.post(Some(job), &plan.workers);
@@ -428,6 +458,13 @@ impl ExplicitSurface {
         for &k in &plan.heads {
             rep.boundary_inflow += sh.inflow.get(k);
             rep.boundary_outflow += sh.outflow.get(k);
+        }
+        for (c, h) in held_net.iter_mut().enumerate() {
+            if geo.held[c] {
+                let v0 = *h;
+                *h = sh.vol.get(c) - v0;
+                sh.vol.set(c, v0);
+            }
         }
         for (c, e) in eta.iter_mut().enumerate() {
             *e = sh.eta.get(c);
@@ -587,7 +624,9 @@ impl Geo {
                         v = 0.0;
                     }
                     vol.set(c, v);
-                    eta.set(c, self.cells[c].level(v));
+                    if !self.held[c] {
+                        eta.set(c, self.cells[c].level(v));
+                    }
                     pending[c - base] = 0.0;
                     dirty[c - base] = false;
                 }
@@ -1327,7 +1366,7 @@ mod tests {
             };
             let (mut eta, mut q) = (vec![1.0, 0.0], vec![0.0]);
             for _ in 0..2000 {
-                let r = s.advance(&mut eta, &mut q, &[0.0, 0.0], 1.0, 9.81, &opts);
+                let r = s.advance(&mut eta, &mut q, &[0.0, 0.0], 1.0, 9.81, &opts, &mut []);
                 assert_eq!(r.unmet_sinks, 0.0);
             }
             assert!((eta[0] + eta[1] - 1.0).abs() < 1e-12, "{eta:?}");
@@ -1404,7 +1443,7 @@ mod tests {
             let (mut eta, mut q) = (start.clone(), vec![0.0; net.faces.len()]);
             let mut reps = Vec::new();
             for _ in 0..30 {
-                reps.push(s.advance(&mut eta, &mut q, &rain, 2.0, 9.81, &opts));
+                reps.push(s.advance(&mut eta, &mut q, &rain, 2.0, 9.81, &opts, &mut []));
             }
             (eta, q, reps)
         };
@@ -1470,8 +1509,45 @@ mod tests {
             1.0,
             9.81,
             &ExplicitOptions::default(),
+            &mut [],
         );
         assert!(eta[0] >= 0.0 && eta[1] >= 0.0);
         assert!((r.unmet_sinks - (1.0 - 1e-4)).abs() < 1e-6, "{r:?}");
+    }
+
+    /// A held cell keeps its level; the water its face brings or takes, and its own source,
+    /// are counted in `held_net`, exactly what the free cell lost or gained, and it gives no
+    /// more than it holds.
+    #[test]
+    fn a_held_cell_keeps_its_level_and_counts_its_water() {
+        let net = pair(0.03);
+        let s = ExplicitSurface::new(&net, 0, &[])
+            .unwrap()
+            .with_held(&[false, true]);
+        let (mut eta, mut q) = (vec![0.5, 0.1], vec![0.0]);
+        let mut held = vec![0.0; 2];
+        let opts = ExplicitOptions::default();
+        let r = s.advance(&mut eta, &mut q, &[0.0, 0.01], 1.0, 9.81, &opts, &mut held);
+        assert_eq!(eta[1], 0.1);
+        assert!(eta[0] < 0.5 && q[0] > 0.0, "{eta:?} {q:?}");
+        let lost = 0.5 - eta[0];
+        assert!((held[1] - (lost + 0.01)).abs() < 1e-12, "{held:?} {lost}");
+        assert_eq!(held[0], 0.0);
+        assert_eq!(r.unmet_sinks, 0.0);
+        // Next step from the same held level: the cell's volume went back to its level's.
+        let r2 = s.advance(&mut eta, &mut q, &[0.0, 0.0], 1.0, 9.81, &opts, &mut held);
+        assert_eq!(eta[1], 0.1);
+        assert!(held[1] > 0.0 && r2.unmet_sinks == 0.0);
+        // A held cell that drains into a dry one gives at most what it holds.
+        let (mut eta, mut q) = (vec![0.0, 0.002], vec![0.0]);
+        let s = ExplicitSurface::new(&net, 0, &[])
+            .unwrap()
+            .with_held(&[false, true]);
+        for _ in 0..50 {
+            s.advance(&mut eta, &mut q, &[0.0, 0.0], 1.0, 9.81, &opts, &mut held);
+            assert!(held[1] >= -0.002 - 1e-15, "{held:?}");
+            assert!((eta[0] + held[1]).abs() < 1e-15, "{eta:?} {held:?}");
+            eta[0] = 0.0;
+        }
     }
 }

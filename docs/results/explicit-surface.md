@@ -305,3 +305,7 @@ python3 scripts/small1d2d/compare.py ref05.csv implicit.csv explicit.csv --opens
 2. The network step (with its islands) is the largest serial part; PR 140 cut it by 31 %.
 3. A faster results writer: Update 6 formats the fixed text once; the depths and velocities (`{:.12}`, which falls back to the slow exact algorithm for many values) remain.
 4. A1F-010 (dry-bed dam break): the front is 58.8 m behind; the implicit surface fails it too.
+
+## Update 11: the default for coupled runs (2026-12-15)
+
+Scott chose to make the explicit surface the default for `inundate couple` after the accuracy check above (spec Section 12, decision 9). `--implicit-surface` runs the implicit surface, whose results are unchanged; `--explicit-surface` is still accepted. The Benchmark1D2D gate in CI now scores the default (explicit) run in full and the implicit one with `COUPLE_FLAGS=--implicit-surface`. `scripts/small1d2d/bench.py`, `inlet_probe.py` and `exchange_probe.py` pass `--implicit-surface` where they ran the implicit surface before, so their recorded results stand. The library's `CoupledModel` still defaults to the implicit surface, so the Rust tests are unchanged.

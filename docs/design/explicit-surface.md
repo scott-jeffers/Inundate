@@ -1,6 +1,6 @@
 # Explicit 2D surface with local time steps (design, 2026-12-14)
 
-**Status: prototype, off by default (`inundate couple --explicit-surface`).** The implicit surface of spec Sections 4 and 7 stays the default and its results do not change. This note is the design the prototype follows; spec Section 4.5 points here.
+**Status: the default for `inundate couple` since 15 Dec 2026** (spec Section 12, decision 9). `--implicit-surface` runs the implicit surface of spec Sections 4 and 7, whose results do not change; `--explicit-surface`, the prototype's old switch, is still accepted. This note is the design the prototype follows; spec Section 4.5 points here.
 
 ## Why
 

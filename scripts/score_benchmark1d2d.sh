@@ -5,7 +5,7 @@
 #   scripts/score_benchmark1d2d.sh /path/to/benchmark1d2d [out_dir]
 # INUNDATE_FLAGS adds options to every run, e.g. INUNDATE_FLAGS=--damped-advection or "--theta 0.55".
 # COUPLE_FLAGS adds options to the 2D and coupled runs (`inundate couple`) only, e.g.
-# COUPLE_FLAGS=--explicit-surface.
+# COUPLE_FLAGS=--implicit-surface (the explicit surface is the default since spec 4.5's change).
 # JOBS sets how many cases run at once (default: the number of CPUs). Each case writes its own
 # log to OUT/logs/; the logs are printed in a fixed order at the end, then the gate runs.
 set -euo pipefail

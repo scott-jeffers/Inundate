@@ -825,6 +825,13 @@ impl Geo {
                             let r = a / w;
                             let grad = (l_to - l_from) / f.length;
                             if opts.advection && r >= SD_FILM_DEPTH {
+                                // The velocity is the state (spec 4.3, as on the implicit
+                                // surface): the face carries its last velocity into its new
+                                // area. A face that deepens as a front arrives keeps its speed.
+                                let u = sh.us.get(k);
+                                if u != 0.0 {
+                                    qk = u * a;
+                                }
                                 qk -= dtm * a * self.advection(f, qk, a, sh);
                             }
                             // Friction implicit in the new flow's magnitude,

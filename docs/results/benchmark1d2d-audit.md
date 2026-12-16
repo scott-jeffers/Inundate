@@ -1,0 +1,59 @@
+# Benchmark1D2D: every case, what Inundate runs, and what is missing (2026-12-16)
+
+An audit of the whole catalog (benchmark1d2d at the gate's pin `ee4ac22` and at its head `8f21859`), with each case Inundate could set up run on both surfaces. The gate (`scripts/score_benchmark1d2d.sh`, `scripts/check_scorecards.py`) runs 15 of the catalog's 46 cases. Inundate `037da2b` (main), plus the fix of `explicit-surface.md` Update 14 where noted.
+
+## In the gate
+
+| Case | Explicit (default) | Implicit | Notes |
+| :--- | :--- | :--- | :--- |
+| A1D-001 … A1D-005 (pipes) | pass | pass | |
+| A1F-001 (MacDonald M1) | pass, order 1.03 | pass | |
+| A1F-040 (SWASHES subcritical bump) | pass | pass | |
+| A1F-043 (lake at rest, emerged bump) | pass | pass | |
+| A2A-001 (Thacker bowl) | pass | pass | |
+| A2A-010 (MacDonald 2D) | pass, order 1.02 | pass | |
+| A12-010, A12-011, A12-012 (coupled) | pass | pass | |
+| A2C-EA4 (EA test 4) | local only (`SKIP_SLOW`) | pass | 80,000 cells, about 16 min |
+| A1F-010 (Ritter dry-bed dam break) | **volume front −82.8 m (limit 9.8), order 0.05**; after Update 14: −0.63 m, order 0.77 | −2.4 m, order 0.79 (interval 0.72 to 0.86) | Known failure (convergence), which hid the explicit surface's stalled front |
+| B-EXTRAN-001 (EXTRAN vs EPA SWMM 5.2.4) | peak depth −10.3 %, volume +2.8 % (+6.1 % at the benchmark's head) | same | Known failure (`stage1b-extran.md`) |
+
+At the benchmark's head every score is the same except B-EXTRAN-001's volume, +2.77 % → +6.08 %: its v3.0.0 (#23) reports every 30 s so that the volume measures conveyance. #22 (A2A-010's exact outlet depth) moves nothing, because `scripts/a1f_inputs.py` and `scripts/a2a010_inputs.py` already use 0.748324 m.
+
+## Runnable now, never run before
+
+Set up with the strip models of `scripts/a1f_inputs.py` (one cell wide), the case's fixed Courant number passed as `--wave-courant`:
+
+| Case | Explicit | Implicit | What stops it |
+| :--- | :--- | :--- | :--- |
+| A1F-011 (Stoker wet-bed dam break, 30 s) | accurate (L1 0.0038 m, limit 0.05), order 0.21 | accurate (L1 0.0019 m), order 0.38 | Convergence. The plateau between rarefaction and shock is 0.409 m against the exact 0.396 m on every grid: a consistency error that refinement does not remove. Before Update 14 the explicit plateau also swung ±0.2 m behind the shock. |
+| A1F-042 (SWASHES bump with a shock) | accurate (L1 0.0027 m, limit 0.005), order 0.54 | accurate (L1 0.0028 m), order 0.56 | Convergence, below 0.8 |
+| A1F-041 (SWASHES transcritical bump) | L1 0.136 m (limit 0.005) | same | No free (transmissive) outflow edge: the held 0.66 m depth forces a jump at the outlet once the outflow turns supercritical |
+
+## Need an input or engine feature first
+
+| Case | What is missing |
+| :--- | :--- |
+| A1F-020 (Bélanger hydraulic jump) | A supercritical inflow edge (both `q` and `h` held) |
+| A2A-020 (oblique hydraulic jump, 2D) | The same supercritical inflow edge |
+| A2C-EA1 (EA test 1, pond behind a sill; 700 cells, 20 h) | A water level that varies in time at an edge. Terrain fetched by benchmark1d2d's `scripts/fetch_inputs.py` |
+| A2C-EA2 (EA test 2, floodplain depressions; 10,000 cells, 48 h) | Inputs script; cells outside `active_area.shp` closed (high bed) |
+| A2C-EA5 (EA test 5, valley flooding; about 67,000 cells at 50 m, 30 h) | Inflow along an interior line; NODATA and the active area closed. A slow case, like EA4 |
+| A1P-001 (Darcy–Weisbach pipe), A1P-010 (Hazen–Williams two-loop network) | Force-main friction (EPA SWMM's `FORCE_MAIN_EQUATION`, read but not used) |
+| A2L-EA6A (EA test 6A, dam break past a building) | Draft case; terrain now fetchable |
+| B-RTC-001 (pump station rules, EPA SWMM parity) | Network fetchable (`fetch_inputs.py`); not yet tried |
+
+## Out of scope for the engine as it is
+
+A1P-020 (water hammer, Joukowsky) and A1P-021 (column separation) need a transient pipe model; A1P-030 (advection–dispersion of a tracer) needs transport; B-EPANET-001 is EPANET parity. A1F-100 (Bellinge measured levels) is a whole-network storm, run by `scripts/bellinge/` (tier 5), not a quick case.
+
+## Cases without inputs in the catalog
+
+Drafts whose inputs are not yet built or not redistributable: A1F-030, A1F-110, A1F-200, A1F-300, A1F-310, A2F-001, A2F-010, A2F-020, A2L-010, A2L-011, A2L-020, A2L-030, A12-001.
+
+## Order of work
+
+1. The explicit surface's dry-bed front (done: `explicit-surface.md` Update 14).
+2. A1F-011 and A1F-042 into the gate, with their accuracy checked even while their convergence is open, so that a change like the one Update 14 fixes fails the gate.
+3. Edge conditions: free outflow (A1F-041), supercritical inflow (A1F-020, A2A-020), a level in time (EA1); EA1 and EA2 inputs.
+4. The gate's benchmark pin moved to the benchmark's head.
+5. Force mains (A1P-001, A1P-010).

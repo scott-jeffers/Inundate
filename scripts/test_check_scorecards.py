@@ -4,6 +4,7 @@
 """
 
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -17,7 +18,7 @@ EXPECTED = [
 ACCURATE_ONLY = ["A1F-010", "A1F-011", "A1F-042"]
 
 
-def gate(cards, version):
+def gate(cards, version, surface=None):
     with tempfile.TemporaryDirectory() as d:
         for i, (cid, ver, ok, *acc) in enumerate(cards):
             accurate = acc[0] if acc else ok
@@ -25,7 +26,11 @@ def gate(cards, version):
                     "judgement": {"verified": ok, "accurate": "pass" if accurate else "fail"}}
             Path(d, f"{i}.scorecard.json").write_text(json.dumps(card))
         args = [sys.executable, str(GATE), d] + ([version] if version else [])
-        return subprocess.run(args, capture_output=True, text=True).returncode
+        env = dict(os.environ)
+        env.pop("GATE_SURFACE", None)
+        if surface:
+            env["GATE_SURFACE"] = surface
+        return subprocess.run(args, capture_output=True, text=True, env=env).returncode
 
 
 def main():
@@ -41,6 +46,12 @@ def main():
     assert gate(fresh[:n], "new") == 1, "a missing accurate-only card fails"
     assert gate(fresh[:-1] + [(ACCURATE_ONLY[-1], "new", False, False)], "new") == 1, \
         "an inaccurate accurate-only card fails"
+    # A1F-041 passes on the implicit surface only.
+    assert gate(fresh, "new", "implicit") == 1, "implicit: a missing one-surface card fails"
+    assert gate(fresh + [("A1F-041", "new", True)], "new", "implicit") == 0, \
+        "implicit: the one-surface case passes"
+    assert gate(fresh + [("A1F-041", "new", False)], "new") == 0, \
+        "explicit: the one-surface case is a known failure"
     print("check_scorecards tests passed")
 
 

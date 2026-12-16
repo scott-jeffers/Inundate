@@ -98,17 +98,28 @@ job_ea4() {
   score A2C-EA4 --results "$OUT/ea4/A2C-EA4.csv"
 }
 
+# EA tests 1 and 2 (A2C-EA1, A2C-EA2) on the Environment Agency's terrain, which the
+# benchmark does not commit: fetch it first with the benchmark's
+# `scripts/fetch_inputs.py A2C-EA1` and `A2C-EA2` (scripts/ea_inputs.py).
+job_ea() {  # id
+  "$INUNDATE" couple "$OUT/ea/$1.json" ${INUNDATE_FLAGS:-} ${COUPLE_FLAGS:-} --out "$OUT/ea/$1.csv"
+  score "$1" --results "$OUT/ea/$1.csv"
+}
+
 # Inputs written by scripts, before any job starts.
-mkdir -p "$OUT/a2a010" "$OUT/a1f"
+mkdir -p "$OUT/a2a010" "$OUT/a1f" "$OUT/ea"
+python3 scripts/ea_inputs.py "$BENCH" "$OUT/ea"
 PYTHONPATH="$BENCH" python3 scripts/a2a010_inputs.py "$OUT/a2a010"
 PYTHONPATH="$BENCH" python3 scripts/a1f_inputs.py "$OUT/a1f"
 [ -z "${SKIP_SLOW:-}" ] && python3 scripts/ea4_inputs.py "$BENCH" "$OUT/ea4"
 
 # Longest first, so the slowest case starts at once.
 [ -z "${SKIP_SLOW:-}" ] && launch A2C-EA4 job_ea4
+launch A2C-EA2 job_ea A2C-EA2
 launch A2A-001 job_a2a001
 launch A12-010 job_coupled A12-010 track_a/coupled_1d2d/A12-010_manhole_surcharge_onto_street
 launch A1F-040 job_a1f A1F-040 0.2 0.1 0.05
+launch A2C-EA1 job_ea A2C-EA1
 launch A12-011 job_coupled A12-011 track_a/coupled_1d2d/A12-011_flood_draining_into_pipe
 launch A2A-010 job_a2a010
 launch A12-012 job_coupled A12-012 track_a/coupled_1d2d/A12-012_surcharge_and_return

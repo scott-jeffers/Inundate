@@ -876,7 +876,24 @@ fn solve_known_beds<V: std::borrow::Borrow<VolumeFn>>(
         *x -= datum;
     }
     // V, P and Q together: a conduit's flow area once for all three (bit-identical).
-    let vpq = |i: usize, y: f64| volumes[i].borrow().vpq(y + datum);
+    // Each volume's last V, P and Q and the level they were taken at. A row whose level has not
+    // moved since (a row held by a local step, the outer test at the levels the inner iteration
+    // left) takes them again instead of evaluating its geometry: the same function at the same
+    // level, so the values are bit-identical (spec 5.2.1). On the f74f360 Bellinge deck half of
+    // all evaluations repeated the last one at the same level (`docs/results/hydra-ideas.md`).
+    let memo: RefCell<Vec<Option<KeptVpq>>> = RefCell::new(vec![None; n]);
+    let vpq = |i: usize, y: f64| {
+        let at = y + datum;
+        let mut m = memo.borrow_mut();
+        match m[i] {
+            Some((bits, v, p, q)) if bits == at.to_bits() => (v, p, q),
+            _ => {
+                let (v, p, q) = volumes[i].borrow().vpq(at);
+                m[i] = Some((at.to_bits(), v, p, q));
+                (v, p, q)
+            }
+        }
+    };
     let big_p = |i: usize, y: f64| volumes[i].borrow().p(y + datum);
     let big_q = |i: usize, y: f64| volumes[i].borrow().q(y + datum);
     let p_slope = |i: usize, y: f64| volumes[i].borrow().p_slope(y + datum);
@@ -1391,6 +1408,9 @@ fn solve_known_beds<V: std::borrow::Borrow<VolumeFn>>(
     restore(eta, &eta_m, datum);
     Err(SolveError::NotConverged(stats))
 }
+
+/// A volume's level, by bit pattern, and its `V`, `P` and `Q` there (spec 5.2.1).
+type KeptVpq = (u64, f64, f64, f64);
 
 thread_local! {
     /// Working vectors of finished solves, for the next solve on this thread to reuse.

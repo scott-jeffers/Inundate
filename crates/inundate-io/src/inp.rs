@@ -39,6 +39,13 @@ const CFS: f64 = FT * FT * FT;
 /// as a clipped outflow (spec 6.1, 8).
 pub const FLOOD_CONDUCTANCE: f64 = 1e3;
 
+/// A DUMMY conduit's rating of its first node's depth, `(m, m³/s)`: `FLOOD_CONDUCTANCE`
+/// m³/s per metre (spec 8). EPA SWMM passes on all the water reaching the node in the same
+/// step (dynwave.c, `findNonConduitFlow`); this holds the node within a few millimetres of its
+/// invert for any inflow under 1 m³/s (the pump law also tapers within 1 mm of empty) and
+/// passes the same water, solved implicitly.
+const DUMMY_RATING: [(f64, f64); 2] = [(0.0, 0.0), (1e3, FLOOD_CONDUCTANCE * 1e3)];
+
 /// Sections with no hydraulic content for a network without subcatchments.
 const INERT: &[&str] = &[
     "TITLE",
@@ -422,18 +429,19 @@ pub fn parse_inp_in(
         )));
     }
     // EPA SWMM ponds only at a junction with a ponded area (dynwave.c, `canPond`; node.c,
-    // node_getPondedArea), so ALLOW_PONDING YES with none changes nothing.
-    if let Some(p) = opt("ALLOW_PONDING")
-        && !p.eq_ignore_ascii_case("NO")
-    {
-        let ponds = get("JUNCTIONS")
+    // node_getPondedArea). Such a junction stores water above its full depth over that area
+    // and loses none to flooding (spec 8).
+    let ponding = match opt("ALLOW_PONDING") {
+        None => false,
+        Some(p) if p.eq_ignore_ascii_case("NO") => false,
+        Some(p) if p.eq_ignore_ascii_case("YES") => true,
+        Some(p) => return Err(bad(format!("ALLOW_PONDING {p}: not YES or NO"))),
+    };
+    if ponding
+        && !get("JUNCTIONS")
             .iter()
-            .any(|r| r.get(5).and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0) != 0.0);
-        if ponds || !p.eq_ignore_ascii_case("YES") {
-            return Err(bad(
-                "ALLOW_PONDING YES with a junction's ponded area is not supported yet".into(),
-            ));
-        }
+            .any(|r| r.get(5).and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0) > 0.0)
+    {
         notes.push(
             "option ALLOW_PONDING YES: no junction has a ponded area, so nothing ponds (as in \
              EPA SWMM)"
@@ -606,6 +614,8 @@ depths that control rules read"
         invert: f64,
         max_depth: f64,
         sur_depth: f64,
+        /// Ponded area, m² (zero unless `ALLOW_PONDING YES`).
+        ponded_area: f64,
     }
     let mut js = Vec::new();
     for r in rows("JUNCTIONS", 2)? {
@@ -621,6 +631,11 @@ depths that control rules read"
             invert: num(&r, 1, "junction")? * len,
             max_depth: opt_num(&r, 2).unwrap_or(0.0) * len,
             sur_depth: opt_num(&r, 4).unwrap_or(0.0) * len,
+            ponded_area: if ponding {
+                opt_num(&r, 5).unwrap_or(0.0).max(0.0) * len * len
+            } else {
+                0.0
+            },
         });
     }
     let mut outfalls = Vec::new();
@@ -679,6 +694,12 @@ depths that control rules read"
                 .get(&r[2])
                 .ok_or_else(|| bad(format!("link {}: unknown transect {}", r[0], r[2])))?;
             xsec.insert(r[0].clone(), Section::Shaped(t.clone()));
+            xsec_shape.insert(r[0].clone(), shape);
+            continue;
+        }
+        // A DUMMY conduit (EPA SWMM 5.2.4 dynwave.c, `findNonConduitFlow`) passes on all the
+        // water reaching its first node; it becomes a pass-through link below (spec 8).
+        if shape == "DUMMY" {
             xsec_shape.insert(r[0].clone(), shape);
             continue;
         }
@@ -892,12 +913,12 @@ depths that control rules read"
             }
         }
     }
+    let mut dummies = Vec::new();
+    // EPA SWMM raises both end nodes' full depths to a DUMMY link's offsets (its crown, with
+    // no height; link.c, link_validate).
+    let mut dummy_crowns: Vec<(String, f64)> = Vec::new();
     for r in rows("CONDUITS", 7)? {
         let id = r[0].clone();
-        let section = xsec
-            .get(&id)
-            .cloned()
-            .ok_or_else(|| bad(format!("conduit {id} has no cross-section")))?;
         let offset = |i: usize, node: &str| -> Result<f64, ModelError> {
             let v = r.get(i).map_or("0", String::as_str);
             if v == "*" {
@@ -916,6 +937,31 @@ depths that control rules read"
                 Ok(v - inv)
             }
         };
+        if xsec_shape.get(&id).is_some_and(|s| s == "DUMMY") {
+            // EPA SWMM refuses a dummy link out of a storage unit (link.c, conduit_validate).
+            if get("STORAGE").iter().any(|st| st[0] == r[1]) {
+                return Err(bad(format!(
+                    "conduit {id}: a DUMMY link cannot leave storage unit {}",
+                    r[1]
+                )));
+            }
+            dummy_crowns.push((r[1].clone(), offset(5, &r[1])?));
+            dummy_crowns.push((r[2].clone(), offset(6, &r[2])?));
+            dummies.push(RawSwmmPump {
+                id,
+                from: r[1].clone(),
+                to: r[2].clone(),
+                curve: SwmmPumpCurve::Depth(DUMMY_RATING.to_vec()),
+                on: true,
+                on_depth: 0.0,
+                off_depth: 0.0,
+            });
+            continue;
+        }
+        let section = xsec
+            .get(&id)
+            .cloned()
+            .ok_or_else(|| bad(format!("conduit {id} has no cross-section")))?;
         if opt_num(&r, 7).is_some_and(|q| q != 0.0) {
             return Err(bad(format!(
                 "conduit {id}: an initial flow is not read yet"
@@ -1533,7 +1579,7 @@ ratings are supported",
     // pump_getInflow): Name From To Curve [ON|OFF] [Startup] [Shutoff]. The curve's type names
     // what it is a function of: volume (PUMP1, in steps), depth (PUMP2 in steps, PUMP4
     // linear), or head rise (PUMP3, and PUMP5 at the speed its setting gives).
-    let mut swmm_pumps = Vec::new();
+    let mut swmm_pumps = dummies;
     for r in rows("PUMPS", 4)? {
         let id = r[0].clone();
         if r[3] == "*" {
@@ -1643,7 +1689,12 @@ ratings are supported",
             };
             o.offset.max(lift)
         });
+        let dummy = dummy_crowns
+            .iter()
+            .filter(|(n, _)| n == id)
+            .map(|(_, z)| *z);
         conduit_crowns
+            .chain(dummy)
             .chain(orifice_crowns)
             .chain(weir_crowns)
             .chain(outlet_crowns)
@@ -1681,8 +1732,10 @@ ratings are supported",
             )
         })
         .collect();
+    // A ponded junction loses nothing to flooding (EPA SWMM's ponded water stays at the node).
     let rims: Vec<(String, f64)> = js
         .iter()
+        .filter(|j| j.ponded_area <= 0.0)
         .map(|j| {
             let full = j.max_depth.max(crown(&j.id));
             (j.id.clone(), j.invert + full + j.sur_depth)
@@ -1830,6 +1883,9 @@ ratings are supported",
                 invert: j.invert,
                 max_depth: Some(j.max_depth),
                 interior: false,
+                // EPA SWMM's full depth is raised to the crowns of the junction's links.
+                pond: (j.ponded_area > 0.0)
+                    .then(|| (j.invert + j.max_depth.max(crown(&j.id)), j.ponded_area)),
             })
             .collect(),
         outfalls,
@@ -2674,18 +2730,40 @@ J1 0 0
     /// ALLOW_PONDING YES ponds nothing without a ponded area (EPA SWMM's `canPond`), so it is
     /// read then and refused with one; IGNORE_* NO options are read.
     #[test]
-    fn ponding_without_areas_and_ignore_no_are_read() {
+    fn ponding_and_ignore_no_are_read() {
         let yes = TWO_PIPES.replace(
             "LINK_OFFSETS DEPTH",
             "LINK_OFFSETS DEPTH\nALLOW_PONDING YES\nIGNORE_ROUTING NO\nIGNORE_QUALITY NO",
         );
         let im = parse_inp(&yes, None).unwrap();
         assert!(im.notes.iter().any(|n| n.contains("ALLOW_PONDING YES")));
+        // A ponded area widens the junction above its full depth (10 ft) to that area, and
+        // takes away its flood outlet.
         let ponded = yes.replace("J2 99 10 0 0 0", "J2 99 10 0 0 50");
-        assert!(matches!(
-            parse_inp(&ponded, None),
-            Err(ModelError::Unsupported(_))
-        ));
+        let p = parse_inp(&ponded, None).unwrap();
+        let ft = 0.3048;
+        let (a, b) = (&im.model.net.volumes[1], &p.model.net.volumes[1]);
+        let full = 99.0 * ft + 10.0 * ft;
+        let grow = |v: &inundate_geom::VolumeFn| v.volume(full + 1.0) - v.volume(full);
+        assert!((grow(b) - 50.0 * ft * ft).abs() < 1e-9, "{}", grow(b));
+        assert!((grow(a) - 12.557 * ft * ft).abs() < 1e-9, "{}", grow(a));
+        assert_eq!(
+            p.model.net.structures.len() + 1,
+            im.model.net.structures.len()
+        );
+        // Without ALLOW_PONDING the area is not read.
+        let off = TWO_PIPES.replace("J2 99 10 0 0 0", "J2 99 10 0 0 50");
+        assert_eq!(
+            parse_inp(&off, None).unwrap().model.net.structures.len(),
+            im.model.net.structures.len()
+        );
+        assert!(
+            parse_inp(
+                &yes.replace("ALLOW_PONDING YES", "ALLOW_PONDING MAYBE"),
+                None
+            )
+            .is_err()
+        );
         let ignore = TWO_PIPES.replace(
             "LINK_OFFSETS DEPTH",
             "LINK_OFFSETS DEPTH\nIGNORE_ROUTING YES",

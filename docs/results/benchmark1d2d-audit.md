@@ -40,7 +40,7 @@ Set up with the strip models of `scripts/a1f_inputs.py` (one cell wide), the cas
 | A2C-EA5 (EA test 5, valley flooding; about 67,000 cells at 50 m, 30 h) | Inflow along an interior line; NODATA and the active area closed. A slow case, like EA4 |
 | A1P-001 (Darcy–Weisbach pipe), A1P-010 (Hazen–Williams two-loop network) | Force-main friction (EPA SWMM's `FORCE_MAIN_EQUATION`, read but not used) |
 | A2L-EA6A (EA test 6A, dam break past a building) | Draft case; terrain now fetchable |
-| B-RTC-001 (pump station rules, EPA SWMM parity) | Network only in the benchmark head (not the CI pin). Needs `[LOSSES]` (84 conduits, Kentry = Kexit = 0.2; read since the local-losses PR, `docs/results/inp-losses.md`), `ALLOW_PONDING` with ponded areas, and `DUMMY` links; not yet run |
+| B-RTC-001 (pump station rules, EPA SWMM parity) | Network only in the benchmark head (not the CI pin). Runs since `[LOSSES]`, ponding and DUMMY links are read (`docs/results/inp-losses.md`, `docs/results/inp-ponding-dummy.md`). Fails its 2 % / 120 s parity tolerances (as the official EPA SWMM binaries do); pump starts and wet-well peaks match. Worst elements sit at a pipe that alternates at default steps (dry-link rule), still open |
 
 ## Out of scope for the engine as it is
 

@@ -18,6 +18,7 @@ EXPECTED_PASS = [
     "A2A-001", "A2A-010",
     "A12-010", "A12-011", "A12-012",
     "A1F-001", "A1F-043", "A1F-040",
+    "A2C-EA1", "A2C-EA2",
 ]
 # Optional (slow) cases: checked when their scorecard exists.
 OPTIONAL_PASS = ["A2C-EA4"]

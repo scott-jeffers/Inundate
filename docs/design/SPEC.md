@@ -92,7 +92,7 @@ Each volume has a **volume function** `V_i(η)`. Each link has a **wet cross-sec
   - `normal_depth`: a clipped Manning outflow per edge cell (Section 7);
   - `unit_inflow` (`q`, m²/s): sources of `q Δx` on the edge cells;
   - `inflow` (a hydrograph of total flow, optionally over a `span` of the edge): shared equally by the edge cells whose centres lie in the span, with the exact mean over each step;
-  - `level` or `depth`: a face, half a cell long, from each edge cell to the held level.
+  - `level` or `depth`: a face, half a cell long, from each edge cell to the held level. A `level` may instead be a `series` of `[t, level]` points, linear between them and held beyond: the faces hold its value at the end of each step (the level the implicit step solves for), on both surfaces and in the explicit surface's network step.
 - **Beds:** flat, plane, cone, or a profile along x; an initial level, depth or level profile along x, and an initial unit discharge on every face.
 - **Strips:** a model one cell wide (walls along its sides) runs 1D free-surface cases with the 2D faces, and writes the 1D contract with discharge per metre of width.
 

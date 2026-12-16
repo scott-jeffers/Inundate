@@ -35,8 +35,8 @@ Set up with the strip models of `scripts/a1f_inputs.py` (one cell wide), the cas
 | :--- | :--- |
 | A1F-020 (Bélanger hydraulic jump) | A supercritical inflow edge (both `q` and `h` held) |
 | A2A-020 (oblique hydraulic jump, 2D) | The same supercritical inflow edge |
-| A2C-EA1 (EA test 1, pond behind a sill; 700 cells, 20 h) | A water level that varies in time at an edge. Terrain fetched by benchmark1d2d's `scripts/fetch_inputs.py` |
-| A2C-EA2 (EA test 2, floodplain depressions; 10,000 cells, 48 h) | Inputs script; cells outside `active_area.shp` closed (high bed) |
+| A2C-EA1 (EA test 1, pond behind a sill; 700 cells, 20 h) | Done: a level series at an edge. Pond levels within 5 mm, peak within 5 mm (limits 20 mm). The non-gating volume check reads 6.6 % because the scorer sums depth above each cell's lowest pixel; the engine's own stored volume is 10,136 m³ against 9,954 m³ (+1.8 %) |
+| A2C-EA2 (EA test 2, floodplain depressions; 10,000 cells, 48 h) | Done: mass error 5e-12 % (limit 0.1 %); its active area is the whole square. 16 s explicit, 108 s implicit |
 | A2C-EA5 (EA test 5, valley flooding; about 67,000 cells at 50 m, 30 h) | Inflow along an interior line; NODATA and the active area closed. A slow case, like EA4 |
 | A1P-001 (Darcy–Weisbach pipe), A1P-010 (Hazen–Williams two-loop network) | Force-main friction (EPA SWMM's `FORCE_MAIN_EQUATION`, read but not used) |
 | A2L-EA6A (EA test 6A, dam break past a building) | Draft case; terrain now fetchable |
@@ -54,6 +54,6 @@ Drafts whose inputs are not yet built or not redistributable: A1F-030, A1F-110, 
 
 1. The explicit surface's dry-bed front (done: `explicit-surface.md` Update 14).
 2. A1F-011 and A1F-042 into the gate, with their accuracy checked even while their convergence is open, so that a change like the one Update 14 fixes fails the gate (done: `ACCURATE_ONLY` in `scripts/check_scorecards.py`, with A1F-010 moved there from `KNOWN_FAILING`; both surfaces pass it).
-3. Edge conditions: free outflow (A1F-041), supercritical inflow (A1F-020, A2A-020), a level in time (EA1); EA1 and EA2 inputs.
+3. Edge conditions: free outflow (A1F-041), supercritical inflow (A1F-020, A2A-020), a level in time (EA1); EA1 and EA2 inputs. The level in time and EA1 and EA2 are done (`scripts/ea_inputs.py`; both pass on both surfaces and are in the gate). Adding EA1 found an explicit-surface oscillation at held levels (`explicit-surface.md` Update 15), also fixed.
 4. The gate's benchmark pin moved to the benchmark's head.
 5. Force mains (A1P-001, A1P-010).

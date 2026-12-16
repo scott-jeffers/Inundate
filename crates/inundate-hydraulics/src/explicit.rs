@@ -119,6 +119,8 @@ struct EFace {
     from: Side,
     to: Side,
     length: f64,
+    /// The length its stable step is taken over (spec 4.5 design Section 2).
+    cfl_length: f64,
     n2: f64,
     section: Geom,
     /// The neighbours advection reads (spec 4.3): the faces beyond the `from` and `to` cells
@@ -166,6 +168,9 @@ pub struct ExplicitSurface {
     /// Index of the first face among the network's links.
     pub first_link: usize,
     geo: Arc<Geo>,
+    /// Each face's fixed head, where it has one (`NaN` elsewhere): the network's at
+    /// construction, changed by [`Self::set_head`].
+    heads: Vec<f64>,
     /// The split into blocks, its threads and the state they share, for the last thread
     /// count used.
     plan: Mutex<Option<Box<Plan>>>,
@@ -177,6 +182,7 @@ impl Clone for ExplicitSurface {
             first: self.first,
             first_link: self.first_link,
             geo: Arc::clone(&self.geo),
+            heads: self.heads.clone(),
             plan: Mutex::new(None),
         }
     }
@@ -236,6 +242,7 @@ impl ExplicitSurface {
                     from: Side::Head(0.0),
                     to: Side::Head(0.0),
                     length: f.length,
+                    cfl_length: f.length,
                     n2: 0.0,
                     section: Geom::One(0.0, 0.0),
                     prev: None,
@@ -257,6 +264,11 @@ impl ExplicitSurface {
                 from,
                 to,
                 length: f.length,
+                cfl_length: if matches!((from, to), (Side::Head(_), _) | (_, Side::Head(_))) {
+                    2.0 * f.length
+                } else {
+                    f.length
+                },
                 n2: f.n * f.n,
                 section: Geom::new(&f.section),
                 prev: f.prev,
@@ -299,9 +311,17 @@ impl ExplicitSurface {
                 })
             })
             .collect();
+        let heads = faces
+            .iter()
+            .map(|f| match (f.from, f.to) {
+                (Side::Head(h), _) | (_, Side::Head(h)) => h,
+                _ => f64::NAN,
+            })
+            .collect();
         Ok(Self {
             first,
             first_link: net.conduits.len() + net.structures.len(),
+            heads,
             geo: Arc::new(Geo {
                 held: vec![false; cells.len()],
                 cells,
@@ -335,8 +355,21 @@ impl ExplicitSurface {
         self
     }
 
-    /// Number of surface cells.
+    /// Number of surface faces.
     #[must_use]
+    pub fn faces(&self) -> usize {
+        self.geo.faces.len()
+    }
+
+    /// Moves the fixed head of face `k` (counted from the first face) to `h`, m: a level
+    /// boundary that varies in time (spec 7). A face without a fixed head is left alone.
+    pub fn set_head(&mut self, k: usize, h: f64) {
+        if self.heads[k].is_finite() {
+            self.heads[k] = h;
+        }
+    }
+
+    /// Number of surface cells.
     pub fn cells(&self) -> usize {
         self.geo.cells.len()
     }
@@ -411,10 +444,23 @@ impl ExplicitSurface {
             sh.inflow.set(k, 0.0);
             sh.outflow.set(k, 0.0);
         }
+        // A face whose fixed head moved starts afresh, as one whose cell moved.
+        let mut head_moved = vec![false; if primed { 0 } else { nf }];
+        for &k in &plan.heads {
+            let h = self.heads[k];
+            if sh.head.get(k).to_bits() != h.to_bits() {
+                sh.head.set(k, h);
+                if primed {
+                    head_moved.resize(nf, false);
+                    head_moved[k] = true;
+                }
+            }
+        }
         for (k, &x) in q.iter().enumerate() {
             let f = &geo.faces[k];
             if primed
                 && sh.q.get(k).to_bits() == x.to_bits()
+                && !head_moved.get(k).copied().unwrap_or(false)
                 && ![f.from, f.to, f.ends.0, f.ends.1].into_iter().any(at_moved)
             {
                 continue;
@@ -424,7 +470,7 @@ impl ExplicitSurface {
             // What advection reads of the face: its flow and its velocity at the start.
             let lev = |s: Side| match s {
                 Side::Cell(c) => eta[c],
-                Side::Head(h) => h,
+                Side::Head(_) => self.heads[k],
             };
             let (a, w) = f.real.volume_slope(lev(f.ends.0).max(lev(f.ends.1)));
             sh.qs.set(k, x);
@@ -567,9 +613,10 @@ impl Geo {
         let (dt, g, opts, sources) = (job.dt, job.g, &job.opts, &sh.src);
         let (eta, q, vol, face_dt) = (&sh.eta, &sh.q, &sh.vol, &sh.face_dt);
         let mine = |c: usize| b.cells.contains(&c);
-        let lvl = |s: Side| match s {
+        // A side's level: a cell's, or face `k`'s fixed head for this call.
+        let lvl = |s: Side, k: usize| match s {
             Side::Cell(c) => eta.get(c),
-            Side::Head(h) => h,
+            Side::Head(_) => sh.head.get(k),
         };
         // A copy of the flows of the faces this block shares but is not primary for: it
         // steps them as the primary does, from the same values, so the two copies agree.
@@ -661,10 +708,10 @@ impl Geo {
                     continue;
                 }
                 let f = &self.faces[k];
-                let (a, w) = f.section.volume_slope(lvl(f.from).max(lvl(f.to)));
+                let (a, w) = f.section.volume_slope(lvl(f.from, k).max(lvl(f.to, k)));
                 let lim = if a > 0.0 && w > 0.0 {
                     let h = a / w;
-                    opts.cfl * f.length / ((g * h).sqrt() + (q.get(k) / a).abs())
+                    opts.cfl * f.cfl_length / ((g * h).sqrt() + (q.get(k) / a).abs())
                 } else {
                     // A dry face may wet before its next update: by the water of a cell
                     // beside it, or the rain on one over the rest of the sync step. Its
@@ -678,7 +725,7 @@ impl Geo {
                         }
                     }
                     if h > 0.0 {
-                        opts.cfl * f.length / (g * h).sqrt()
+                        opts.cfl * f.cfl_length / (g * h).sqrt()
                     } else {
                         f64::INFINITY
                     }
@@ -815,7 +862,7 @@ impl Geo {
                         let f = &self.faces[k];
                         let mut qk = get_q(fr, &local);
                         // Each level read once: they are atomics, whose loads are not merged.
-                        let (l_from, l_to) = (lvl(f.from), lvl(f.to));
+                        let (l_from, l_to) = (lvl(f.from, k), lvl(f.to, k));
                         let (a, w) = f.section.volume_slope(l_from.max(l_to));
                         if fr.primary() {
                             sh.fa.set(k, a);
@@ -843,7 +890,8 @@ impl Geo {
                             let p = qk - g * a * dtm * grad;
                             qk = 2.0 * p / (1.0 + (1.0 + 4.0 * c * p.abs()).sqrt());
                             if fr.primary() {
-                                let lim = opts.cfl * f.length / ((g * r).sqrt() + (qk / a).abs());
+                                let lim =
+                                    opts.cfl * f.cfl_length / ((g * r).sqrt() + (qk / a).abs());
                                 face_dt.set(k, lim);
                                 if lim < dtm {
                                     rep.over_limit += 1;
@@ -1038,6 +1086,8 @@ struct Shared {
     any_unmet: AtomicBool,
     inflow: Floats,
     outflow: Floats,
+    /// Each face's fixed head, where it has one (`ExplicitSurface::heads`, for this call).
+    head: Floats,
     /// Each face's flow and advecting velocity at the end of the last base step: what
     /// advection reads of a neighbour, so that it reads the same in every block.
     qs: Floats,
@@ -1192,6 +1242,14 @@ impl Plan {
             unmet: Floats::filled(nc, 0.0),
             any_unmet: AtomicBool::new(false),
             inflow: Floats::filled(nf, 0.0),
+            head: geo
+                .faces
+                .iter()
+                .map(|f| match (f.from, f.to) {
+                    (Side::Head(h), _) | (_, Side::Head(h)) => h,
+                    _ => f64::NAN,
+                })
+                .collect(),
             qs: Floats::filled(nf, 0.0),
             us: Floats::filled(nf, 0.0),
             fa: Floats::filled(nf, 0.0),

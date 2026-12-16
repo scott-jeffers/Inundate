@@ -405,3 +405,22 @@ The exact front is at 1,376 m. A1F-010 stays a known failure under both surfaces
 | h10 | this change | 0.000 | 0.025 / 0.176 | 0.0002 / 0.008 |
 
 Speed was not timed: the change adds one load and one multiply per face update.
+
+## Update 15: faces to a fixed head take the ghost cell's length for their stable step (2026-12-16)
+
+Found while adding Benchmark1D2D's EA test 1 (A2C-EA1: a level that rises at the west edge, holds for 10 h and falls). On the explicit surface the edge cells swung ±2 cm while the level was held; the implicit surface held them at the level exactly. A flat basin started 1 cm below a held level (`step.json`: EA1's terrain, 10 m cells, sync steps of 10 s) showed it alone: its second column of cells swung with an amplitude that grew over 10 minutes, to 0.042 m (range after 300 s). Main before this change and after Update 14 both did it, so it is not new.
+
+| run | range at x = 15 m after 300 s (m) |
+| :--- | ---: |
+| default (four tiers) | 0.042 |
+| `--local-inertial` | 0.502 |
+| `--lts-levels 1` | 0.0024 |
+| `--dt-max 1` | 0.0024 |
+| `--surface-cfl 0.3` | 0.015 |
+| this change | 0.0028 |
+
+A face to a fixed head is half a cell long, so its limit put the edge cells one tier below their neighbours, and that tier interface beside a held level grew the oscillation. Its stable step is now taken over twice its length, the distance to a ghost cell beyond the edge (design Section 2, with the bound that keeps the face itself stable). The face's own length in its momentum equation is unchanged.
+
+**Gate** (benchmark1d2d `ee4ac22`, explicit): 15/15 with EA1 and EA2. Changes from this alone: A1F-001 L1_h 1.14641e-4 → 1.14679e-4 m; A1F-040 L1_Q 9.5e-10 → 1.6e-6 m²/s, L1_h 5.1706e-4 → 5.1741e-4 m; A1F-042 L1_h 0.00275 → 0.00294 m (limit 0.005), order 0.54 → 0.47; A2A-010 depth L1 1.45828e-4 → 1.45830e-4 m. The implicit surface is unchanged.
+
+**EA1** (explicit; implicit in brackets): pond level error at P1 0.0016 m (0.0045), at P2 −0.0003 m (0.0045), peak level 0.0046 m (0.0018), against 0.02 m limits. Range of the edge cell's level during the hold: 0.0032 m (0.0000). 2.8 s wall (6.6 s).

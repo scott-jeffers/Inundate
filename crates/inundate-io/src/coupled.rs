@@ -199,11 +199,13 @@ enum RawBoundary {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawBoundarySpec {
-    /// `unit_inflow` (needs `q`), `level` (needs `level`), `depth` (needs `depth`) or
-    /// `inflow` (needs `series`, optionally `span`).
+    /// `unit_inflow` (needs `q`), `level` (needs `level`, or `series` for a level that
+    /// varies in time), `depth` (needs `depth`) or `inflow` (needs `series`, optionally
+    /// `span`).
     #[serde(rename = "type")]
     kind: String,
-    /// Total inflow hydrograph `[t (s), Q (m³/s)]`, linear between points, held beyond.
+    /// Total inflow hydrograph `[t (s), Q (m³/s)]` (`inflow`), or the level held at the edge
+    /// `[t (s), level (m)]` (`level`); linear between points, held beyond.
     series: Option<Vec<[f64; 2]>>,
     /// The stretch of the edge the inflow enters through, `[from, to]` along the edge (m);
     /// the whole edge if absent. Cells whose centres lie inside share the inflow equally.
@@ -280,6 +282,9 @@ pub struct CoupledModel {
     /// Rain on the surface: for each gage, the cells it falls on with the area it falls on
     /// (m²), and its intensity `(t, m/s)` as a step function.
     pub rain: Vec<CellRain>,
+    /// Level boundaries that vary in time: a face to a fixed head (by face index) and the
+    /// level `(t, m)` it holds, linear between points, held beyond (spec 7).
+    pub level_series: Vec<(usize, Vec<(f64, f64)>)>,
     /// Control rules and pump switches of a network read from an EPA SWMM file (spec 6.2).
     pub controls: Option<super::controls::Controls>,
     /// Initial water level on the surface, m (dry if `None`).
@@ -678,6 +683,7 @@ pub fn parse_coupling_in(json: &str, base: &std::path::Path) -> Result<CoupledMo
     let mut edge_inflow: Vec<(usize, f64)> = Vec::new();
     let mut boundary_face_along_x: Vec<bool> = Vec::new();
     let mut cell_hydrographs: Vec<CellHydrograph> = Vec::new();
+    let mut level_series: Vec<(usize, Vec<(f64, f64)>)> = Vec::new();
     let nxf = (nx - 1) * ny;
     let xf = |i: usize, j: usize| nf0 + j * (nx - 1) + i;
     let yf = |i: usize, j: usize| nf0 + nxf + j * nx + i;
@@ -712,10 +718,31 @@ pub fn parse_coupling_in(json: &str, base: &std::path::Path) -> Result<CoupledMo
                 .map(|i| (grid.cell(i, ny - 1), grid.centre(i, ny - 1).0, y1))
                 .collect(),
         };
-        let (kind, q, level, depth) = match spec {
+        let (kind, q, mut level, depth) = match spec {
             RawBoundary::Name(n) => (n.as_str(), None, None, None),
             RawBoundary::Spec(b) => (b.kind.as_str(), b.q, b.level, b.depth),
         };
+        // A level that varies in time: the faces start at its value at time 0 and follow it.
+        let mut level_pts: Option<Vec<(f64, f64)>> = None;
+        if let RawBoundary::Spec(b) = spec
+            && b.kind == "level"
+            && let Some(pts) = &b.series
+        {
+            if b.level.is_some() || b.depth.is_some() || b.q.is_some() || b.span.is_some() {
+                return bad(format!("{side} boundary: a level series takes only series"));
+            }
+            let pts: Vec<(f64, f64)> = pts.iter().map(|&[t, h]| (t, h)).collect();
+            if pts.is_empty()
+                || !pts.windows(2).all(|w| w[1].0 > w[0].0)
+                || pts.iter().any(|p| !p.0.is_finite() || !p.1.is_finite())
+            {
+                return bad(format!(
+                    "{side} boundary: level series needs finite points with increasing times"
+                ));
+            }
+            level = Some(level_at(&pts, 0.0));
+            level_pts = Some(pts);
+        }
         if let RawBoundary::Spec(b) = spec
             && b.kind == "inflow"
         {
@@ -823,6 +850,9 @@ pub fn parse_coupling_in(json: &str, base: &std::path::Path) -> Result<CoupledMo
                     boundary_face_along_x.push(matches!(side, "left" | "right"));
                     // The interior face behind the edge cell now continues into this one.
                     let b = net.faces.len();
+                    if let Some(pts) = &level_pts {
+                        level_series.push((b, pts.clone()));
+                    }
                     match side {
                         "left" => net.faces[xf(0, k)].prev = Some(b),
                         "right" => net.faces[xf(nx - 2, k)].next = Some(b),
@@ -953,6 +983,7 @@ pub fn parse_coupling_in(json: &str, base: &std::path::Path) -> Result<CoupledMo
     Ok(CoupledModel {
         cell_hydrographs,
         rain,
+        level_series,
         controls,
         initial_level,
         initial_depth,
@@ -1205,6 +1236,39 @@ pub fn simulate_coupled(
         .map(|(csv, sum, _)| (csv, sum))
 }
 
+/// The level of a series `(t, m)` at time `t`: linear between points, held beyond.
+fn level_at(pts: &[(f64, f64)], t: f64) -> f64 {
+    let k = pts.partition_point(|p| p.0 <= t);
+    if k == 0 {
+        return pts[0].1;
+    }
+    if k == pts.len() {
+        return pts[k - 1].1;
+    }
+    let ((t0, h0), (t1, h1)) = (pts[k - 1], pts[k]);
+    h0 + (h1 - h0) * (t - t0) / (t1 - t0)
+}
+
+/// Sets each time-varying level boundary (spec 7) to its level at time `t`: on the model's
+/// faces (the implicit surface and the network step read them) and on the explicit surface.
+fn set_level_heads(cm: &mut CoupledModel, split: Option<&mut Split>, t: f64) {
+    if cm.level_series.is_empty() {
+        return;
+    }
+    let mut split = split;
+    for (k, pts) in &cm.level_series {
+        let h = level_at(pts, t);
+        let f = &mut cm.model.net.faces[*k];
+        match (&mut f.from, &mut f.to) {
+            (End::Head(x), _) | (_, End::Head(x)) => *x = h,
+            _ => {}
+        }
+        if let Some(sp) = split.as_deref_mut() {
+            sp.set_head(*k, h);
+        }
+    }
+}
+
 /// [`simulate_coupled`] over part of the duration, for snapshots and step-cost benchmarks, as
 /// [`crate::inp::simulate_inp_span`] does for a `.inp` model: from `span.start` (with `state`
 /// the state at that time) to the end of the duration, or to `span.max_steps` steps, or to
@@ -1288,6 +1352,8 @@ pub fn simulate_coupled_span(
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let pieces = (left / cap).ceil().max(1.0) as u32;
         let dt = left / f64::from(pieces);
+        // The level boundaries at the end of the step, which the implicit step solves for.
+        set_level_heads(cm, split.as_mut(), t + dt);
         let mut sources = cm.model.sources_over(t, t + dt);
         if let Some(c) = cm.controls.as_mut() {
             let now = cm.model.sources_over(t, t);
@@ -1495,6 +1561,19 @@ struct Split {
 }
 
 impl Split {
+    /// Moves the fixed head of face `k` to `h`, m, on the explicit surface and, if the face
+    /// is in the network step, on its copy there.
+    fn set_head(&mut self, k: usize, h: f64) {
+        self.surface.set_head(k, h);
+        if let Ok(i) = self.faces.binary_search(&k) {
+            let f = &mut self.sub.faces[i];
+            match (&mut f.from, &mut f.to) {
+                (End::Head(x), _) | (_, End::Head(x)) => *x = h,
+                _ => {}
+            }
+        }
+    }
+
     /// `island_area`: each island grows by whole rings of face neighbours, at least
     /// [`MIN_ISLAND_RINGS`], until its plan area reaches this, m².
     fn new(
@@ -2423,6 +2502,54 @@ mod terrain_tests {
         let unknown = json.replace("\"id\": \"O1\"", "\"id\": \"M1\"");
         assert!(matches!(
             parse_coupling_in(&unknown, &d),
+            Err(ModelError::Unsupported(_))
+        ));
+    }
+
+    /// A level boundary that varies in time (spec 7): a flat basin behind it follows the
+    /// level as it rises slowly and falls back, on both surfaces.
+    #[test]
+    fn a_level_series_at_an_edge_fills_and_drains_the_basin() {
+        let json = r#"{
+          "surface": {"x0": 0.0, "x1": 50.0, "y0": 0.0, "y1": 20.0, "cell_size": 5.0,
+                      "manning_n": 0.03, "bed": {"type": "flat", "z": 0.0},
+                      "initial_level": 0.5,
+                      "boundaries": {"left": {"type": "level",
+                                              "series": [[0, 0.5], [600, 1.0], [1200, 0.5]]},
+                                     "right": "wall", "top": "wall", "bottom": "wall"}},
+          "duration_s": 1800, "output_interval_s": 600
+        }"#;
+        for explicit in [false, true] {
+            let mut cm = parse_coupling(json).expect("parses");
+            assert_eq!(cm.level_series.len(), 4, "one face per edge cell");
+            if explicit {
+                cm.explicit_surface = Some(ExplicitOptions::default());
+            }
+            let mut s = cm.initial_state();
+            let at = |cm: &mut CoupledModel, s: &mut State, start: f64, end: f64| {
+                let span = Span {
+                    start,
+                    end: Some(end),
+                    ..Span::default()
+                };
+                simulate_coupled_span(cm, s, 5.0, 0.9, &StepOptions::default(), &span)
+                    .expect("runs");
+                cm.stored(s).1 / (50.0 * 20.0)
+            };
+            let high = at(&mut cm, &mut s, 0.0, 600.0);
+            assert!(
+                (high - 1.0).abs() < 0.02,
+                "explicit {explicit}: {high} m at 600 s"
+            );
+            let low = at(&mut cm, &mut s, 600.0, 1800.0);
+            assert!(
+                (low - 0.5).abs() < 0.02,
+                "explicit {explicit}: {low} m at 1800 s"
+            );
+        }
+        let both = json.replace("\"series\"", "\"level\": 1.0, \"series\"");
+        assert!(matches!(
+            parse_coupling(&both),
             Err(ModelError::Unsupported(_))
         ));
     }

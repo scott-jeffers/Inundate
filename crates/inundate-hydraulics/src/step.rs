@@ -1651,7 +1651,7 @@ pub const MAX_PRESSURE_RESOLVES: usize = 8;
 
 /// A conduit's pressure area is close enough to the new levels when updating it would change
 /// it by at most this fraction of the section's full area (spec 4.2).
-const PRESSURE_TOL: f64 = 3e-3;
+const PRESSURE_TOL: f64 = 1e-2;
 
 /// Manning friction as a rate, `g n² |u| / R^{4/3}`, 1/s (spec 4.1). A film so thin that
 /// `R^{4/3}` underflows to zero has infinite friction, which takes away its conductance and

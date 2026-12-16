@@ -77,3 +77,18 @@ When the films are left out, deeper conduits trigger the same re-solves: the fir
 | mean of Euler and full-strength motion | 831 | 1,842 | 52,147 |
 
 No predictor beats main's Euler step: about 0.82 pressure re-solves a step remain whatever the first guess. The fixed point's tolerance, not the guess, sets their number, so fewer solves needs the pressure area inside the iteration or a decision on `PRESSURE_TOL`.
+
+## 5. Pressure tolerance 10⁻² (adopted, 16 Dec 2026, the owner's choice)
+
+`PRESSURE_TOL` (spec 4.2) from 3 × 10⁻³ to 10⁻² of each conduit's full area. Against a quarter-Courant run of f74f360 (`--courant 0.225`, 3,881 steps):
+
+| tolerance | pressure re-solves | instructions f74 / g71 / Drexel | depth error p99 / max (m) | peak error median / p99 (m) |
+| :--- | ---: | ---: | ---: | ---: |
+| 3e-3 | 832 | 14.69e9 / 2.18e9 / 9.76e9 | 0.0164 / 0.666 | 0.0008 / 0.034 |
+| 1e-2 | 373 | 11.96e9 / 1.83e9 / 9.27e9 | 0.0152 / 0.664 | 0.0008 / 0.043 |
+| 3e-2 | 235 | | 0.0152 / 0.662 | 0.0008 / 0.043 |
+| none (1) | 0 | | 0.0164 / 0.649 | 0.0008 / 0.036 |
+
+The gate's scorecards at 10⁻² match main's, B-EXTRAN-001's volume moving from 2.768 to 2.765 % (still a known failure). Wall time, best of 7 alternating against main at `29eba8d`, two rounds on this noisy VM: g71f060 0.79 and 0.97, f74f360 0.89 and 0.80, Drexel 0.99 and 0.96. Against EPA SWMM 5.2.4's 0.38 s, f74f360 now runs at about 3.7 to 3.8x, from 4.0x.
+
+`full_culverts_stay_under_inlet_control_in_a_step` needed more than 5 steps with pressure passes, and a steady inflow now gives them only in its first steps. Its exercising cases now change their inflow every 10 steps, over 80 steps, and it counts the steps that both enter inlet control and have pressure passes (26 to 44 per case), a stricter count than before.

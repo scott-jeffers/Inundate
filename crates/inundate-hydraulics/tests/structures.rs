@@ -1803,6 +1803,11 @@ fn roadway_weir_follows_epa_swmm_and_is_monotone() {
 /// often: those runs keep the rule exercised. With the conduit depths weighted upstream (spec
 /// 3.1) the 5 and 20 m² cases no longer cycle: the culvert's flow rises to the inflow and never
 /// overshoots it (`docs/results/steep-conduits.md`).
+///
+/// Since the pressure tolerance became 10⁻² of the full area (spec 4.2), a steady inflow gives
+/// pressure passes only in the first steps, so the cases that exercise the rule change their
+/// inflow every 10 steps, and the test counts the steps that both enter inlet control and have
+/// pressure passes, not each separately.
 #[test]
 fn full_culverts_stay_under_inlet_control_in_a_step() {
     use inundate_hydraulics::culvert::InletControl;
@@ -1860,8 +1865,16 @@ fn full_culverts_stay_under_inlet_control_in_a_step() {
             ..StepOptions::default()
         };
         let (mut entered, mut with_passes, mut last_q) = (0, 0, 0.0);
-        for k in 0..40 {
+        for k in 0..80 {
             let dt = 5.0_f64.min(stable_dt(&net, &s, &opts, 0.9));
+            // Cases that only have to exercise the rule take an inflow that changes every 10
+            // steps: each change sends the culvert back through a transient with pressure passes
+            // (spec 4.2). Under a steady inflow, the passes stop once the levels settle.
+            let inflow = if upwind_area && area > 1.0 {
+                inflow
+            } else {
+                inflow * [1.0, 0.6, 1.4, 0.8][(k / 10) % 4]
+            };
             let r = step(&net, &mut s, &[0.5, inflow], dt, &opts).expect("steps");
             assert!(
                 r.work.culvert_resolves <= 1,
@@ -1869,7 +1882,9 @@ fn full_culverts_stay_under_inlet_control_in_a_step() {
                 r.work
             );
             entered += r.work.culvert_resolves;
-            with_passes += usize::from(r.work.pressure_resolves > 0);
+            // Steps in which the culvert entered inlet control and the step had pressure passes:
+            // the case the rule is about.
+            with_passes += usize::from(r.work.culvert_resolves > 0 && r.work.pressure_resolves > 0);
             if upwind_area && area > 1.0 {
                 // Rises to the inflow, never overshooting it, and never falls back.
                 assert!(
@@ -1888,7 +1903,7 @@ fn full_culverts_stay_under_inlet_control_in_a_step() {
             }
         }
         if !upwind_area || area == 1.0 {
-            // The case arises: the culvert enters inlet control, in steps with pressure passes.
+            // The case arises: the culvert enters inlet control in steps with pressure passes.
             assert!(
                 entered > 5 && with_passes > 5,
                 "area {area}, upwind {upwind_area}: {entered}, {with_passes}"

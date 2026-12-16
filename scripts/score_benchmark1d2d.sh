@@ -128,6 +128,7 @@ launch A1F-010 job_a1f A1F-010 10.0 5.0 2.5 1.25
 launch A1F-001 job_a1f A1F-001 40.0 20.0 10.0 5.0
 launch A1F-043 job_a1f A1F-043 0.2 0.1 0.05
 launch A1F-042 job_a1f A1F-042 0.2 0.1 0.05
+launch A1F-041 job_a1f A1F-041 0.2 0.1 0.05
 launch A1F-011 job_a1f A1F-011 10.0 5.0 2.5 1.25
 launch A1D-001 job_1d A1D-001 track_a/1d_drainage/A1D-001_circular_pipe_normal_depth
 launch A1D-002 job_1d A1D-002 track_a/1d_drainage/A1D-002_surcharged_pipe_grade_line
@@ -149,4 +150,5 @@ if (( ${#failed[@]} )); then
 fi
 
 # The gate: every expected pass passed (known failures are listed in the script).
+case " ${COUPLE_FLAGS:-} " in *" --implicit-surface "*) export GATE_SURFACE=implicit ;; esac
 python3 scripts/check_scorecards.py "$OUT" "$VERSION"

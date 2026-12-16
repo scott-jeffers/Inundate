@@ -27,7 +27,7 @@ Set up with the strip models of `scripts/a1f_inputs.py` (one cell wide), the cas
 | :--- | :--- | :--- | :--- |
 | A1F-011 (Stoker wet-bed dam break, 30 s) | accurate (L1 0.0038 m, limit 0.05), order 0.21 | accurate (L1 0.0019 m), order 0.38 | Convergence. The plateau between rarefaction and shock is 0.409 m against the exact 0.396 m on every grid: a consistency error that refinement does not remove. Before Update 14 the explicit plateau also swung ±0.2 m behind the shock. Explicit after Update 16 (tiers by wave reach): L1 0.00085 m, order 0.64. |
 | A1F-042 (SWASHES bump with a shock) | accurate (L1 0.0027 m, limit 0.005), order 0.54 | accurate (L1 0.0028 m), order 0.56 | Convergence, below 0.8 |
-| A1F-041 (SWASHES transcritical bump) | L1 0.136 m (limit 0.005) | same | No free (transmissive) outflow edge: the held 0.66 m depth forces a jump at the outlet once the outflow turns supercritical |
+| A1F-041 (SWASHES transcritical bump) | L1 0.135 m (limit 0.005) | L1 0.0049 m, order 0.96: **passes** (16 Dec 2026, gate on the implicit surface) | Was: no free outflow edge, so the held 0.66 m forced a jump at the outlet. Now a held level gives way below the outflow's sequent depth (spec 3.2). The explicit surface still fails: during start-up its jump stops at the toe of the bump and stays there. The cell just past the toe drains to 0.17 m (`u` 8.8 m/s); the face into it takes its area at the upstream level, so nothing holds that cell up, and with it the jump's momentum balance closes at 0.66 m. The implicit surface carries the same jump past the toe and out. Not yet fixed. |
 
 ## Need an input or engine feature first
 
@@ -54,6 +54,6 @@ Drafts whose inputs are not yet built or not redistributable: A1F-030, A1F-110, 
 
 1. The explicit surface's dry-bed front (done: `explicit-surface.md` Update 14).
 2. A1F-011 and A1F-042 into the gate, with their accuracy checked even while their convergence is open, so that a change like the one Update 14 fixes fails the gate (done: `ACCURATE_ONLY` in `scripts/check_scorecards.py`, with A1F-010 moved there from `KNOWN_FAILING`; both surfaces pass it).
-3. Edge conditions: free outflow (A1F-041), supercritical inflow (A1F-020, A2A-020), a level in time (EA1); EA1 and EA2 inputs. The level in time and EA1 and EA2 are done (`scripts/ea_inputs.py`; both pass on both surfaces and are in the gate). Adding EA1 found an explicit-surface oscillation at held levels (`explicit-surface.md` Update 15), also fixed.
+3. Edge conditions: free outflow (A1F-041), supercritical inflow (A1F-020, A2A-020), a level in time (EA1); EA1 and EA2 inputs. Free outflow is done (implicit passes A1F-041; spec 3.2), and so are the level in time and EA1 and EA2 (`scripts/ea_inputs.py`; both pass on both surfaces and are in the gate). Adding EA1 found an explicit-surface oscillation at held levels (`explicit-surface.md` Update 15), also fixed.
 4. The gate's benchmark pin moved to the benchmark's head.
 5. Force mains (A1P-001, A1P-010).

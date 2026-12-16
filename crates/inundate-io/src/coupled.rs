@@ -200,8 +200,8 @@ enum RawBoundary {
 #[serde(deny_unknown_fields)]
 struct RawBoundarySpec {
     /// `unit_inflow` (needs `q`), `level` (needs `level`, or `series` for a level that
-    /// varies in time), `depth` (needs `depth`) or `inflow` (needs `series`, optionally
-    /// `span`).
+    /// varies in time), `depth` (needs `depth`), `free` (a transmissive edge: the level
+    /// beyond is the edge cell's own) or `inflow` (needs `series`, optionally `span`).
     #[serde(rename = "type")]
     kind: String,
     /// Total inflow hydrograph `[t (s), Q (m³/s)]` (`inflow`), or the level held at the edge
@@ -282,9 +282,9 @@ pub struct CoupledModel {
     /// Rain on the surface: for each gage, the cells it falls on with the area it falls on
     /// (m²), and its intensity `(t, m/s)` as a step function.
     pub rain: Vec<CellRain>,
-    /// Level boundaries that vary in time: a face to a fixed head (by face index) and the
-    /// level `(t, m)` it holds, linear between points, held beyond (spec 7).
-    pub level_series: Vec<(usize, Vec<(f64, f64)>)>,
+    /// Level and depth boundaries and free edges (spec 7): each a face to a fixed head, set
+    /// before every step.
+    pub edge_levels: Vec<EdgeLevel>,
     /// Control rules and pump switches of a network read from an EPA SWMM file (spec 6.2).
     pub controls: Option<super::controls::Controls>,
     /// Initial water level on the surface, m (dry if `None`).
@@ -683,7 +683,7 @@ pub fn parse_coupling_in(json: &str, base: &std::path::Path) -> Result<CoupledMo
     let mut edge_inflow: Vec<(usize, f64)> = Vec::new();
     let mut boundary_face_along_x: Vec<bool> = Vec::new();
     let mut cell_hydrographs: Vec<CellHydrograph> = Vec::new();
-    let mut level_series: Vec<(usize, Vec<(f64, f64)>)> = Vec::new();
+    let mut edge_levels: Vec<EdgeLevel> = Vec::new();
     let nxf = (nx - 1) * ny;
     let xf = |i: usize, j: usize| nf0 + j * (nx - 1) + i;
     let yf = |i: usize, j: usize| nf0 + nxf + j * nx + i;
@@ -831,7 +831,15 @@ pub fn parse_coupling_in(json: &str, base: &std::path::Path) -> Result<CoupledMo
                     }
                 }
             }
-            ("level" | "depth", None, l, d) if l.is_some() != d.is_some() => {
+            ("level" | "depth" | "free", None, l, d)
+                if if kind == "free" {
+                    l.is_none() && d.is_none()
+                } else {
+                    l.is_some() != d.is_some()
+                } =>
+            {
+                // A free edge starts at the bed; its level follows the edge cell's own.
+                let free = kind == "free";
                 // A face from the edge cell to the held level, half a cell long, across the
                 // cell's own bed; advection continues from the interior face behind it.
                 for (k, &(c, ex, ey)) in edge.iter().enumerate() {
@@ -850,9 +858,18 @@ pub fn parse_coupling_in(json: &str, base: &std::path::Path) -> Result<CoupledMo
                     boundary_face_along_x.push(matches!(side, "left" | "right"));
                     // The interior face behind the edge cell now continues into this one.
                     let b = net.faces.len();
-                    if let Some(pts) = &level_pts {
-                        level_series.push((b, pts.clone()));
-                    }
+                    edge_levels.push(EdgeLevel {
+                        face: b,
+                        cell: nodes + c,
+                        bed: cell_bed[c],
+                        width: dx,
+                        behind: prev.or(next),
+                        held: match &level_pts {
+                            Some(pts) => Held::Series(pts.clone()),
+                            None if free => Held::Free,
+                            None => Held::Level(head),
+                        },
+                    });
                     match side {
                         "left" => net.faces[xf(0, k)].prev = Some(b),
                         "right" => net.faces[xf(nx - 2, k)].next = Some(b),
@@ -983,7 +1000,7 @@ pub fn parse_coupling_in(json: &str, base: &std::path::Path) -> Result<CoupledMo
     Ok(CoupledModel {
         cell_hydrographs,
         rain,
-        level_series,
+        edge_levels,
         controls,
         initial_level,
         initial_depth,
@@ -1236,6 +1253,34 @@ pub fn simulate_coupled(
         .map(|(csv, sum, _)| (csv, sum))
 }
 
+/// A face from an edge cell to a level beyond the edge (spec 7).
+#[derive(Debug, Clone, PartialEq)]
+pub struct EdgeLevel {
+    /// The face, by index in the network's faces.
+    pub face: usize,
+    /// The edge cell's volume.
+    pub cell: usize,
+    /// The edge cell's bed, m.
+    pub bed: f64,
+    /// The face's width, m.
+    pub width: f64,
+    /// The interior face behind the edge cell, by index in the network's faces, if any.
+    pub behind: Option<usize>,
+    /// What the edge holds.
+    pub held: Held,
+}
+
+/// What an edge face holds beyond the edge.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Held {
+    /// A fixed level, m.
+    Level(f64),
+    /// A level `(t, m)` varying in time, linear between points, held beyond.
+    Series(Vec<(f64, f64)>),
+    /// Nothing: the level beyond is the edge cell's own (a transmissive edge).
+    Free,
+}
+
 /// The level of a series `(t, m)` at time `t`: linear between points, held beyond.
 fn level_at(pts: &[(f64, f64)], t: f64) -> f64 {
     let k = pts.partition_point(|p| p.0 <= t);
@@ -1249,22 +1294,87 @@ fn level_at(pts: &[(f64, f64)], t: f64) -> f64 {
     h0 + (h1 - h0) * (t - t0) / (t1 - t0)
 }
 
-/// Sets each time-varying level boundary (spec 7) to its level at time `t`: on the model's
-/// faces (the implicit surface and the network step read them) and on the explicit surface.
-fn set_level_heads(cm: &mut CoupledModel, split: Option<&mut Split>, t: f64) {
-    if cm.level_series.is_empty() {
-        return;
-    }
+/// Sets each edge level (spec 7) for the step that ends at time `t`, on the model's faces
+/// (the implicit surface and the network step read them) and on the explicit surface.
+///
+/// A held level applies only while it can hold back the water leaving across it: at least
+/// the sequent depth `h₂ = h/2 (√(1 + 8 Fr²) − 1)` of the flow arriving at the edge, in the
+/// edge cell or through the face behind it. Below that a jump cannot stand at the edge, and
+/// supercritical water that leaves takes no condition from beyond it (SWASHES's transcritical
+/// bump), so the level beyond is then the edge cell's own, as at a free edge. Subcritical
+/// outflow has a sequent depth below its own and keeps the held level.
+fn set_level_heads(
+    cm: &mut CoupledModel,
+    split: Option<&mut Split>,
+    state: &State,
+    g: f64,
+    t: f64,
+) {
     let mut split = split;
-    for (k, pts) in &cm.level_series {
-        let h = level_at(pts, t);
-        let f = &mut cm.model.net.faces[*k];
-        match (&mut f.from, &mut f.to) {
-            (End::Head(x), _) | (_, End::Head(x)) => *x = h,
-            _ => {}
+    let net = &mut cm.model.net;
+    let nf0 = net.conduits.len() + net.structures.len();
+    let flow = |k: usize| state.q.get(nf0 + k).copied().unwrap_or(0.0);
+    // The sequent depth of unit flow `qw` at depth `h`.
+    let sequent = |h: f64, qw: f64| {
+        if h > 0.0 {
+            0.5 * h * ((1.0 + 8.0 * qw * qw / (g * h * h * h)).sqrt() - 1.0)
+        } else {
+            0.0
         }
+    };
+    for e in &cm.edge_levels {
+        let own = state.eta[e.cell];
+        let f = &net.faces[e.face];
+        let outward = if matches!(f.to, End::Head(_)) {
+            1.0
+        } else {
+            -1.0
+        };
+        let out = outward * flow(e.face);
+        let mut need = sequent(own - e.bed, out.max(0.0) / e.width);
+        // The level beyond a free edge: the bed continued to the edge at its slope behind
+        // the edge cell, and the edge cell's depth on it, or the arriving water's depth where
+        // that is less, so that a jump cannot sit in the edge cell.
+        let mut depth = own - e.bed;
+        let mut edge_bed = e.bed;
+        if let Some(b) = e.behind {
+            let fb = &net.faces[b];
+            let other = match (fb.from, fb.to) {
+                (End::Volume(i), _) if i != e.cell => Some(i),
+                (_, End::Volume(i)) if i != e.cell => Some(i),
+                _ => None,
+            };
+            if let Some(i) = other {
+                let h = state.eta[i] - net.volumes[i].bottom();
+                need = need.max(sequent(h, (outward * flow(b)).max(0.0) / e.width));
+                depth = depth.min(h);
+                edge_bed = e.bed - 0.5 * (net.volumes[i].bottom() - e.bed);
+            }
+        }
+        let free = edge_bed + depth.max(0.0);
+        let wanted = |l: f64| {
+            if out > 0.0 && l - e.bed < need {
+                free
+            } else {
+                l
+            }
+        };
+        let head = match &e.held {
+            Held::Free => free,
+            Held::Level(l) => wanted(*l),
+            Held::Series(pts) => wanted(level_at(pts, t)),
+        };
+        let f = &mut net.faces[e.face];
+        let x = match (&mut f.from, &mut f.to) {
+            (End::Head(x), _) | (_, End::Head(x)) => x,
+            _ => continue,
+        };
+        if x.to_bits() == head.to_bits() {
+            continue;
+        }
+        *x = head;
         if let Some(sp) = split.as_deref_mut() {
-            sp.set_head(*k, h);
+            sp.set_head(e.face, head);
         }
     }
 }
@@ -1353,7 +1463,7 @@ pub fn simulate_coupled_span(
         let pieces = (left / cap).ceil().max(1.0) as u32;
         let dt = left / f64::from(pieces);
         // The level boundaries at the end of the step, which the implicit step solves for.
-        set_level_heads(cm, split.as_mut(), t + dt);
+        set_level_heads(cm, split.as_mut(), state, opts.g, t + dt);
         let mut sources = cm.model.sources_over(t, t + dt);
         if let Some(c) = cm.controls.as_mut() {
             let now = cm.model.sources_over(t, t);
@@ -2110,6 +2220,51 @@ mod surface_tests {
         }
     }
 
+    /// Supercritical uniform flow leaves across a free edge, or across a held depth below its
+    /// sequent depth, undisturbed (spec 7); a held depth above the sequent depth backs it up.
+    #[test]
+    fn supercritical_outflow_takes_no_low_held_depth() {
+        let (q, n, s) = (0.5_f64, 0.03_f64, 0.05_f64);
+        let hn = (n * q / s.sqrt()).powf(0.6);
+        let fr2 = q * q / (9.81 * hn.powi(3));
+        let sequent = 0.5 * hn * ((1.0 + 8.0 * fr2).sqrt() - 1.0);
+        assert!(fr2 > 1.0 && sequent > 0.4, "{fr2} {sequent}");
+        let run = |right: &str, explicit: bool| {
+            let json = format!(
+                r#"{{
+              "surface": {{"x0": 0.0, "x1": 100.0, "y0": 0.0, "y1": 5.0, "cell_size": 5.0,
+                          "manning_n": {n}, "bed": {{"type": "plane", "z0": 6.0, "slope_x": {s}}},
+                          "boundaries": {{"left": {{"type": "unit_inflow", "q": {q}}},
+                                         "right": {right}, "top": "wall", "bottom": "wall"}},
+                          "initial_depth": {hn}, "initial_unit_discharge": [{q}, 0.0]}},
+              "duration_s": 600, "output_interval_s": 600
+            }}"#
+            );
+            let mut cm = parse_coupling(&json).expect("parses");
+            if explicit {
+                cm.explicit_surface = Some(ExplicitOptions::default());
+            }
+            let mut st = cm.initial_state();
+            simulate_coupled(&mut cm, &mut st, 1.0, 0.9, &StepOptions::default()).expect("runs");
+            let last = cm.cell_bed.len() - 1;
+            st.eta[last] - cm.cell_bed[last]
+        };
+        for explicit in [false, true] {
+            for right in [r#""free""#, r#"{"type": "depth", "depth": 0.3}"#] {
+                let h = run(right, explicit);
+                assert!(
+                    (h - hn).abs() < 0.02 * hn,
+                    "explicit {explicit}, {right}: {h} vs {hn}"
+                );
+            }
+            let h = run(r#"{"type": "depth", "depth": 0.6}"#, explicit);
+            assert!(
+                h > 1.5 * hn,
+                "explicit {explicit}: held 0.6 m, edge cell {h} m"
+            );
+        }
+    }
+
     #[test]
     fn refuses_bad_boundaries() {
         let base = r#"{"surface": {"x0": 0.0, "x1": 20.0, "y0": 0.0, "y1": 20.0, "cell_size": 10.0,
@@ -2122,6 +2277,7 @@ mod surface_tests {
             r#"{"type": "unit_inflow"}"#,
             r#""moat""#,
             r#"{"type": "depth", "depth": 1.0, "speed": 2.0}"#,
+            r#"{"type": "free", "depth": 1.0}"#,
         ] {
             let json = base.replace("LEFT", left);
             assert!(parse_coupling(&json).is_err(), "{left} should be refused");
@@ -2521,7 +2677,7 @@ mod terrain_tests {
         }"#;
         for explicit in [false, true] {
             let mut cm = parse_coupling(json).expect("parses");
-            assert_eq!(cm.level_series.len(), 4, "one face per edge cell");
+            assert_eq!(cm.edge_levels.len(), 4, "one face per edge cell");
             if explicit {
                 cm.explicit_surface = Some(ExplicitOptions::default());
             }

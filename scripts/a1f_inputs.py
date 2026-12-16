@@ -55,6 +55,9 @@ for dx in (0.2, 0.1, 0.05):
           {"type": "unit_inflow", "q": 4.42}, {"type": "depth", "depth": 2.0},
           300.0, 300.0, initial_level=2.0)
     write("A1F-043", dx, 25.0, bump, 0.0, "wall", "wall", 100.0, 100.0, initial_level=0.1)
+    write("A1F-041", dx, 25.0, bump, 0.0,
+          {"type": "unit_inflow", "q": 1.53}, {"type": "depth", "depth": 0.66},
+          300.0, 300.0, initial_level=0.66)
     write("A1F-042", dx, 25.0, bump, 0.0,
           {"type": "unit_inflow", "q": 0.18}, {"type": "depth", "depth": 0.33},
           300.0, 300.0, initial_level=0.33)

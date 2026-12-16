@@ -5,11 +5,15 @@ explains them; a known failure that starts passing is reported so the list is up
 
     python3 scripts/check_scorecards.py OUT_DIR [VERSION]
 
+GATE_SURFACE=implicit (set by scripts/score_benchmark1d2d.sh when COUPLE_FLAGS holds
+--implicit-surface) selects the cases that pass on the implicit surface only.
+
 With VERSION (the solver version the run passed to the scorer), a scorecard for another
 version is an error: it is left over from an earlier run.
 """
 
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -32,6 +36,18 @@ ACCURATE_ONLY = {
 KNOWN_FAILING = {
     "B-EXTRAN-001": "docs/results/stage1b-extran.md",
 }
+
+# Cases that pass on one surface only (GATE_SURFACE, `explicit` by default, as `inundate
+# couple`): expected to pass on that one, known failures on the other.
+SURFACE = os.environ.get("GATE_SURFACE", "explicit")
+ONE_SURFACE = {
+    "A1F-041": ("implicit", "docs/results/benchmark1d2d-audit.md"),
+}
+for cid, (passes_on, why) in ONE_SURFACE.items():
+    if SURFACE == passes_on:
+        EXPECTED_PASS.append(cid)
+    else:
+        KNOWN_FAILING[cid] = why
 
 version = sys.argv[2] if len(sys.argv) > 2 else None
 cards = {}

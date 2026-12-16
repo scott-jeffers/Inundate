@@ -1258,6 +1258,10 @@ pub struct StepOptions {
     pub newton: NewtonOptions,
     /// The advection scheme of 2D faces (spec 4.3).
     pub face_advection: FaceAdvection,
+    /// A 2D face's flow area at its upwind cell's level, by the direction of its time-`n`
+    /// flow, as Stelling and Duinmeijer (2003) take it; `false` (the default): at the higher
+    /// of its two cells' levels (Bates et al. 2010). Spec 4.3.
+    pub upwind_face_depth: bool,
     /// An optional accuracy limit on 2D faces: `(|u| + √(g h)) Δt / L ≤ wave_courant` on every
     /// wet face, `h` its hydraulic depth (spec 4.4). Not needed for stability; for rapidly
     /// varied flow and refinement studies at a fixed Courant number.
@@ -1464,6 +1468,7 @@ impl Default for StepOptions {
             structure_theta: 0.5,
             g: STANDARD_GRAVITY,
             face_advection: FaceAdvection::StellingDuinmeijer,
+            upwind_face_depth: false,
             wave_courant: None,
             normal_flow_limit: None,
             swmm_momentum: false,
@@ -2326,14 +2331,23 @@ fn step_once(
     for st in &net.structures {
         st.validate().map_err(SolveError::BadInput)?;
     }
-    // 2D faces: the flow area is taken at the higher of the two levels (Bates et al.); a face
-    // is dry when its upwind cell's level does not reach it.
+    // 2D faces: the flow area is taken at the higher of the two levels (Bates et al.), or at
+    // the upwind cell's level (`upwind_face_depth`); a face is dry when its upwind cell's level
+    // does not reach it.
     let nf0 = nc + net.structures.len();
-    let face_level = |f: &Face| level(f.from).max(level(f.to));
+    let face_level_k = |k: usize, f: &Face| {
+        let q = state.q[nf0 + k];
+        match (opts.upwind_face_depth, q) {
+            (true, q) if q > 0.0 => level(f.from),
+            (true, q) if q < 0.0 => level(f.to),
+            _ => level(f.from).max(level(f.to)),
+        }
+    };
     let face_area: Vec<f64> = net
         .faces
         .iter()
-        .map(|f| f.section.volume(face_level(f)))
+        .enumerate()
+        .map(|(k, f)| f.section.volume(face_level_k(k, f)))
         .collect();
     let sd = opts.face_advection == FaceAdvection::StellingDuinmeijer;
     // A face's velocity at time n (spec 4.3). Under the damped scheme it is the discharge over
@@ -2351,7 +2365,7 @@ fn step_once(
     // damped scheme also Fr ≥ 1, which includes the thin films at a moving shoreline).
     let face_u = |k: usize| {
         let f = &net.faces[k];
-        let (a, w) = (face_area[k], f.section.slope(face_level(f)));
+        let (a, w) = (face_area[k], f.section.slope(face_level_k(k, f)));
         let u = velocity(k);
         if face_advects(opts.face_advection, u, a, w, g) {
             u
@@ -2378,7 +2392,7 @@ fn step_once(
         }
         let area = face_area[f_idx];
         new_face_area[f_idx] = area;
-        let width = f.section.slope(face_level(f));
+        let width = f.section.slope(face_level_k(f_idx, f));
         q_old[j] = q;
         let r = area / width;
         let u = velocity(f_idx);

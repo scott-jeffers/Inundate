@@ -2309,6 +2309,57 @@ mod surface_tests {
         }
     }
 
+    /// A standing jump started half a cell off its place (Bélanger, Fr 2.5). With the flow area
+    /// at the higher level, the explicit surface with four tiers drains the cell ahead of the
+    /// jump to a spurious steady state; with the upwind depth (spec 4.3) no cell ahead of the
+    /// jump falls below the inflow depth, on either surface, and the flow stays steady.
+    #[test]
+    fn upwind_face_depth_keeps_the_cell_ahead_of_a_jump() {
+        let (h1, fr) = (0.2_f64, 2.5_f64);
+        let q1 = fr * (9.81 * h1).sqrt() * h1;
+        let h2 = 0.5 * h1 * ((1.0 + 8.0 * fr * fr).sqrt() - 1.0);
+        let json = format!(
+            r#"{{
+          "surface": {{"x0": 0.0, "x1": 100.0, "y0": 0.0, "y1": 0.5, "cell_size": 0.5,
+                      "manning_n": 0.0, "bed": {{"type": "flat", "z": 0.0}},
+                      "boundaries": {{"left": {{"type": "supercritical_inflow", "q": {q1},
+                                               "depth": {h1}}},
+                                     "right": {{"type": "depth", "depth": {h2}}},
+                                     "top": "wall", "bottom": "wall"}},
+                      "initial_level_x": [[0.0, {h1}], [50.25, {h1}], [50.250000001, {h2}],
+                                          [100.0, {h2}]],
+                      "initial_unit_discharge": [{q1}, 0.0]}},
+          "duration_s": 200, "output_interval_s": 10
+        }}"#
+        );
+        let lowest = |upwind: bool, explicit: bool| {
+            let mut cm = parse_coupling(&json).expect("parses");
+            if explicit {
+                cm.explicit_surface = Some(ExplicitOptions {
+                    upwind_depth: upwind,
+                    ..ExplicitOptions::default()
+                });
+            }
+            let opts = StepOptions {
+                upwind_face_depth: upwind,
+                ..StepOptions::default()
+            };
+            let mut st = cm.initial_state();
+            simulate_coupled(&mut cm, &mut st, 1.0, 0.9, &opts).expect("runs");
+            (0..cm.cell_bed.len())
+                .map(|c| st.eta[c] - cm.cell_bed[c])
+                .fold(f64::INFINITY, f64::min)
+        };
+        assert!(
+            lowest(false, true) < 0.15,
+            "the spurious state this test guards against"
+        );
+        for explicit in [false, true] {
+            let h = lowest(true, explicit);
+            assert!(h > 0.99 * h1, "explicit {explicit}: lowest depth {h}");
+        }
+    }
+
     #[test]
     fn refuses_bad_boundaries() {
         let base = r#"{"surface": {"x0": 0.0, "x1": 20.0, "y0": 0.0, "y1": 20.0, "cell_size": 10.0,

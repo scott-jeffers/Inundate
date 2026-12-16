@@ -28,6 +28,8 @@ pub struct ExplicitOptions {
     /// Advection of momentum in the face update (spec 4.3's Stelling-Duinmeijer form, design
     /// Section 1); `false`: local inertial.
     pub advection: bool,
+    /// A face's flow area at its upwind cell's level (spec 4.3, `StepOptions::upwind_face_depth`).
+    pub upwind_depth: bool,
 }
 
 impl Default for ExplicitOptions {
@@ -38,6 +40,7 @@ impl Default for ExplicitOptions {
             threads: 1,
             island_area: 300.0,
             advection: true,
+            upwind_depth: false,
         }
     }
 }
@@ -949,7 +952,13 @@ impl Geo {
                         let mut qk = get_q(fr, &local);
                         // Each level read once: they are atomics, whose loads are not merged.
                         let (l_from, l_to) = (lvl(f.from, k), lvl(f.to, k));
-                        let (a, w) = f.section.volume_slope(l_from.max(l_to));
+                        // The flow area at the higher level, or at the upwind one (spec 4.3).
+                        let level = match (opts.upwind_depth, qk) {
+                            (true, q) if q > 0.0 => l_from,
+                            (true, q) if q < 0.0 => l_to,
+                            _ => l_from.max(l_to),
+                        };
+                        let (a, w) = f.section.volume_slope(level);
                         if fr.primary() {
                             sh.fa.set(k, a);
                             sh.fw.set(k, w);

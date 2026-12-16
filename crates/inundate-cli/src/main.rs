@@ -64,7 +64,7 @@ const DT_MAX: f64 = 10.0;
 
 const USAGE: &str = "usage: inundate run <network.json | model.inp> [--duration S] \
 [--dt-max S] [--courant C] [--local-inertial] [--damped-advection] [--end-area-advection] [--partial-damping] [--mean-areas] [--entrance] [--wave-courant C] [--theta T] [--threads N] [--max-segment M|none] [--swmm5] [--routing-step-cap] [--level-tol M] [--out results.csv]\n       inundate couple <coupling.json> \
-[--dt-max S] [--courant C] [--local-inertial] [--damped-advection] [--end-area-advection] [--mean-areas] [--entrance] [--wave-courant C] [--theta T] [--threads N] [--implicit-surface | [--lts-levels M] [--surface-cfl A] [--island-area M2]] [--out results.csv]\n       inundate couple <coupling.json> --save-at T --save-state snapshot.txt [options]\n       inundate couple <coupling.json> --state snapshot.txt [--for S | --steps N] [--final-state final.txt] [--out results.csv] [options]\n       inundate run <model.inp> --save-at T --save-state snapshot.txt [options]\n       inundate bench <model.inp> --state snapshot.txt (--steps N | --for S) [--out final-state.txt] [--bottoms bottoms.txt] [options]";
+[--dt-max S] [--courant C] [--local-inertial] [--damped-advection] [--end-area-advection] [--upwind-face-depth] [--mean-areas] [--entrance] [--wave-courant C] [--theta T] [--threads N] [--implicit-surface | [--lts-levels M] [--surface-cfl A] [--island-area M2]] [--out results.csv]\n       inundate couple <coupling.json> --save-at T --save-state snapshot.txt [options]\n       inundate couple <coupling.json> --state snapshot.txt [--for S | --steps N] [--final-state final.txt] [--out results.csv] [options]\n       inundate run <model.inp> --save-at T --save-state snapshot.txt [options]\n       inundate bench <model.inp> --state snapshot.txt (--steps N | --for S) [--out final-state.txt] [--bottoms bottoms.txt] [options]";
 
 struct Args {
     coupled: bool,
@@ -85,6 +85,8 @@ struct Args {
     routing_step_cap: bool,
     courant: f64,
     local_inertial: bool,
+    /// `--upwind-face-depth`: 2D faces take their flow area at the upwind cell's level.
+    upwind_face_depth: bool,
     swmm5: bool,
     partial_damping: bool,
     mean_areas: bool,
@@ -135,6 +137,7 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
         routing_step_cap: false,
         courant: 0.9,
         local_inertial: false,
+        upwind_face_depth: false,
         swmm5: false,
         partial_damping: false,
         mean_areas: false,
@@ -167,6 +170,7 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
             "--routing-step-cap" => a.routing_step_cap = true,
             "--courant" => a.courant = num(it.next(), "--courant")?,
             "--local-inertial" => a.local_inertial = true,
+            "--upwind-face-depth" => a.upwind_face_depth = true,
             "--damped-advection" => a.damped = true,
             // Stage 1a conduit advection, for comparison (spec 4.3).
             "--end-area-advection" => a.end_area = true,
@@ -272,6 +276,7 @@ fn options(a: &Args) -> StepOptions {
         conduit_advection: conduit_advection(a),
         conduit_damping: a.partial_damping,
         upwind_area: !a.mean_areas,
+        upwind_face_depth: a.upwind_face_depth,
         entrance_energy: a.entrance,
         wave_courant: a.wave_courant,
         theta: a.theta,
@@ -303,6 +308,7 @@ surface, not with --implicit-surface"
         threads: a.threads,
         island_area: a.island_area.unwrap_or(d.island_area),
         advection: !a.local_inertial,
+        upwind_depth: a.upwind_face_depth,
     }))
 }
 

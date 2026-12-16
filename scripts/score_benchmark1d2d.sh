@@ -77,6 +77,18 @@ job_a2a010() {
     --refinement "$OUT/a2a010/A2A-010_dx50.0.csv" "$OUT/a2a010/A2A-010_dx25.0.csv" \
     "$OUT/a2a010/A2A-010_dx12.5.csv" "$OUT/a2a010/A2A-010_dx6.25.csv"
 }
+# A2A-020 (oblique jump): four grids, the case's fixed Courant number, and the upwind face
+# depth (spec 3.2), which it needs: with the default face area both surfaces fail it, and the
+# implicit surface takes ten minutes on the 0.5 m grid and fails on the 0.25 m one. The gate
+# checks the option here; the default's result is in docs/results/benchmark1d2d-audit.md.
+job_a2a020() {
+  local files=()
+  for dx in 2.0 1.0 0.5 0.25; do
+    "$INUNDATE" couple "$OUT/a2a020/A2A-020_dx$dx.json" --wave-courant 0.45 --upwind-face-depth ${INUNDATE_FLAGS:-} ${COUPLE_FLAGS:-} --out "$OUT/a2a020/A2A-020_dx$dx.csv"
+    files+=("$OUT/a2a020/A2A-020_dx$dx.csv")
+  done
+  score A2A-020 --results "${files[-1]}" --refinement "${files[@]}"
+}
 # 1D free-surface cases as strips one cell wide (scripts/a1f_inputs.py). The convergence of
 # A1F-010, A1F-011 and A1F-042 is not yet verified, and A1F-020's errors are round-off on every
 # grid, which the scorer does not accept as convergence (docs/results/stage2a-wetting-front.md,
@@ -108,9 +120,10 @@ job_ea() {  # id
 }
 
 # Inputs written by scripts, before any job starts.
-mkdir -p "$OUT/a2a010" "$OUT/a1f" "$OUT/ea"
+mkdir -p "$OUT/a2a010" "$OUT/a2a020" "$OUT/a1f" "$OUT/ea"
 python3 scripts/ea_inputs.py "$BENCH" "$OUT/ea"
 PYTHONPATH="$BENCH" python3 scripts/a2a010_inputs.py "$OUT/a2a010"
+python3 scripts/a2a020_inputs.py "$OUT/a2a020"
 PYTHONPATH="$BENCH" python3 scripts/a1f_inputs.py "$OUT/a1f"
 [ -z "${SKIP_SLOW:-}" ] && python3 scripts/ea4_inputs.py "$BENCH" "$OUT/ea4"
 
@@ -118,6 +131,7 @@ PYTHONPATH="$BENCH" python3 scripts/a1f_inputs.py "$OUT/a1f"
 [ -z "${SKIP_SLOW:-}" ] && launch A2C-EA4 job_ea4
 launch A2C-EA2 job_ea A2C-EA2
 launch A2A-001 job_a2a001
+launch A2A-020 job_a2a020
 launch A12-010 job_coupled A12-010 track_a/coupled_1d2d/A12-010_manhole_surcharge_onto_street
 launch A1F-040 job_a1f A1F-040 0.2 0.1 0.05
 launch A2C-EA1 job_ea A2C-EA1

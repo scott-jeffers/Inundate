@@ -50,6 +50,17 @@ job_1d() {  # id, catalog path
   "$INUNDATE" run "$BENCH/test_catalog/$2/inputs/network.json" ${INUNDATE_FLAGS:-} --out "$OUT/$1.csv"
   score "$1" --results "$OUT/$1.csv"
 }
+# A1P (pressurized networks, spec 3.3): steady by time-stepping; results carry the piezometric
+# head (scripts/a1p_inputs.py). A1P-010 states its physics as friction-only loop balances, which
+# is the local inertial equation; full momentum adds the junctions' momentum exchange
+# (docs/results/force-mains.md).
+job_a1p() {  # id, extra flags
+  mkdir -p "$OUT/a1p/$1"
+  python3 scripts/a1p_inputs.py make "$BENCH" "$OUT/a1p/$1"
+  "$INUNDATE" run "$OUT/a1p/$1/$1.json" ${2:-} ${INUNDATE_FLAGS:-} --out "$OUT/a1p/$1/run.csv"
+  python3 scripts/a1p_inputs.py post "$1" "$OUT/a1p/$1/$1.json" "$OUT/a1p/$1/run.csv" "$OUT/$1.csv"
+  score "$1" --results "$OUT/$1.csv"
+}
 job_a2a001() {  # A2A-001 (2D): four grids, scored with convergence.
   "$THACKER" "$OUT/a2a001" ${INUNDATE_FLAGS:-}
   score A2A-001 --results "$OUT/a2a001/A2A-001_dx0.0125.csv" \
@@ -147,6 +158,8 @@ launch A1D-002 job_1d A1D-002 track_a/1d_drainage/A1D-002_surcharged_pipe_grade_
 launch A1D-003 job_1d A1D-003 track_a/1d_drainage/A1D-003_storage_power_law_outlet
 launch A1D-004 job_1d A1D-004 track_a/1d_drainage/A1D-004_pump_on_its_curve
 launch A1D-005 job_1d A1D-005 track_a/1d_drainage/A1D-005_backwater_through_manholes
+launch A1P-001 job_a1p A1P-001
+launch A1P-010 job_a1p A1P-010 --local-inertial
 
 failed=()
 for k in "${!pids[@]}"; do

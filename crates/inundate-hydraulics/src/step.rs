@@ -54,6 +54,58 @@ pub struct Conduit {
     /// A culvert's inlet control (spec 6.1): its flow from `from` cannot exceed the rating
     /// of its inlet depth `η_from − z_from`.
     pub inlet_control: Option<crate::culvert::InletControl>,
+    /// Local losses (EPA SWMM's `[LOSSES]`, spec 3.1): velocity heads lost at the `from` end,
+    /// the `to` end and along the conduit.
+    pub losses: Losses,
+}
+
+/// A conduit's local-loss coefficients (spec 3.1, EPA SWMM's `[LOSSES]`): the head lost is
+/// `entry u_from²/2g + exit u_to²/2g + avg u²/2g`, at the speeds at the `from` end, the `to` end
+/// and the mean depth. A segment of a split conduit takes the entry loss if it is the first,
+/// the exit loss if it is the last, and its share of the length of the average loss.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Losses {
+    /// Entry (EPA SWMM's inlet) coefficient, at the `from` end.
+    pub entry: f64,
+    /// Exit (outlet) coefficient, at the `to` end.
+    pub exit: f64,
+    /// Average coefficient, at the mean depth.
+    pub avg: f64,
+}
+
+impl Losses {
+    /// No local losses.
+    pub const NONE: Self = Self {
+        entry: 0.0,
+        exit: 0.0,
+        avg: 0.0,
+    };
+
+    /// Whether every coefficient is zero.
+    #[must_use]
+    pub fn is_none(&self) -> bool {
+        self.entry == 0.0 && self.exit == 0.0 && self.avg == 0.0
+    }
+
+    /// The loss rate `γ_L` (1/s) of a conduit of length `length` carrying `q`, with end areas
+    /// `a_from` and `a_to` and mean area `a`: the momentum equation loses `γ_L Q`, which is
+    /// `g A` times the slope `Σ K u²/(2 g L)`. An area at or below `a_min` contributes nothing
+    /// (EPA SWMM 5.2.4 `dwflow.c`, `findLocalLosses`, public domain).
+    #[must_use]
+    pub fn rate(&self, q: f64, a_from: f64, a_to: f64, a: f64, length: f64, a_min: f64) -> f64 {
+        let q = q.abs();
+        let mut losses = 0.0;
+        if a_from > a_min {
+            losses += self.entry * (q / a_from);
+        }
+        if a_to > a_min {
+            losses += self.exit * (q / a_to);
+        }
+        if a > a_min {
+            losses += self.avg * (q / a);
+        }
+        losses / 2.0 / length
+    }
 }
 
 /// Head below which an outlet's rating `c h^b` is replaced by the line through zero and
@@ -2161,7 +2213,23 @@ fn step_once(
                             };
                             courant = speed * dt / k.length;
                         }
-                        let gamma = friction_rate(g, k.n, u, r);
+                        let mut gamma = friction_rate(g, k.n, u, r);
+                        // Local losses (spec 3.1) add to the friction rate, at the speeds at the ends
+                        // and the mean depth. An end shallower than the flow's critical depth passes it
+                        // at critical depth, so its speed is at most the critical speed, as in the
+                        // advection's end areas below.
+                        if !k.losses.is_none() && q != 0.0 {
+                            let mut end_area = |h: f64| {
+                                let a = k.section.area(h.max(0.0));
+                                if q * q * k.section.top_width(h.max(0.0)) >= g * a * a * a {
+                                    critical_area(a_crit_cache, j, &k.section, q, g)
+                                } else {
+                                    a
+                                }
+                            };
+                            let (af, at) = (end_area(h_from), end_area(h_to));
+                            gamma += k.losses.rate(q, af, at, area, k.length, 0.0);
+                        }
                         // Friction `γ Q`, with `γ ∝ |Q|`, as `γ^n ((1 + w) Q^{n+1} − w Q^n)` (spec 4.1). With
                         // `w = 0` (`γ^n Q^{n+1}`) a friction balance is approached with the factor
                         // `(1 − Δt γ) / (1 + Δt γ)` a step, which alternates once `Δt γ > 1`; `w = 1 − 1 / (Δt γ)`

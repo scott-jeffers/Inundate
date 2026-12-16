@@ -33,3 +33,21 @@ Not adopted: no measurable gain, and results change. Groups that receive pass B'
 ## What this says about the gap
 
 Hydra's skip works in an explicit, iterated scheme where a link's update is a few arithmetic operations, so skipping settled links removes most of an iteration. In Inundate each step is several nested Newton solves over groups, and the work that repeats (pass B, pressure re-solves) changes the equations of most groups. Closing the remaining 3.7 to 4x needs fewer solves per step (pass B and the pressure re-solve folded into one iteration), not cheaper repeats.
+
+## 3. Hydra's surface ideas on plane_h10 (none adopted)
+
+Model `crates/inundate-io/tests/decks/small1d2d/plane_h10/inundate` (3,402 cells, rain over the whole plane, 1 h), explicit surface (the `couple` default). Reference: the implicit surface at 0.5 s steps (`--implicit-surface --dt-max 0.5`, 23 s), compared with `scripts/small1d2d/accuracy.py`.
+
+**Dry-cell skip (Hydra's `H_MOVE`, 3 mm by default).** A prototype (`/mnt/project-files/inundate/surface-h-move-prototype.patch`) left a face out of the step when both its cells stood below `h_move`, and gave such a face no stable-step limit. Most cells are a thin film for most of the run: under 3 mm for 98 % of cells at 12 and 48 min, under 1 cm for 89 to 100 % throughout.
+
+| run | face updates | manhole worst RMS (m) | cell depth RMS / max (m) | surface / outflow at end vs reference (m³) |
+| :--- | ---: | ---: | ---: | ---: |
+| main | 4,170,568 | 0.025 | 0.0002 / 0.008 | -0.75 / +0.79 |
+| `h_move` 1 mm | 4,099,411 | 0.025 | 0.0003 / 0.008 | +8.07 / -6.28 |
+| `h_move` 3 mm | 3,975,610 | 0.041 | 0.0013 / 0.020 | +100.24 / -96.83 |
+
+At most 4.7 % fewer face updates, while 3 mm holds back 97 m³ of the 2,356 m³ that should leave. A sheet of rain runoff is the flow a threshold stops, so the skip does not suit rain-on-mesh models.
+
+**Rebuilding tiers every fourth macro cycle.** On plane_h10, each advance is one macro cycle (4,864 base steps over 608 coupled steps, 4 tiers), so there is nothing to reuse within an advance. Reuse across advances interacts with the tier-reach change on branch `explicit-tier-reach` (Benchmark1D2D thread) and waits for it.
+
+**Binary `.out` instead of CSV.** The CSV writer is not where the time goes: `run f74f360_1h.inp` executes 14.522e9 instructions without `--out` and 14.523e9 with it. Wall times differed by up to 28 % between repeats on this VM, in both directions, so they are noise. A SWMM `.out` writer would be a compatibility feature, not a speed-up.

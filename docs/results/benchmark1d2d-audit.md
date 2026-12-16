@@ -25,7 +25,7 @@ Set up with the strip models of `scripts/a1f_inputs.py` (one cell wide), the cas
 
 | Case | Explicit | Implicit | What stops it |
 | :--- | :--- | :--- | :--- |
-| A1F-011 (Stoker wet-bed dam break, 30 s) | accurate (L1 0.0038 m, limit 0.05), order 0.21 | accurate (L1 0.0019 m), order 0.38 | Convergence. The plateau between rarefaction and shock is 0.409 m against the exact 0.396 m on every grid: a consistency error that refinement does not remove. Before Update 14 the explicit plateau also swung ±0.2 m behind the shock. |
+| A1F-011 (Stoker wet-bed dam break, 30 s) | accurate (L1 0.0038 m, limit 0.05), order 0.21 | accurate (L1 0.0019 m), order 0.38 | Convergence. The plateau between rarefaction and shock is 0.409 m against the exact 0.396 m on every grid: a consistency error that refinement does not remove. Before Update 14 the explicit plateau also swung ±0.2 m behind the shock. Explicit after Update 16 (tiers by wave reach): L1 0.00085 m, order 0.64. |
 | A1F-042 (SWASHES bump with a shock) | accurate (L1 0.0027 m, limit 0.005), order 0.54 | accurate (L1 0.0028 m), order 0.56 | Convergence, below 0.8 |
 | A1F-041 (SWASHES transcritical bump) | L1 0.136 m (limit 0.005) | same | No free (transmissive) outflow edge: the held 0.66 m depth forces a jump at the outlet once the outflow turns supercritical |
 

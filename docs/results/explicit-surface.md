@@ -424,3 +424,45 @@ A face to a fixed head is half a cell long, so its limit put the edge cells one 
 **Gate** (benchmark1d2d `ee4ac22`, explicit): 15/15 with EA1 and EA2. Changes from this alone: A1F-001 L1_h 1.14641e-4 → 1.14679e-4 m; A1F-040 L1_Q 9.5e-10 → 1.6e-6 m²/s, L1_h 5.1706e-4 → 5.1741e-4 m; A1F-042 L1_h 0.00275 → 0.00294 m (limit 0.005), order 0.54 → 0.47; A2A-010 depth L1 1.45828e-4 → 1.45830e-4 m. The implicit surface is unchanged.
 
 **EA1** (explicit; implicit in brackets): pond level error at P1 0.0016 m (0.0045), at P2 −0.0003 m (0.0045), peak level 0.0046 m (0.0018), against 0.02 m limits. Range of the edge cell's level during the hold: 0.0032 m (0.0000). 2.8 s wall (6.6 s).
+
+## Update 16: tiers by wave reach; films (2026-12-16)
+
+Found on Stoker's wet-bed dam break (Benchmark1D2D A1F-011, added to the gate in PR 177 for accuracy only). With four tiers the plateau behind the shock stood at 0.438 m ± 0.02 against the exact 0.396 m; one to three tiers, or a short sync step, came close to it, and the error did not fall with the cell size (order 0.01). Each cell took the highest tier its own limit allowed, no more than one above a neighbour, so cells two and three rings ahead of the shock stepped at up to four times the step the shock could cross them in.
+
+**Change.** A cell takes no higher tier than any cell whose wave can reach it within a cycle: within `⌈α 2^{M−1−m}⌉` rings (at most 14) of a cell of tier `m` (design Section 2, with how the sweeps find it). The one-ring smoothing follows. The tiers' sweeps start from the cells below the top tier only, so a dry or slow grid costs little planning.
+
+**Films.** The new tiers put a film's faces in tier 0 often enough to show two faults on A1F-010 (frictionless bed): on a film so thin that `A R^{4/3}` underflowed, friction's `0/0` made a NaN that took the cell's water out of the run (5 % of the volume with `--lts-levels 1`, on main too), and once that was fixed the film's `Q / A` set a speed limit near 0 and the run stopped advancing. A face with `n = 0` now has no friction term, one whose friction term underflows is held at rest, and a film sets no speed limit (design Section 1). With one tier A1F-010 now ends with its 1,250.000000 m³.
+
+**Gate** (benchmark1d2d `ee4ac22`, explicit; 15/15, the implicit run unchanged):
+
+| case | measure | before | this change |
+| :--- | :--- | ---: | ---: |
+| A1F-011 (1.25 m) | L1 depth (m) | 0.0038 | 0.00085 |
+| A1F-011 | order | 0.01 | 0.64 |
+| A1F-010 (1.25 m) | volume-front error (m, limit 9.8) | −0.63 | +2.66 |
+| A1F-010 | front-position error (m) | 3.85 | 15.1 |
+| A1F-010 | order (90 % interval) | 0.77 | 0.87 (0.69 to 1.05) |
+| A1F-042 (0.05 m) | L1 depth (m, limit 0.005) / order | 0.00294 / 0.47 | 0.00272 / 0.53 |
+| A2C-EA1 | P1 / P2 / peak level error (m, limit 0.02) | 0.0016 / −0.0003 / 0.0046 | 0.0045 / 0.0046 / 0.0019 |
+| A12-012 | surface left (m) | 3.77e-4 | 4.06e-4 |
+
+EA1 now reads as the implicit surface does (0.0045 / 0.0045 / 0.0018). A1F-010's order interval now reaches 0.8, but the scorer still calls its convergence inconclusive, so it stays in the gate for accuracy only. A1F-001, A2A-010 and A12-011 move in the fifth significant figure or below.
+
+**Small models** (`scripts/small1d2d/accuracy.py`, default steps, against the implicit surface at 0.5 s):
+
+| grid | run | manhole peak diff (m) | manhole worst RMS / max (m) | cell depth RMS / max (m) |
+| :--- | :--- | ---: | ---: | ---: |
+| h20 | main | 0.001 | 0.042 / 0.303 | 0.0003 / 0.011 |
+| h20 | this change | 0.001 | 0.044 / 0.298 | 0.0003 / 0.008 |
+| h10 | main | 0.000 | 0.025 / 0.176 | 0.0002 / 0.008 |
+| h10 | this change | 0.000 | 0.024 / 0.176 | 0.0002 / 0.008 |
+
+**Cost** (callgrind instructions, 1 thread, deterministic; wall times on this VM swing ±15 %):
+
+| model | face updates, main → this change | instructions, main → this change |
+| :--- | ---: | ---: |
+| plane_h20 | 776,003 → 842,465 (+8.6 %) | 1.374e9 → 1.506e9 (+9.6 %) |
+| plane_h10 | 4,170,568 → 4,648,788 (+11.5 %) | 5.111e9 → 5.940e9 (+16.2 %) |
+| plane_h5 | 27,197,840 → 28,523,270 (+4.9 %) | 31.93e9 → 35.11e9 (+10.0 %) |
+
+Updates over their stable step fell on all three (h5: 176 → 40). A first version visited every cell in every reach sweep, with a loop over the tiers per neighbour: +34 % on h10. Packing the distances four bits a tier with lane-wise minimum and seeding the sweeps from the cells below the top tier brought it to +16 %, of which the extra face updates are most. The two versions give byte-identical output on plane_h10.

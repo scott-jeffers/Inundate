@@ -659,6 +659,7 @@ impl Geo {
         let mut changed: Vec<Vec<usize>> = vec![Vec::new(); levels_n];
         let mut dirty = vec![false; b.cells.len()];
         let (mut fell, mut visit, mut seen) = (Vec::new(), Vec::new(), vec![false; b.cells.len()]);
+        let mut seeds = Vec::new();
         // The end of the steps of tiers 0 to `m_max`: each such cell takes its source over its
         // step and its pending transfers, and its new level.
         let end_steps = |m_max: usize,
@@ -711,7 +712,15 @@ impl Geo {
                 let (a, w) = f.section.volume_slope(lvl(f.from, k).max(lvl(f.to, k)));
                 let lim = if a > 0.0 && w > 0.0 {
                     let h = a / w;
-                    opts.cfl * f.cfl_length / ((g * h).sqrt() + (q.get(k) / a).abs())
+                    // A film carries no advection and sets no speed limit (spec 4.3, as the
+                    // implicit surface's Courant limit): its flow over a vanishing area is
+                    // no speed, and the outflow limiter keeps its cell from going below empty.
+                    let u = if h >= SD_FILM_DEPTH {
+                        (q.get(k) / a).abs()
+                    } else {
+                        0.0
+                    };
+                    opts.cfl * f.cfl_length / ((g * h).sqrt() + u)
                 } else {
                     // A dry face may wet before its next update: by the water of a cell
                     // beside it, or the rain on one over the rest of the sync step. Its
@@ -757,16 +766,33 @@ impl Geo {
             };
             let delta = left / (cycles * span);
             rep.min_base_dt = rep.min_base_dt.min(delta);
-            // Tiers: the highest each cell's limit allows, then no more than one above any
-            // neighbour's. The second is the fixed point `m_c = min_d (m*_d + dist(c, d))`,
-            // which `levels - 1` Jacobi sweeps reach (a tier never exceeds `levels - 1`). The
-            // sweeps here work in place: a value read during a sweep is the neighbour's value
-            // from that sweep or the one before, never above the Jacobi iterate, and never
-            // below the fixed point, so after `levels - 1` sweeps every tier is the fixed point,
-            // whatever the timing. A cell can only fall if a neighbour fell in the last sweep,
-            // so after the first sweep only those cells, and cells on the block's edge, are
-            // visited.
+            // Tiers, in two passes of in-place min sweeps (design Section 2).
+            //
+            // 1. Reach. A wave leaving a cell of tier `m` at its stable speed crosses up to
+            //    `reach(m) = ⌈α 2^(M−1−m)⌉` cells (at most 14) in a cycle, so every cell within
+            //    that many rings takes a tier no higher than `m`. Each cell keeps, for each
+            //    tier `m`, its distance in rings to the nearest cell whose own tier is `m` or
+            //    lower, up to 15 (four bits each in `sh.reach`); a sweep takes, tier by tier,
+            //    the least of its own and its neighbours' plus one. That is a min-plus fixed
+            //    point, reached in `reach(0)` sweeps. A cell's tier is then the least `m`
+            //    whose distance is within `reach(m)`.
+            // 2. Smoothing: no more than one above any neighbour, the fixed point
+            //    `m_c = min_d (m_d + dist(c, d))`, reached in `M − 1` sweeps.
+            //
+            // The sweeps work in place: a value read during a sweep is the neighbour's value
+            // from that sweep or the one before, never above the Jacobi iterate and never below
+            // the fixed point, so after the sweeps every value is the fixed point whatever the
+            // timing. A cell can only fall if a neighbour fell in the last sweep, so after the
+            // first sweep only those cells, and cells on the block's edge, are visited.
             let tiers = &sh.tier;
+            let dist = &sh.reach;
+            // `reach(m)` for each tier, once per cycle.
+            let mut reach = [0u64; 16];
+            for (m, r) in reach.iter_mut().enumerate().take(levels as usize) {
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let x = (opts.cfl * f64::from(1u32 << (levels as usize - 1 - m))).ceil() as u64;
+                *r = x.min(14);
+            }
             for c in b.cells.clone() {
                 let r = sh.cell_dt.get(c) / delta;
                 let m = if r.is_finite() {
@@ -774,8 +800,46 @@ impl Geo {
                 } else {
                     levels - 1
                 };
-                tiers[c].store(m, Relaxed);
+                // Distance 0 for tiers `m` and above, 15 (none within reach) below.
+                let mut d = 0u64;
+                for j in 0..m {
+                    d |= 15 << (4 * j);
+                }
+                dist[c].store(d, Relaxed);
+                if m + 1 < levels {
+                    seeds.push(c);
+                }
             }
+            // Lanes of the tiers in use, and their low bits.
+            let lanes = if levels >= 16 {
+                u64::MAX
+            } else {
+                (1u64 << (4 * levels)) - 1
+            };
+            let ones = 0x1111_1111_1111_1111u64 & lanes;
+            let spread = |c: usize| -> bool {
+                let old = dist[c].load(Relaxed);
+                if old == 0 {
+                    return false; // tier 0: nothing nearer
+                }
+                // Lane-wise least of the neighbours' distances, then one more ring
+                // (saturating at 15), then the least of that and the cell's own.
+                let mut near = u64::MAX;
+                for &n in &self.nbr[self.adj_start[c]..self.adj_start[c + 1]] {
+                    if n != usize::MAX {
+                        near = nibble_min(near, dist[n].load(Relaxed));
+                    }
+                }
+                let full = ((near & 0x7777_7777_7777_7777) + 0x1111_1111_1111_1111)
+                    & near
+                    & 0x8888_8888_8888_8888;
+                let next = (near + (ones & !(full >> 3))) & lanes;
+                let d = nibble_min(old, next);
+                if d != old {
+                    dist[c].store(d, Relaxed);
+                }
+                d != old
+            };
             let lower = |c: usize| -> bool {
                 let old = tiers[c].load(Relaxed);
                 let mut m = old;
@@ -789,30 +853,49 @@ impl Geo {
                 }
                 m < old
             };
-            fell.clear();
-            for sweep in 1..levels {
-                sh.barrier.wait();
-                if sweep == 1 {
-                    fell.extend(b.cells.clone().filter(|&c| lower(c)));
-                    continue;
-                }
-                visit.clear();
-                for &c in b.edge.iter().chain(&fell) {
-                    for &n in std::iter::once(&c)
-                        .chain(&self.nbr[self.adj_start[c]..self.adj_start[c + 1]])
-                    {
-                        if mine(n) && !seen[n - base] {
-                            seen[n - base] = true;
-                            visit.push(n);
+            #[allow(clippy::cast_possible_truncation)]
+            for (pass, sweeps) in [(0, reach[0] as u32), (1, levels - 1)] {
+                let rule: &dyn Fn(usize) -> bool = if pass == 0 { &spread } else { &lower };
+                if pass == 1 {
+                    // Distances to tiers, each block its own cells, once every block's reach
+                    // sweeps are done.
+                    sh.barrier.wait();
+                    for c in b.cells.clone() {
+                        let d = dist[c].load(Relaxed);
+                        let m = (0..levels)
+                            .find(|&j| (d >> (4 * j)) & 15 <= reach[j as usize])
+                            .unwrap_or(levels - 1);
+                        tiers[c].store(m, Relaxed);
+                        // Only a tier two below the top lowers a neighbour.
+                        if m + 2 < levels {
+                            seeds.push(c);
                         }
                     }
                 }
-                visit.sort_unstable();
-                fell.clear();
-                for &c in &visit {
-                    seen[c - base] = false;
-                    if lower(c) {
-                        fell.push(c);
+                // The first sweep visits the seeds and their neighbours: a cell none of whose
+                // neighbours is a seed already holds the fixed point's value.
+                std::mem::swap(&mut fell, &mut seeds);
+                seeds.clear();
+                for _ in 1..=sweeps {
+                    sh.barrier.wait();
+                    visit.clear();
+                    for &c in b.edge.iter().chain(&fell) {
+                        for &n in std::iter::once(&c)
+                            .chain(&self.nbr[self.adj_start[c]..self.adj_start[c + 1]])
+                        {
+                            if mine(n) && !seen[n - base] {
+                                seen[n - base] = true;
+                                visit.push(n);
+                            }
+                        }
+                    }
+                    visit.sort_unstable();
+                    fell.clear();
+                    for &c in &visit {
+                        seen[c - base] = false;
+                        if rule(c) {
+                            fell.push(c);
+                        }
                     }
                 }
             }
@@ -886,12 +969,27 @@ impl Geo {
                             // solved exactly. It holds a face at its friction balance at
                             // any step, and it acts on the first step of a face that starts
                             // from rest, where friction lagged from `|Q^k| = 0` is none.
-                            let c = g * dtm * f.n2 / (a * r * cbrt_pos(r));
                             let p = qk - g * a * dtm * grad;
-                            qk = 2.0 * p / (1.0 + (1.0 + 4.0 * c * p.abs()).sqrt());
+                            // On a film so thin that `A R^{4/3}` underflows, friction holds
+                            // the flow at rest; without friction there is no term (the
+                            // quotient would be 0 / 0, a NaN that emptied the cell).
+                            let den = a * r * cbrt_pos(r);
+                            qk = if f.n2 == 0.0 {
+                                p
+                            } else if den > 0.0 && den.is_normal() {
+                                let c = g * dtm * f.n2 / den;
+                                2.0 * p / (1.0 + (1.0 + 4.0 * c * p.abs()).sqrt())
+                            } else {
+                                0.0
+                            };
                             if fr.primary() {
-                                let lim =
-                                    opts.cfl * f.cfl_length / ((g * r).sqrt() + (qk / a).abs());
+                                let lim = opts.cfl * f.cfl_length
+                                    / ((g * r).sqrt()
+                                        + if r >= SD_FILM_DEPTH {
+                                            (qk / a).abs()
+                                        } else {
+                                            0.0
+                                        });
                                 face_dt.set(k, lim);
                                 if lim < dtm {
                                     rep.over_limit += 1;
@@ -1069,6 +1167,20 @@ impl FromIterator<f64> for Floats {
     }
 }
 
+/// The lane-wise least of two words of sixteen four-bit lanes.
+fn nibble_min(a: u64, b: u64) -> u64 {
+    const LOW: u64 = 0x0F0F_0F0F_0F0F_0F0F;
+    const HIGH: u64 = 0x8080_8080_8080_8080;
+    // Even and odd lanes apart, each in an eight-bit lane with a spare top bit: `a - b` with
+    // that bit set leaves it set where `a >= b`.
+    let half = |x: u64, y: u64| {
+        let ge = (((x | HIGH) - y) & HIGH) >> 7;
+        let take_y = ge * 0xFF;
+        (y & take_y) | (x & !take_y)
+    };
+    half(a & LOW, b & LOW) | (half((a >> 4) & LOW, (b >> 4) & LOW) << 4)
+}
+
 /// The state the blocks of one [`ExplicitSurface::advance`] share.
 #[derive(Debug)]
 struct Shared {
@@ -1080,6 +1192,9 @@ struct Shared {
     face_dt: Floats,
     cell_dt: Floats,
     tier: Vec<AtomicU32>,
+    /// Per cell, its distance in rings (four bits per tier) to the nearest cell of each
+    /// tier or lower, while tiers are assigned.
+    reach: Vec<AtomicU64>,
     factor: Floats,
     unmet: Floats,
     /// Whether any cell has an unmet sink in this sync step.
@@ -1238,6 +1353,7 @@ impl Plan {
             face_dt: Floats::filled(nf, f64::INFINITY),
             cell_dt: Floats::filled(nc, 0.0),
             tier: (0..nc).map(|_| AtomicU32::new(0)).collect(),
+            reach: (0..nc).map(|_| AtomicU64::new(0)).collect(),
             factor: Floats::filled(nc, 1.0),
             unmet: Floats::filled(nc, 0.0),
             any_unmet: AtomicBool::new(false),
@@ -1435,6 +1551,21 @@ mod tests {
                 corner: [[None, None], [None, None]],
             }],
             ..Network::default()
+        }
+    }
+
+    #[test]
+    fn nibble_min_is_the_least_of_each_lane() {
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        for _ in 0..2000 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let y = x.rotate_left(29) ^ 0x5555_AAAA_0F0F_F0F0;
+            let want = (0..16).fold(0u64, |acc, j| {
+                acc | (((x >> (4 * j)) & 15).min((y >> (4 * j)) & 15) << (4 * j))
+            });
+            assert_eq!(nibble_min(x, y), want);
         }
     }
 

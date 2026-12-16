@@ -126,9 +126,19 @@ job_ea() {  # id
   score "$1" --results "$OUT/ea/$1.csv"
 }
 
+# EA Test 5 (A2C-EA5, valley flooding; scripts/ea5_inputs.py): about a minute on the explicit
+# surface, seven on the implicit one, which SKIP_SLOW skips.
+job_ea5() {
+  "$INUNDATE" couple "$OUT/ea/A2C-EA5.json" ${INUNDATE_FLAGS:-} ${COUPLE_FLAGS:-} --out "$OUT/ea/A2C-EA5.csv"
+  score A2C-EA5 --results "$OUT/ea/A2C-EA5.csv"
+}
+EA5=1
+case " ${COUPLE_FLAGS:-} " in *" --implicit-surface "*) [ -n "${SKIP_SLOW:-}" ] && EA5= ;; esac
+
 # Inputs written by scripts, before any job starts.
 mkdir -p "$OUT/a2a010" "$OUT/a2a020" "$OUT/a1f" "$OUT/ea"
 python3 scripts/ea_inputs.py "$BENCH" "$OUT/ea"
+[ -n "$EA5" ] && python3 scripts/ea5_inputs.py "$BENCH" "$OUT/ea"
 PYTHONPATH="$BENCH" python3 scripts/a2a010_inputs.py "$OUT/a2a010"
 python3 scripts/a2a020_inputs.py "$OUT/a2a020"
 PYTHONPATH="$BENCH" python3 scripts/a1f_inputs.py "$OUT/a1f"
@@ -136,6 +146,7 @@ PYTHONPATH="$BENCH" python3 scripts/a1f_inputs.py "$OUT/a1f"
 
 # Longest first, so the slowest case starts at once.
 [ -z "${SKIP_SLOW:-}" ] && launch A2C-EA4 job_ea4
+[ -n "$EA5" ] && launch A2C-EA5 job_ea5
 launch A2C-EA2 job_ea A2C-EA2
 launch A2A-001 job_a2a001
 launch A2A-020 job_a2a020

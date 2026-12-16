@@ -14,7 +14,7 @@ GATE = Path(__file__).with_name("check_scorecards.py")
 EXPECTED = [
     "A1D-001", "A1D-002", "A1D-003", "A1D-004", "A1D-005", "A1P-001", "A1P-010", "A2A-001", "A2A-010", "A2A-020",
     "A12-010", "A12-011", "A12-012", "A1F-001", "A1F-043", "A1F-040", "A1F-020", "A1F-041",
-    "A2C-EA1", "A2C-EA2",
+    "A2C-EA1", "A2C-EA2", "A2C-EA5",
 ]
 ACCURATE_ONLY = ["A1F-010", "A1F-011", "A1F-042"]
 
@@ -48,6 +48,11 @@ def main():
     assert gate(fresh[:-1] + [(ACCURATE_ONLY[-1], "new", False, False)], "new") == 1, \
         "an inaccurate accurate-only card fails"
     assert gate(fresh, "new", "implicit") == 0, "no case is expected on one surface only"
+    no_ea5 = [card for card in fresh if card[0] != "A2C-EA5"]
+    assert gate(no_ea5, "new") == 1, "A2C-EA5 is expected on the explicit surface"
+    assert gate(no_ea5, "new", "implicit") == 0, "A2C-EA5 is optional on the implicit surface"
+    assert gate(no_ea5 + [("A2C-EA5", "new", False)], "new", "implicit") == 1, \
+        "a failed optional card fails"
     print("check_scorecards tests passed")
 
 

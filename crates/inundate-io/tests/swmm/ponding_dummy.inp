@@ -1,0 +1,63 @@
+[TITLE]
+;;Inundate: EPA SWMM ponding (ALLOW_PONDING with a ponded area) and a DUMMY link (tests/inp_swmm.rs)
+
+[OPTIONS]
+FLOW_UNITS           CFS
+FLOW_ROUTING         DYNWAVE
+LINK_OFFSETS         DEPTH
+ALLOW_PONDING        YES
+START_DATE           01/01/2020
+START_TIME           00:00:00
+REPORT_START_DATE    01/01/2020
+REPORT_START_TIME    00:00:00
+END_DATE             01/01/2020
+END_TIME             04:00:00
+REPORT_STEP          00:05:00
+ROUTING_STEP         0:00:02
+VARIABLE_STEP        0
+INERTIAL_DAMPING     PARTIAL
+MIN_SURFAREA         12.566
+
+[REPORT]
+NODES ALL
+LINKS ALL
+
+[JUNCTIONS]
+;; JP: 6 ft deep, 2,000 ft2 ponded area, drained by a 1 ft pipe that cannot carry the peak
+;; JF: the same without a ponded area, which floods (loses its excess)
+;; JD: a sump at elevation 80 whose DUMMY link lifts everything it receives to JE
+JP 100 6 0 0 2000
+JF 100 6 0 0 0
+JD 80 0 0 0 0
+JE 99 6 0 0 0
+
+[OUTFALLS]
+OP 98 FREE NO
+OF 98 FREE NO
+OE 97 FREE NO
+
+[CONDUITS]
+CP JP OP 400 0.013 0 0 0 0
+CF JF OF 400 0.013 0 0 0 0
+CD JD JE 300 0.013 1 0 0 0
+CE JE OE 400 0.013 0 0 0 0
+
+[XSECTIONS]
+CP CIRCULAR 1 0 0 0 1
+CF CIRCULAR 1 0 0 0 1
+CD DUMMY 0 0 0 0 1
+CE CIRCULAR 1.5 0 0 0 1
+
+[INFLOWS]
+JP FLOW HYD FLOW 1.0 1.0 0
+JF FLOW HYD FLOW 1.0 1.0 0
+JD FLOW HYD2 FLOW 1.0 1.0 0
+
+[TIMESERIES]
+HYD 0 0
+HYD 0.5 12
+HYD 1.0 12
+HYD 1.5 0
+HYD2 0 0
+HYD2 1.0 4
+HYD2 2.0 0

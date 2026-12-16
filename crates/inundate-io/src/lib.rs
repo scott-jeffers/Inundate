@@ -91,6 +91,10 @@ struct RawJunction {
     /// An interior point of a split conduit: no shaft of its own.
     #[serde(skip)]
     interior: bool,
+    /// EPA SWMM ponding (`ALLOW_PONDING`, spec 8), set by the `.inp` reader: above this level,
+    /// m, the junction's plan area is this area, m².
+    #[serde(skip)]
+    pond: Option<(f64, f64)>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -362,8 +366,15 @@ const PUMP_STEP_RAMP: f64 = 1e-3;
 
 /// A step curve as a continuous table: EPA SWMM's `table_intervalLookup` gives `Q_i` for
 /// `x_{i−1} ≤ x < x_i` and holds the last; each step is a ramp over the `PUMP_STEP_RAMP`
-/// below it.
+/// below it. A point between two equal flows is no step, and is dropped first: the lookup is
+/// unchanged, and it may lie closer than the ramp to the next.
 fn steps_to_ramps(pts: &[(f64, f64)]) -> Result<Vec<(f64, f64)>, String> {
+    let pts: Vec<(f64, f64)> = pts
+        .iter()
+        .enumerate()
+        .filter(|&(i, p)| pts.get(i + 1).is_none_or(|n| n.1 != p.1))
+        .map(|(_, p)| *p)
+        .collect();
     if pts.len() == 1 {
         return Ok(vec![pts[0]]);
     }
@@ -599,6 +610,7 @@ fn split_conduits(raw: &mut RawNetwork, dx: f64) -> Result<(), ModelError> {
                 invert: z0 + f * (z1 - z0),
                 max_depth: None,
                 interior: true,
+                pond: None,
             });
         }
         for k in 0..n {
@@ -663,10 +675,21 @@ fn build_model(mut raw: RawNetwork) -> Result<Model, ModelError> {
         node_inverts.push(j.invert);
         node_init.push(0.0);
         node_own.push((!j.interior).then(|| {
-            VolumeFn::Prismatic(Prismatic::new(
-                j.invert,
-                raw.junction_area.unwrap_or(JUNCTION_AREA_M2),
-            ))
+            let shaft = raw.junction_area.unwrap_or(JUNCTION_AREA_M2);
+            let own = VolumeFn::Prismatic(Prismatic::new(j.invert, shaft));
+            match j.pond {
+                // Above its full depth a ponded junction's plan area is its ponded area (EPA
+                // SWMM 5.2.4 node.c, node_getPondedArea): the conduits are full there, so the
+                // shaft is widened by the difference. A ponded area below the shaft's leaves it.
+                Some((level, area)) if area > shaft => VolumeFn::Sum(
+                    vec![
+                        own,
+                        VolumeFn::Prismatic(Prismatic::new(level, area - shaft)),
+                    ]
+                    .into(),
+                ),
+                _ => own,
+            }
         }));
     }
     for st in &raw.storages {
@@ -1469,6 +1492,17 @@ pub fn read_state(text: &str) -> Result<(f64, State), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A point between two equal flows of a step curve is no step: dropping it leaves EPA
+    /// SWMM's interval lookup unchanged, and lets a curve with such a point 0.1 mm from a
+    /// step be read (Benchmark1D2D B-RTC-001's `U435_C_Pplu`).
+    #[test]
+    fn step_curves_drop_points_between_equal_flows() {
+        let pts = [(0.0, 0.0), (1.4329, 0.0), (1.433, 0.284), (10.0, 0.284)];
+        let r = steps_to_ramps(&pts).expect("reads");
+        assert_eq!(r, vec![(1.4329 - PUMP_STEP_RAMP, 0.0), (1.4329, 0.284)]);
+        assert!(steps_to_ramps(&[(0.0, 0.0), (1.4329, 0.1), (1.433, 0.284)]).is_err());
+    }
 
     /// A step function's mean: each value over its step, zero outside.
     #[test]

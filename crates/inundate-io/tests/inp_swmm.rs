@@ -1171,3 +1171,49 @@ fn local_losses_raise_the_grade_line_as_epa_swmm_does() {
         "ungated dead end"
     );
 }
+
+/// Spec 8: EPA SWMM's ponding and DUMMY links (`ponding_dummy.inp`). A junction with a ponded
+/// area holds its excess over that area and drains it back: its peak stands within 3 % of EPA
+/// SWMM 5.2.4's (14.13 against 13.84 ft) and its pipe carries the same volume within 0.5 %.
+/// The same junction without a ponded area floods. A DUMMY link passes all the water reaching
+/// its sump, which stays dry, uphill to the next junction, as in EPA SWMM
+/// (`docs/results/inp-ponding-dummy.md`).
+#[test]
+fn ponded_junctions_and_dummy_links_behave_as_in_epa_swmm() {
+    use inundate_io::inp::simulate_inp;
+    let mut im = parse_inp(include_str!("swmm/ponding_dummy.inp"), Some(150.0)).expect("parses");
+    let mut state = im.model.initial_state();
+    let (csv, sum) = simulate_inp(&mut im, &mut state, 5.0, 0.9).expect("runs");
+    assert!(sum.mass_error < 1e-4, "{sum:?}");
+    let swmm = include_str!("swmm/ponding_dummy.report.csv");
+    // Peak (column 3 depth, 4 flow) and sum over the 5-minute reports of an element.
+    let stats = |text: &str, id: &str, col: usize| -> (f64, f64) {
+        text.lines()
+            .skip(1)
+            .filter_map(|l| {
+                let f: Vec<&str> = l.split(',').collect();
+                (f[1] == id).then(|| f[col].parse::<f64>().unwrap_or(0.0))
+            })
+            .fold((0.0_f64, 0.0), |(m, s), v| (m.max(v), s + v))
+    };
+    let (ours, theirs) = (stats(&csv, "JP", 3).0, stats(swmm, "JP", 3).0);
+    assert!(
+        ours > 13.0 && (ours - theirs).abs() < 0.03 * theirs,
+        "JP {ours} vs {theirs}"
+    );
+    let (ours, theirs) = (stats(&csv, "CP", 4).1, stats(swmm, "CP", 4).1);
+    assert!(
+        (ours - theirs).abs() < 0.005 * theirs,
+        "CP volume {ours} vs {theirs}"
+    );
+    assert!(
+        (stats(&csv, "JF", 3).0 - 6.0).abs() < 0.01,
+        "JF floods at its rim"
+    );
+    let (ours, theirs) = (stats(&csv, "CD", 4), stats(swmm, "CD", 4));
+    assert!(
+        (ours.1 - theirs.1).abs() < 0.005 * theirs.1,
+        "CD volume {ours:?} vs {theirs:?}"
+    );
+    assert!(stats(&csv, "JD", 3).0 < 0.01, "the sump stays dry");
+}

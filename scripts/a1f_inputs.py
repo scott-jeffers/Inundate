@@ -1,6 +1,7 @@
 """Writes Inundate strip models (one cell wide) for Benchmark1D2D's 1D free-surface cases
 A1F-001 (MacDonald M1), A1F-040 (SWASHES subcritical bump), A1F-043 (lake at rest with an
-emerged bump) and A1F-010 (Ritter dam break), one file per grid.
+emerged bump), A1F-042 (SWASHES bump with a shock), A1F-010 (Ritter dam break) and A1F-011
+(Stoker dam break), one file per grid.
 
 Beds come from each case's own reference module; boundary values from its params.json.
 Run with the benchmark checkout on PYTHONPATH:
@@ -19,10 +20,10 @@ out = Path(sys.argv[1])
 out.mkdir(parents=True, exist_ok=True)
 
 
-def write(case, dx, length, bed_points, n, left, right, t_end, every, g=9.81, **init):
+def write(case, dx, length, bed_points, n, left, right, t_end, every, g=9.81, x0=0.0, **init):
     model = {
         "surface": {
-            "x0": 0.0, "x1": length, "y0": 0.0, "y1": dx, "cell_size": dx, "manning_n": n,
+            "x0": x0, "x1": x0 + length, "y0": 0.0, "y1": dx, "cell_size": dx, "manning_n": n,
             "bed": {"type": "profile_x", "points": bed_points},
             "boundaries": {"left": left, "right": right, "top": "wall", "bottom": "wall"},
             **init,
@@ -54,8 +55,18 @@ for dx in (0.2, 0.1, 0.05):
           {"type": "unit_inflow", "q": 4.42}, {"type": "depth", "depth": 2.0},
           300.0, 300.0, initial_level=2.0)
     write("A1F-043", dx, 25.0, bump, 0.0, "wall", "wall", 100.0, 100.0, initial_level=0.1)
+    write("A1F-042", dx, 25.0, bump, 0.0,
+          {"type": "unit_inflow", "q": 0.18}, {"type": "depth", "depth": 0.33},
+          300.0, 300.0, initial_level=0.33)
 
 # Ritter: flat, frictionless, 2 km, 1 m of water behind a dam at x = 1000 m.
 for dx in (10.0, 5.0, 2.5, 1.25):
     write("A1F-010", dx, 2000.0, [[0.0, 0.0], [2000.0, 0.0]], 0.0, "wall", "wall", 60.0, 5.0,
           initial_level_x=[[0.0, 1.0], [1000.0, 1.0], [1000.0 + 1e-9, -1.0], [2000.0, -1.0]])
+
+# Stoker: flat, frictionless, from -1000 to 1000 m, 1 m of water behind a dam at x = 0 and
+# 0.1 m beyond it. In 30 s neither wave reaches 100 m from the dam, so walls stand in for the
+# case's transmissive edges.
+for dx in (10.0, 5.0, 2.5, 1.25):
+    write("A1F-011", dx, 2000.0, [[-1000.0, 0.0], [1000.0, 0.0]], 0.0, "wall", "wall", 30.0, 5.0,
+          x0=-1000.0, initial_level_x=[[-1000.0, 1.0], [0.0, 1.0], [1e-9, 0.1], [1000.0, 0.1]])

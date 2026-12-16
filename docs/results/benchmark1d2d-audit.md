@@ -53,7 +53,7 @@ Drafts whose inputs are not yet built or not redistributable: A1F-030, A1F-110, 
 ## Order of work
 
 1. The explicit surface's dry-bed front (done: `explicit-surface.md` Update 14).
-2. A1F-011 and A1F-042 into the gate, with their accuracy checked even while their convergence is open, so that a change like the one Update 14 fixes fails the gate.
+2. A1F-011 and A1F-042 into the gate, with their accuracy checked even while their convergence is open, so that a change like the one Update 14 fixes fails the gate (done: `ACCURATE_ONLY` in `scripts/check_scorecards.py`, with A1F-010 moved there from `KNOWN_FAILING`; both surfaces pass it).
 3. Edge conditions: free outflow (A1F-041), supercritical inflow (A1F-020, A2A-020), a level in time (EA1); EA1 and EA2 inputs.
 4. The gate's benchmark pin moved to the benchmark's head.
 5. Force mains (A1P-001, A1P-010).

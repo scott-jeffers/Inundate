@@ -139,6 +139,7 @@ pub fn build_with_n(
                 prev: (i > 0).then(|| xf(i - 1, j)),
                 next: (i + 2 < grid.nx).then(|| xf(i + 1, j)),
                 beyond: [None, None],
+                beyond_speed: [None, None],
                 // Transverse (y) neighbours, for the cross terms: positive northwards.
                 side: [
                     (j > 0).then(|| xf(i, j - 1)),
@@ -175,6 +176,7 @@ pub fn build_with_n(
                 prev: (j > 0).then(|| yf(i, j - 1)),
                 next: (j + 2 < grid.ny).then(|| yf(i, j + 1)),
                 beyond: [None, None],
+                beyond_speed: [None, None],
                 // Transverse (x) neighbours, for the cross terms: positive eastwards.
                 side: [
                     (i > 0).then(|| yf(i - 1, j)),

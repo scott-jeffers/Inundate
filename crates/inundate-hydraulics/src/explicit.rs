@@ -129,6 +129,7 @@ struct EFace {
     prev: Option<usize>,
     next: Option<usize>,
     beyond: [Option<f64>; 2],
+    beyond_speed: [Option<f64>; 2],
     side: [Option<usize>; 2],
     corner: [[Option<usize>; 2]; 2],
     /// The face's own ends and section, kept for a face another solver moves (whose `from`,
@@ -248,6 +249,7 @@ impl ExplicitSurface {
                     prev: None,
                     next: None,
                     beyond: [None, None],
+                    beyond_speed: [None, None],
                     side: [None, None],
                     corner: [[None, None], [None, None]],
                     ends: (from, to),
@@ -274,6 +276,7 @@ impl ExplicitSurface {
                 prev: f.prev,
                 next: f.next,
                 beyond: f.beyond,
+                beyond_speed: f.beyond_speed,
                 side: f.side,
                 corner: f.corner,
                 ends: (from, to),
@@ -550,7 +553,7 @@ impl Geo {
         // known edge inflow enters at this face's area; a wall carries nothing.
         let beyond = |side: usize, end: Side| match (end, f.beyond[side]) {
             (Side::Head(_), _) => (q, u),
-            (Side::Cell(_), Some(b)) => (b, b / a),
+            (Side::Cell(_), Some(b)) => (b, f.beyond_speed[side].unwrap_or(b / a)),
             (Side::Cell(_), None) => (0.0, 0.0),
         };
         let (q_prev, u_prev) = f
@@ -1547,6 +1550,7 @@ mod tests {
                 prev: None,
                 next: None,
                 beyond: [None, None],
+                beyond_speed: [None, None],
                 side: [None, None],
                 corner: [[None, None], [None, None]],
             }],
@@ -1620,6 +1624,7 @@ mod tests {
             prev: None,
             next: None,
             beyond: [None, None],
+            beyond_speed: [None, None],
             side: [None, None],
             corner: [[None, None], [None, None]],
         };

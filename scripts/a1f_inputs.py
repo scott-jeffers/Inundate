@@ -1,7 +1,7 @@
 """Writes Inundate strip models (one cell wide) for Benchmark1D2D's 1D free-surface cases
 A1F-001 (MacDonald M1), A1F-040 (SWASHES subcritical bump), A1F-043 (lake at rest with an
-emerged bump), A1F-042 (SWASHES bump with a shock), A1F-010 (Ritter dam break) and A1F-011
-(Stoker dam break), one file per grid.
+emerged bump), A1F-042 (SWASHES bump with a shock), A1F-010 (Ritter dam break), A1F-011 (Stoker dam break)
+and A1F-020 (Bélanger jump), one file per grid.
 
 Beds come from each case's own reference module; boundary values from its params.json.
 Run with the benchmark checkout on PYTHONPATH:
@@ -73,3 +73,15 @@ for dx in (10.0, 5.0, 2.5, 1.25):
 for dx in (10.0, 5.0, 2.5, 1.25):
     write("A1F-011", dx, 2000.0, [[-1000.0, 0.0], [1000.0, 0.0]], 0.0, "wall", "wall", 30.0, 5.0,
           x0=-1000.0, initial_level_x=[[-1000.0, 1.0], [0.0, 1.0], [1e-9, 0.1], [1000.0, 0.1]])
+
+# Bélanger: a standing jump on a flat frictionless bed, 100 m. Supercritical inflow h1 = 0.2 m
+# at Fr 2.5 (depth and discharge both set); the sequent depth held downstream; the exact step
+# at x = 50 m to start.
+h1 = 0.2
+q1 = 2.5 * (9.81 * h1) ** 0.5 * h1
+h2 = 0.5 * h1 * ((1.0 + 8.0 * 2.5**2) ** 0.5 - 1.0)
+for dx in (2.0, 1.0, 0.5, 0.25):
+    write("A1F-020", dx, 100.0, [[0.0, 0.0], [100.0, 0.0]], 0.0,
+          {"type": "supercritical_inflow", "q": q1, "depth": h1}, {"type": "depth", "depth": h2},
+          200.0, 10.0, initial_level_x=[[0.0, h1], [50.0, h1], [50.0 + 1e-9, h2], [100.0, h2]],
+          initial_unit_discharge=[q1, 0.0])

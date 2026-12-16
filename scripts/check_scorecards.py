@@ -32,6 +32,8 @@ ACCURATE_ONLY = {
     "A1F-010": "docs/results/stage2a-wetting-front.md",
     "A1F-011": "docs/results/benchmark1d2d-audit.md",
     "A1F-042": "docs/results/benchmark1d2d-audit.md",
+    # Exact on every grid (round-off): the scorer gives no convergence verdict.
+    "A1F-020": "docs/results/benchmark1d2d-audit.md",
 }
 KNOWN_FAILING = {
     "B-EXTRAN-001": "docs/results/stage1b-extran.md",

@@ -77,14 +77,15 @@ job_a2a010() {
     --refinement "$OUT/a2a010/A2A-010_dx50.0.csv" "$OUT/a2a010/A2A-010_dx25.0.csv" \
     "$OUT/a2a010/A2A-010_dx12.5.csv" "$OUT/a2a010/A2A-010_dx6.25.csv"
 }
-# 1D free-surface cases as strips one cell wide (scripts/a1f_inputs.py). A1F-010's convergence
-# is not yet verified (docs/results/stage2a-wetting-front.md); the gate lists it as a known
-# failure. A1F-010 fixes the Courant number across its refinement study (`fixed_courant: 0.5`
-# in the case); the wave limit of spec 4.4 does that.
+# 1D free-surface cases as strips one cell wide (scripts/a1f_inputs.py). The convergence of
+# A1F-010, A1F-011 and A1F-042 is not yet verified (docs/results/stage2a-wetting-front.md,
+# docs/results/benchmark1d2d-audit.md); the gate checks their accuracy only. The dam breaks
+# fix the Courant number across their refinement studies (`fixed_courant: 0.5` in the case);
+# the wave limit of spec 4.4 does that.
 job_a1f() {  # id, grids coarse to fine
   local id=$1; shift
   local fixed=() files=()
-  [ "$id" = A1F-010 ] && fixed=(--wave-courant 0.5)
+  case $id in A1F-010|A1F-011) fixed=(--wave-courant 0.5) ;; esac
   for dx in "$@"; do
     "$INUNDATE" couple "$OUT/a1f/${id}_dx$dx.json" "${fixed[@]}" ${INUNDATE_FLAGS:-} ${COUPLE_FLAGS:-} --out "$OUT/a1f/${id}_dx$dx.csv"
     files+=("$OUT/a1f/${id}_dx$dx.csv")
@@ -115,6 +116,8 @@ launch B-EXTRAN-001 job_extran
 launch A1F-010 job_a1f A1F-010 10.0 5.0 2.5 1.25
 launch A1F-001 job_a1f A1F-001 40.0 20.0 10.0 5.0
 launch A1F-043 job_a1f A1F-043 0.2 0.1 0.05
+launch A1F-042 job_a1f A1F-042 0.2 0.1 0.05
+launch A1F-011 job_a1f A1F-011 10.0 5.0 2.5 1.25
 launch A1D-001 job_1d A1D-001 track_a/1d_drainage/A1D-001_circular_pipe_normal_depth
 launch A1D-002 job_1d A1D-002 track_a/1d_drainage/A1D-002_surcharged_pipe_grade_line
 launch A1D-003 job_1d A1D-003 track_a/1d_drainage/A1D-003_storage_power_law_outlet

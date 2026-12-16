@@ -21,13 +21,20 @@ EXPECTED_PASS = [
 ]
 # Optional (slow) cases: checked when their scorecard exists.
 OPTIONAL_PASS = ["A2C-EA4"]
+# Accurate on their finest grid, convergence not yet verified: the gate fails if any of their
+# cards is not accurate, and notes when one becomes verified.
+ACCURATE_ONLY = {
+    "A1F-010": "docs/results/stage2a-wetting-front.md",
+    "A1F-011": "docs/results/benchmark1d2d-audit.md",
+    "A1F-042": "docs/results/benchmark1d2d-audit.md",
+}
 KNOWN_FAILING = {
     "B-EXTRAN-001": "docs/results/stage1b-extran.md",
-    "A1F-010": "docs/results/stage2a-wetting-front.md",
 }
 
 version = sys.argv[2] if len(sys.argv) > 2 else None
 cards = {}
+accurate = {}
 stale = []
 for path in Path(sys.argv[1]).rglob("*.scorecard.json"):
     card = json.loads(path.read_text())
@@ -37,7 +44,9 @@ for path in Path(sys.argv[1]).rglob("*.scorecard.json"):
     cid = card["test_id"].split("_")[0]
     # The finest-grid card is the one scored with --refinement; any card for the id that
     # passed counts, and any that failed is kept to report.
-    cards.setdefault(cid, []).append(bool((card.get("judgement") or {}).get("verified")))
+    j = card.get("judgement") or {}
+    cards.setdefault(cid, []).append(bool(j.get("verified")))
+    accurate.setdefault(cid, []).append(j.get("accurate") == "pass")
 
 bad = [f"stale scorecard {s}" for s in stale]
 for cid in EXPECTED_PASS:
@@ -48,11 +57,19 @@ for cid in EXPECTED_PASS:
 for cid in OPTIONAL_PASS:
     if cid in cards and not all(cards[cid]):
         bad.append(f"{cid}: failed")
+for cid, why in ACCURATE_ONLY.items():
+    if cid not in accurate:
+        bad.append(f"{cid}: no scorecard")
+    elif not all(accurate[cid]):
+        bad.append(f"{cid}: not accurate")
+    elif all(cards[cid]):
+        print(f"note: {cid} now verified; move it to EXPECTED_PASS ({why})")
 for cid, why in KNOWN_FAILING.items():
     if cid in cards and all(cards[cid]):
         print(f"note: {cid} now passes; move it out of KNOWN_FAILING ({why})")
 for line in bad:
     print(f"FAIL {line}")
 print(f"{len(EXPECTED_PASS) - len([b for b in bad if b.split(':')[0] in EXPECTED_PASS])}"
-      f"/{len(EXPECTED_PASS)} expected passes; known failures: {', '.join(KNOWN_FAILING)}")
+      f"/{len(EXPECTED_PASS)} expected passes; accurate, convergence open: "
+      f"{', '.join(ACCURATE_ONLY)}; known failures: {', '.join(KNOWN_FAILING)}")
 sys.exit(1 if bad else 0)

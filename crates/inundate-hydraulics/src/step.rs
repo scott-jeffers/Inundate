@@ -1259,8 +1259,8 @@ pub struct StepOptions {
     /// The advection scheme of 2D faces (spec 4.3).
     pub face_advection: FaceAdvection,
     /// A 2D face's flow area at its upwind cell's level, by the direction of its time-`n`
-    /// flow, as Stelling and Duinmeijer (2003) take it; `false` (the default): at the higher
-    /// of its two cells' levels (Bates et al. 2010). Spec 4.3.
+    /// flow, as Stelling and Duinmeijer (2003) take it (the default); `false`: at the higher
+    /// of its two cells' levels (Bates et al. 2010). Spec 3.2.
     pub upwind_face_depth: bool,
     /// An optional accuracy limit on 2D faces: `(|u| + √(g h)) Δt / L ≤ wave_courant` on every
     /// wet face, `h` its hydraulic depth (spec 4.4). Not needed for stability; for rapidly
@@ -1468,7 +1468,7 @@ impl Default for StepOptions {
             structure_theta: 0.5,
             g: STANDARD_GRAVITY,
             face_advection: FaceAdvection::StellingDuinmeijer,
-            upwind_face_depth: false,
+            upwind_face_depth: true,
             wave_courant: None,
             normal_flow_limit: None,
             swmm_momentum: false,

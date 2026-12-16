@@ -22,7 +22,7 @@ use inundate_hydraulics::culvert::InletControl;
 use inundate_hydraulics::newton::SolveError;
 use inundate_hydraulics::section::{critical_depth, normal_depth};
 use inundate_hydraulics::step::{
-    Conduit, End, Network, Rating, State, StepOptions, Structure, StructureKind, Weir,
+    Conduit, End, Losses, Network, Rating, State, StepOptions, Structure, StructureKind, Weir,
     conduit_depths, stable_dt, step,
 };
 use serde::Deserialize;
@@ -126,6 +126,12 @@ struct RawConduit {
     /// EPA SWMM's culvert code (spec 6.1), set by the `.inp` reader; 0 for none.
     #[serde(skip)]
     culvert: u32,
+    /// EPA SWMM's local losses (`[LOSSES]`, spec 3.1), set by the `.inp` reader.
+    #[serde(skip)]
+    losses: Losses,
+    /// A flap gate from EPA SWMM's `[LOSSES]`: no flow from `to` to `from` (spec 6.1).
+    #[serde(skip)]
+    flap_gate: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -616,6 +622,15 @@ fn split_conduits(raw: &mut RawNetwork, dx: f64) -> Result<(), ModelError> {
                 section: c.section.clone(),
                 // Inlet control acts at the culvert's inlet: its first segment.
                 culvert: if k == 0 { c.culvert } else { 0 },
+                // The entry loss at the first segment, the exit loss at the last, and the
+                // average loss shared by length (spec 3.1).
+                losses: Losses {
+                    entry: if k == 0 { c.losses.entry } else { 0.0 },
+                    exit: if k + 1 == n { c.losses.exit } else { 0.0 },
+                    avg: c.losses.avg / nf,
+                },
+                // A flap gate at the conduit's outlet end: its last segment.
+                flap_gate: c.flap_gate && k + 1 == n,
             });
         }
     }
@@ -745,9 +760,10 @@ fn build_model(mut raw: RawNetwork) -> Result<Model, ModelError> {
             n: c.n,
             z_from,
             z_to,
-            flap_gate: false,
+            flap_gate: c.flap_gate,
             closed: false,
             inlet_control,
+            losses: c.losses,
         });
         link_ids.push(c.id.clone());
         link_ends.push((c.from.clone(), c.to.clone()));

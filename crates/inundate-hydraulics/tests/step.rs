@@ -5,7 +5,8 @@
 use inundate_geom::{Circular, Prismatic, Section, VolumeFn, circle_area, circle_perimeter};
 use inundate_hydraulics::section::{critical_depth, normal_depth as section_normal_depth};
 use inundate_hydraulics::step::{
-    Conduit, ConduitAdvection, End, Momentum, Network, State, StepOptions, advance, stable_dt, step,
+    Conduit, ConduitAdvection, End, Losses, Momentum, Network, State, StepOptions, advance,
+    stable_dt, step,
 };
 use inundate_testkit::Rng;
 
@@ -41,6 +42,7 @@ fn random_network(rng: &mut Rng, n: usize) -> Network {
             flap_gate: false,
             closed: false,
             inlet_control: None,
+            losses: Default::default(),
         });
     }
     let volumes = (0..n)
@@ -335,6 +337,7 @@ fn draining_to_a_boundary_balances() {
             flap_gate: false,
             closed: false,
             inlet_control: None,
+            losses: Default::default(),
         });
         let mut s = State {
             eta: net
@@ -421,6 +424,7 @@ fn a1d001_normal_depth_by_time_stepping() {
                 flap_gate: false,
                 closed: false,
                 inlet_control: None,
+                losses: Default::default(),
             })
             .collect();
         conduits.shrink_to_fit();
@@ -510,6 +514,7 @@ fn a1d002_surcharged_grade_line_by_time_stepping() {
             flap_gate: false,
             closed: false,
             inlet_control: None,
+            losses: Default::default(),
         })
         .collect();
     let volumes: Vec<VolumeFn> = (0..5)
@@ -553,6 +558,95 @@ fn a1d002_surcharged_grade_line_by_time_stepping() {
     for i in 0..5 {
         let depth = s.eta[i] - inverts[i];
         let exact = reference[i] + if i == 0 { u * u / (2.0 * 9.80665) } else { 0.0 };
+        assert!((depth - exact).abs() < 1e-7, "S{i}: {depth} vs {exact}");
+    }
+    for q in &s.q {
+        assert!((q - qin).abs() < 1e-9, "flow {q}");
+    }
+}
+
+#[test]
+fn local_losses_raise_a_surcharged_grade_line() {
+    // Benchmark1D2D A1D-002 with local losses on every pipe.
+    // Benchmark1D2D A1D-002: five 0.6 m pipes, 100 m, n = 0.013, slope 0.001, 0.3 m³/s, to an
+    // outfall held at 101.5 m (invert 100.0 m). All pipes run full. Reference manhole depths
+    // (drainage.surcharged_pipe): S0..S4.
+    let reference = [
+        2.193_601_74,
+        2.054_881_39,
+        1.916_161_04,
+        1.777_440_69,
+        1.638_720_35,
+    ];
+    let (d, n, len, qin) = (0.6, 0.013, 100.0, 0.3);
+    let inverts: Vec<f64> = (0..5).map(|i| 100.5 - 0.1 * f64::from(i)).collect();
+    let conduits: Vec<Conduit> = (0..5)
+        .map(|i| Conduit {
+            from: End::Volume(i),
+            to: if i == 4 {
+                End::Head(101.5)
+            } else {
+                End::Volume(i + 1)
+            },
+            section: Section::circular(d),
+            length: len,
+            n,
+            z_from: inverts[i],
+            z_to: inverts[i] - 0.1,
+            flap_gate: false,
+            closed: false,
+            inlet_control: None,
+            losses: Losses {
+                entry: 0.5,
+                exit: 1.0,
+                avg: 0.3,
+            },
+        })
+        .collect();
+    let volumes: Vec<VolumeFn> = (0..5)
+        .map(|i| {
+            let mut att = vec![(inverts[i], d, len)];
+            if i > 0 {
+                att.push((inverts[i], d, len));
+            }
+            junction(inverts[i], 1.167, &att)
+        })
+        .collect();
+    let net = Network {
+        volumes,
+        conduits,
+        structures: Vec::new(),
+        faces: Vec::new(),
+    };
+    let mut src = vec![0.0; 5];
+    src[0] = qin;
+    let mut s = State {
+        eta: vec![101.5; 5],
+        q: vec![0.0; 5],
+        face_area: Vec::new(),
+        conduit_area: Vec::new(),
+    };
+    for _ in 0..20_000 {
+        let before = s.eta.clone();
+        step(&net, &mut s, &src, 5.0, &StepOptions::default()).expect("steps");
+        let change = s
+            .eta
+            .iter()
+            .zip(&before)
+            .fold(0.0_f64, |m, (a, b)| m.max((a - b).abs()));
+        if change < 1e-13 {
+            break;
+        }
+    }
+    // Each full pipe loses `(K_entry + K_exit + K_avg) u²/2g` on top of its friction (spec 3.1;
+    // EPA SWMM's dq5), the same at both ends and the middle of a full pipe: each manhole
+    // stands that much higher for every pipe below it.
+    let u = qin / circle_area(d, d);
+    let loss = 1.8 * u * u / (2.0 * 9.80665);
+    for i in 0..5 {
+        let depth = s.eta[i] - inverts[i];
+        #[allow(clippy::cast_precision_loss)]
+        let exact = reference[i] + (5 - i) as f64 * loss;
         assert!((depth - exact).abs() < 1e-7, "S{i}: {depth} vs {exact}");
     }
     for q in &s.q {
@@ -606,6 +700,7 @@ fn a1d005_backwater_through_manholes() {
             flap_gate: false,
             closed: false,
             inlet_control: None,
+            losses: Default::default(),
         })
         .collect();
     let volumes: Vec<VolumeFn> = (0..20)
@@ -706,6 +801,7 @@ fn backflow_fills_a_nearly_dry_storage() {
             flap_gate: false,
             closed: false,
             inlet_control: None,
+            losses: Default::default(),
         }],
         structures: Vec::new(),
         faces: Vec::new(),
@@ -767,6 +863,7 @@ fn normal_flow_limit_caps_a_steep_pipe_at_its_upstream_normal_flow() {
                 flap_gate: false,
                 closed: false,
                 inlet_control: None,
+                losses: Default::default(),
             }],
             structures: Vec::new(),
             faces: Vec::new(),
@@ -829,6 +926,7 @@ fn swmm_momentum_reproduces_epa_swmm_conduit_update() {
             flap_gate: false,
             closed: false,
             inlet_control: None,
+            losses: Default::default(),
         }],
         structures: Vec::new(),
         faces: Vec::new(),
@@ -907,6 +1005,7 @@ fn swmm_end_conditions_hold_an_offset_end_at_critical_depth() {
             flap_gate: false,
             closed: false,
             inlet_control: None,
+            losses: Default::default(),
         }],
         structures: Vec::new(),
         faces: Vec::new(),
@@ -970,6 +1069,7 @@ fn swmm_courant_limit_uses_swmm_mid_area() {
             flap_gate: false,
             closed: false,
             inlet_control: None,
+            losses: Default::default(),
         }],
         structures: Vec::new(),
         faces: Vec::new(),
@@ -1052,6 +1152,7 @@ fn upwinded_conduit_advection_keeps_a_near_critical_chain_steady() {
             flap_gate: false,
             closed: false,
             inlet_control: None,
+            losses: Default::default(),
         })
         .collect();
     let net = Network {
@@ -1172,6 +1273,7 @@ fn surcharged_reach_meets_a_free_surface_profile() {
             flap_gate: false,
             closed: false,
             inlet_control: None,
+            losses: Default::default(),
         })
         .collect();
     let volumes: Vec<VolumeFn> = (0..nseg)
@@ -1261,6 +1363,7 @@ fn a_conduit_film_does_not_limit_the_time_step() {
             flap_gate: false,
             closed: false,
             inlet_control: None,
+            losses: Default::default(),
         }],
         structures: Vec::new(),
         faces: Vec::new(),
@@ -1348,6 +1451,7 @@ fn a_pressurization_front_conserves_momentum() {
                 flap_gate: false,
                 closed: false,
                 inlet_control: None,
+                losses: Default::default(),
             })
             .collect(),
         structures: Vec::new(),
@@ -1422,6 +1526,7 @@ fn a_dead_end_branch_takes_no_through_flow_momentum() {
         flap_gate: false,
         closed: false,
         inlet_control: None,
+        losses: Default::default(),
     };
     let yn = section_normal_depth(&Section::circular(d), n, 0.005, q_in);
     let conduits = vec![
@@ -1438,6 +1543,7 @@ fn a_dead_end_branch_takes_no_through_flow_momentum() {
             flap_gate: false,
             closed: false,
             inlet_control: None,
+            losses: Default::default(),
         },
     ];
     let volumes = vec![
@@ -1505,6 +1611,7 @@ fn a_rising_pipe_passes_nothing_below_its_lip() {
             flap_gate: false,
             closed: false,
             inlet_control: None,
+            losses: Default::default(),
         }],
         structures: Vec::new(),
         faces: Vec::new(),
@@ -1552,6 +1659,7 @@ fn steep_chain_settles_at_normal_depth() {
                 flap_gate: false,
                 closed: false,
                 inlet_control: None,
+                losses: Default::default(),
             })
             .collect();
         let volumes: Vec<VolumeFn> = (0..10)
@@ -1677,6 +1785,7 @@ fn without_an_entrance_a_still_pond_keeps_the_mean() {
                     flap_gate: false,
                     closed: false,
                     inlet_control: None,
+                    losses: Default::default(),
                 }],
                 structures: Vec::new(),
                 faces: Vec::new(),
@@ -1733,6 +1842,7 @@ fn reservoir_into_a_steep_pipe_reaches_critical_entrance_energy() {
                 flap_gate: false,
                 closed: false,
                 inlet_control: None,
+                losses: Default::default(),
             }],
             structures: Vec::new(),
             faces: Vec::new(),
@@ -1783,6 +1893,7 @@ fn reservoir_into_a_mild_pipe_reaches_normal_flow_energy() {
                 flap_gate: false,
                 closed: false,
                 inlet_control: None,
+                losses: Default::default(),
             }],
             structures: Vec::new(),
             faces: Vec::new(),

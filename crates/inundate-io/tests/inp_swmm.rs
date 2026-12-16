@@ -1126,3 +1126,48 @@ fn roadway_weirs_pass_their_hds5_flow() {
         "RD {road} cfs against HDS-5's {q} cfs"
     );
 }
+
+/// Spec 3.1: EPA SWMM's `[LOSSES]` (`losses.inp`). Each pair runs the same conduit without and
+/// with local losses; the rise of the upstream junction is compared with EPA SWMM 5.2.4's.
+/// A full 2 ft pipe at 8 cfs loses `1.8 u²/2g = 0.1812` ft in both engines; the free-surface
+/// backwater pair rises 0.0387 ft against EPA SWMM's 0.0403 ft. The gated pipe keeps its dead
+/// end dry, and the ungated one fills it (`docs/results/inp-losses.md`).
+#[test]
+fn local_losses_raise_the_grade_line_as_epa_swmm_does() {
+    use inundate_io::inp::simulate_inp;
+    let mut im = parse_inp(include_str!("swmm/losses.inp"), Some(150.0)).expect("parses");
+    let mut state = im.model.initial_state();
+    let (csv, sum) = simulate_inp(&mut im, &mut state, 5.0, 0.9).expect("runs");
+    assert!(sum.mass_error < 1e-4, "{sum:?}");
+    let at = |text: &str, id: &str| -> f64 {
+        text.lines()
+            .filter(|l| l.starts_with("14400,"))
+            .find_map(|l| {
+                let f: Vec<&str> = l.split(',').collect();
+                (f[1] == id).then(|| f[3].parse().expect("value"))
+            })
+            .expect("element")
+    };
+    let swmm = include_str!("swmm/losses.report.csv");
+    let u = 8.0 / std::f64::consts::PI;
+    let full = 1.8 * u * u / (2.0 * 32.174);
+    let rise = |t: &str, a: &str, b: &str| at(t, b) - at(t, a);
+    assert!((rise(&csv, "JP0", "JP1") - full).abs() < 1e-3, "full pipe");
+    assert!(
+        (rise(swmm, "JP0", "JP1") - full).abs() < 1e-3,
+        "EPA SWMM full pipe"
+    );
+    let (ours, theirs) = (rise(&csv, "JF0", "JF1"), rise(swmm, "JF0", "JF1"));
+    assert!(
+        (ours - theirs).abs() < 0.1 * theirs,
+        "free surface: {ours} ft against EPA SWMM's {theirs} ft"
+    );
+    assert!(
+        at(&csv, "JG1") < 1e-6 && at(swmm, "JG1") < 1e-6,
+        "gated dead end"
+    );
+    assert!(
+        (at(&csv, "JH1") - at(swmm, "JH1")).abs() < 1e-3,
+        "ungated dead end"
+    );
+}

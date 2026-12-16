@@ -22,8 +22,8 @@ use super::{
 };
 use inundate_geom::{AreaCurve, Section, Shape, ShapeKind};
 use inundate_hydraulics::step::{
-    End, NormalFlowLimit, Rating, RatingCurve, Roadway, SolverWork, State, StepOptions, Structure,
-    StructureKind, Weir, stable_dt, step,
+    End, Losses, NormalFlowLimit, Rating, RatingCurve, Roadway, SolverWork, State, StepOptions,
+    Structure, StructureKind, Weir, stable_dt, step,
 };
 use std::collections::HashMap;
 
@@ -366,6 +366,7 @@ pub fn parse_inp_in(
                 "STORAGE",
                 "CURVES",
                 "CONDUITS",
+                "LOSSES",
                 "ORIFICES",
                 "WEIRS",
                 "OUTLETS",
@@ -818,6 +819,56 @@ depths that control rules read"
         xsec.insert(r[0].clone(), sec);
         xsec_shape.insert(r[0].clone(), shape);
     }
+    // Local losses (EPA SWMM 5.2.4 `link.c`, `link_readLossParams`; public domain; spec 3.1):
+    // `Link Kentry Kexit Kavg [FlapGate] [SeepRate]`, the coefficients non-negative. A later
+    // line for the same link replaces the earlier one.
+    let mut losses: HashMap<String, (Losses, bool)> = HashMap::new();
+    for r in rows("LOSSES", 4)? {
+        let id = r[0].clone();
+        let mut k = [0.0; 3];
+        for (i, v) in k.iter_mut().enumerate() {
+            *v = r[i + 1]
+                .parse::<f64>()
+                .ok()
+                .filter(|x| x.is_finite() && *x >= 0.0)
+                .ok_or_else(|| bad(format!("[LOSSES] {id}: invalid coefficient {}", r[i + 1])))?;
+        }
+        let flap = match r.get(4).map(|s| s.to_ascii_uppercase()) {
+            None => false,
+            Some(s) if s == "NO" => false,
+            Some(s) if s == "YES" => true,
+            Some(s) => {
+                return Err(bad(format!(
+                    "[LOSSES] {id}: flap gate {s} is not YES or NO"
+                )));
+            }
+        };
+        if let Some(s) = r.get(5) {
+            let seep = s
+                .parse::<f64>()
+                .map_err(|_| bad(format!("[LOSSES] {id}: invalid seepage rate {s}")))?;
+            if seep != 0.0 {
+                return Err(bad(format!(
+                    "[LOSSES] {id}: seepage from conduits is not routed yet"
+                )));
+            }
+        }
+        let l = Losses {
+            entry: k[0],
+            exit: k[1],
+            avg: k[2],
+        };
+        losses.insert(id, (l, flap));
+    }
+    let conduit_ids: Vec<String> = get("CONDUITS").into_iter().map(|r| r[0].clone()).collect();
+    if let Some((id, _)) = losses
+        .iter()
+        .find(|(id, (l, flap))| (!l.is_none() || *flap) && !conduit_ids.contains(id))
+    {
+        return Err(bad(format!(
+            "[LOSSES] {id}: local losses and flap gates are read for conduits only"
+        )));
+    }
     let mut conduits = Vec::new();
     if evaporating {
         // xsect_isOpen: the shapes whose Amax is 1 lose water to evaporation in EPA SWMM.
@@ -898,6 +949,8 @@ depths that control rules read"
                 None => section,
             }),
             culvert: culverts.get(&id).copied().unwrap_or(0),
+            losses: losses.get(&id).map_or(Losses::NONE, |l| l.0),
+            flap_gate: losses.get(&id).is_some_and(|l| l.1),
         });
     }
 
@@ -2467,6 +2520,59 @@ TS 2.0 5
 [COORDINATES]
 J1 0 0
 ";
+
+    /// `[LOSSES]` (spec 3.1): coefficients and a flap gate go to the conduit; a split conduit
+    /// keeps the entry loss at its first segment, the exit loss at its last and shares the
+    /// average loss by length; seepage and losses on other links are refused by name.
+    #[test]
+    fn local_losses_are_read() {
+        let deck = |losses: &str| {
+            TWO_PIPES.replace(
+                "[XSECTIONS]",
+                &format!("[LOSSES]\n;;Link Kin Kout Kavg Flap Seep\n{losses}\n[XSECTIONS]"),
+            )
+        };
+        let m = parse_inp(&deck("C1 0.5 1.0 0.3 YES 0\nC2 0.2 0.2 0"), None).expect("parses");
+        let c = &m.model.net.conduits;
+        assert_eq!(
+            c[0].losses,
+            Losses {
+                entry: 0.5,
+                exit: 1.0,
+                avg: 0.3
+            }
+        );
+        assert!(c[0].flap_gate && !c[1].flap_gate);
+        assert_eq!(c[1].losses.entry, 0.2);
+        // Split into segments.
+        let m = parse_inp(&deck("C1 0.5 1.0 0.3 YES"), Some(100.0)).expect("parses");
+        let (mut entry, mut exit, mut avg, mut gates) = (Vec::new(), Vec::new(), 0.0, 0);
+        for (k, id) in m.model.net.conduits.iter().zip(&m.model.link_ids) {
+            if id == "C1" || id.starts_with(&format!("C1{SEGMENT_MARK}")) {
+                entry.push(k.losses.entry);
+                exit.push(k.losses.exit);
+                avg += k.losses.avg;
+                gates += usize::from(k.flap_gate);
+            }
+        }
+        assert_eq!(entry.len(), 2);
+        assert_eq!((entry[0], entry[1]), (0.5, 0.0));
+        assert_eq!((exit[0], exit[1]), (0.0, 1.0));
+        assert!((avg - 0.3).abs() < 1e-15);
+        assert_eq!(gates, 1);
+        for (bad_line, what) in [
+            ("C1 0.5 1.0 0.3 NO 0.1", "seepage"),
+            ("C1 -0.5 1.0 0.3", "invalid coefficient"),
+            ("C1 0.5 1.0 0.3 MAYBE", "flap gate"),
+            ("J1 0.5 0 0", "conduits only"),
+            ("C1 0.5 1.0", "at least 4 fields"),
+        ] {
+            let e = parse_inp(&deck(bad_line), None)
+                .expect_err(bad_line)
+                .to_string();
+            assert!(e.contains(what), "{bad_line}: {e}");
+        }
+    }
 
     /// Tokens as EPA SWMM's `getTokens` splits them: a double-quoted run is one token
     /// without its quotes.

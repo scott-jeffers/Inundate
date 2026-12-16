@@ -420,6 +420,20 @@ fn run_inp(a: &Args) -> Result<(), String> {
         }
     }
     if a.swmm5 {
+        // The compatibility mode is frozen (spec 8): it does not take EPA SWMM's local losses.
+        if let Some(j) = im
+            .model
+            .net
+            .conduits
+            .iter()
+            .position(|k| !k.losses.is_none())
+        {
+            return Err(format!(
+                "conduit {}: [LOSSES] are applied by the core engine only, not by the frozen \
+--swmm5 mode (spec 8)",
+                im.model.link_ids[j]
+            ));
+        }
         im.options.normal_flow_limit = im.swmm_normal_flow;
         im.options.swmm_momentum = true;
         im.options.conduit_damping = im.swmm_damping;

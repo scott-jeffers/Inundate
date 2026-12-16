@@ -64,3 +64,16 @@ On main, f74f360 takes 3,686 solves in 1,011 steps: 1,011 first passes, 832 pres
 | under 10 % | 768 | 1,777 | 49,814 |
 
 When the films are left out, deeper conduits trigger the same re-solves: the first pass's predicted levels (spec 4.2) are off by more than the tolerance across the network, not at a few pipes. A quarter-Courant reference (`--courant 0.225`, 3,881 steps) was made for judging the next attempt. The remaining options are method changes for the spec first: a better predictor for the first pass, or the pressure area taken inside the Newton iteration (which loses the convex split of spec 5.2.1 and needs its own proof), and solving free structures' receivers in the same pass (the ordered pass A of `docs/results/bellinge-small.md` already halved pass B's linear solves without a wall gain).
+
+**Predictors for the first pass.** Hydra seeds each trial by extrapolating the last step's level motion at a quarter of its strength. As the first pass's pressure levels (spec 4.2), on f74f360:
+
+| first-pass levels | pressure re-solves | pass B | plain-Newton linear solves |
+| :--- | ---: | ---: | ---: |
+| explicit Euler step (main) | 832 | 1,843 | 52,363 |
+| time-n levels | 1,281 | 2,289 | 63,784 |
+| last step's motion, full strength | 846 | 1,857 | 52,292 |
+| last step's motion, half strength | 1,230 | 2,241 | 61,960 |
+| last step's motion, quarter strength (Hydra's) | 1,246 | 2,256 | 62,640 |
+| mean of Euler and full-strength motion | 831 | 1,842 | 52,147 |
+
+No predictor beats main's Euler step: about 0.82 pressure re-solves a step remain whatever the first guess. The fixed point's tolerance, not the guess, sets their number, so fewer solves needs the pressure area inside the iteration or a decision on `PRESSURE_TOL`.

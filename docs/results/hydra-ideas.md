@@ -51,3 +51,16 @@ At most 4.7 % fewer face updates, while 3 mm holds back 97 m³ of the 2,356 m³ 
 **Rebuilding tiers every fourth macro cycle.** On plane_h10, each advance is one macro cycle (4,864 base steps over 608 coupled steps, 4 tiers), so there is nothing to reuse within an advance. Reuse across advances interacts with the tier-reach change on branch `explicit-tier-reach` (Benchmark1D2D thread) and waits for it.
 
 **Binary `.out` instead of CSV.** The CSV writer is not where the time goes: `run f74f360_1h.inp` executes 14.522e9 instructions without `--out` and 14.523e9 with it. Wall times differed by up to 28 % between repeats on this VM, in both directions, so they are noise. A SWMM `.out` writer would be a compatibility feature, not a speed-up.
+
+## 4. Where the pipe step's extra solves come from (f74f360_1h, for the next design)
+
+On main, f74f360 takes 3,686 solves in 1,011 steps: 1,011 first passes, 832 pressure re-solves (spec 4.2) and 1,843 pass B solves (spec 6.1), so pass B runs in nearly every pass. A probe logged every conduit whose pressure area moved by more than `PRESSURE_TOL` (3e-3 of its full area). The first triggers are mostly near-dry pipes, 3 to 16 mm deep in 150 to 300 mm sections. But leaving conduits below a fraction of their full area out of the test barely helps:
+
+| films left out of the test | pressure re-solves | pass B | linear solves |
+| :--- | ---: | ---: | ---: |
+| none (main) | 832 | 1,843 | 52,363 |
+| under 2 % of full area | 826 | 1,837 | 51,222 |
+| under 5 % | 818 | 1,829 | 51,049 |
+| under 10 % | 768 | 1,777 | 49,814 |
+
+When the films are left out, deeper conduits trigger the same re-solves: the first pass's predicted levels (spec 4.2) are off by more than the tolerance across the network, not at a few pipes. A quarter-Courant reference (`--courant 0.225`, 3,881 steps) was made for judging the next attempt. The remaining options are method changes for the spec first: a better predictor for the first pass, or the pressure area taken inside the Newton iteration (which loses the convex split of spec 5.2.1 and needs its own proof), and solving free structures' receivers in the same pass (the ordered pass A of `docs/results/bellinge-small.md` already halved pass B's linear solves without a wall gain).

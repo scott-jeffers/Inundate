@@ -77,21 +77,17 @@ job_a2a010() {
     --refinement "$OUT/a2a010/A2A-010_dx50.0.csv" "$OUT/a2a010/A2A-010_dx25.0.csv" \
     "$OUT/a2a010/A2A-010_dx12.5.csv" "$OUT/a2a010/A2A-010_dx6.25.csv"
 }
-# A2A-020 (oblique jump): four grids, the case's fixed Courant number, and the upwind face
-# depth (spec 3.2), which it needs: with the default face area both surfaces fail it, and the
-# implicit surface takes ten minutes on the 0.5 m grid and fails on the 0.25 m one. The gate
-# checks the option here; the default's result is in docs/results/benchmark1d2d-audit.md.
+# A2A-020 (oblique jump): four grids, the case's fixed Courant number.
 job_a2a020() {
   local files=()
   for dx in 2.0 1.0 0.5 0.25; do
-    "$INUNDATE" couple "$OUT/a2a020/A2A-020_dx$dx.json" --wave-courant 0.45 --upwind-face-depth ${INUNDATE_FLAGS:-} ${COUPLE_FLAGS:-} --out "$OUT/a2a020/A2A-020_dx$dx.csv"
+    "$INUNDATE" couple "$OUT/a2a020/A2A-020_dx$dx.json" --wave-courant 0.45 ${INUNDATE_FLAGS:-} ${COUPLE_FLAGS:-} --out "$OUT/a2a020/A2A-020_dx$dx.csv"
     files+=("$OUT/a2a020/A2A-020_dx$dx.csv")
   done
   score A2A-020 --results "${files[-1]}" --refinement "${files[@]}"
 }
 # 1D free-surface cases as strips one cell wide (scripts/a1f_inputs.py). The convergence of
-# A1F-010, A1F-011 and A1F-042 is not yet verified, and A1F-020's errors are round-off on every
-# grid, which the scorer does not accept as convergence (docs/results/stage2a-wetting-front.md,
+# A1F-010, A1F-011 and A1F-042 is not yet verified (docs/results/stage2a-wetting-front.md,
 # docs/results/benchmark1d2d-audit.md); the gate checks their accuracy only. The dam breaks
 # fix the Courant number across their refinement studies (`fixed_courant: 0.5` in the case);
 # the wave limit of spec 4.4 does that.

@@ -12,7 +12,7 @@ Only the surface's time integration in a coupled run. The mesh (cells, faces, pi
 
 ### 1. The surface scheme: explicit momentum with implicit friction
 
-On every 2D face, with `η_l`, `η_r` the levels of its two cells (or a fixed head), `A` its flow area and `W` its wet width at the higher of the two levels (as now, Section 3.2), `R = A / W`, `L` the distance between cell centres:
+On every 2D face, with `η_l`, `η_r` the levels of its two cells (or a fixed head), `A` its flow area and `W` its wet width at the upwind cell's level (spec 3.2; at the higher of the two levels under `--max-face-depth`), `R = A / W`, `L` the distance between cell centres:
 
     Q^{k+1} + c Q^{k+1} |Q^{k+1}| = P,   P = Q^k − δt A a_u − g A δt (η_r − η_l) / L,   c = g δt n² / (A R^{4/3})
     Q^{k+1} = 2 P / (1 + √(1 + 4 c |P|))

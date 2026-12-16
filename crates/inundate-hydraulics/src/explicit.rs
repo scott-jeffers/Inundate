@@ -28,7 +28,8 @@ pub struct ExplicitOptions {
     /// Advection of momentum in the face update (spec 4.3's Stelling-Duinmeijer form, design
     /// Section 1); `false`: local inertial.
     pub advection: bool,
-    /// A face's flow area at its upwind cell's level (spec 4.3, `StepOptions::upwind_face_depth`).
+    /// A face's flow area at its upwind cell's level (the default; spec 3.2,
+    /// `StepOptions::upwind_face_depth`).
     pub upwind_depth: bool,
 }
 
@@ -40,7 +41,7 @@ impl Default for ExplicitOptions {
             threads: 1,
             island_area: 300.0,
             advection: true,
-            upwind_depth: false,
+            upwind_depth: true,
         }
     }
 }

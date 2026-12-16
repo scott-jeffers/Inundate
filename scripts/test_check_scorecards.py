@@ -13,9 +13,10 @@ from pathlib import Path
 GATE = Path(__file__).with_name("check_scorecards.py")
 EXPECTED = [
     "A1D-001", "A1D-002", "A1D-003", "A1D-004", "A1D-005", "A2A-001", "A2A-010", "A2A-020",
-    "A12-010", "A12-011", "A12-012", "A1F-001", "A1F-043", "A1F-040", "A2C-EA1", "A2C-EA2",
+    "A12-010", "A12-011", "A12-012", "A1F-001", "A1F-043", "A1F-040", "A1F-020", "A1F-041",
+    "A2C-EA1", "A2C-EA2",
 ]
-ACCURATE_ONLY = ["A1F-010", "A1F-011", "A1F-042", "A1F-020"]
+ACCURATE_ONLY = ["A1F-010", "A1F-011", "A1F-042"]
 
 
 def gate(cards, version, surface=None):
@@ -46,12 +47,7 @@ def main():
     assert gate(fresh[:n], "new") == 1, "a missing accurate-only card fails"
     assert gate(fresh[:-1] + [(ACCURATE_ONLY[-1], "new", False, False)], "new") == 1, \
         "an inaccurate accurate-only card fails"
-    # A1F-041 passes on the implicit surface only.
-    assert gate(fresh, "new", "implicit") == 1, "implicit: a missing one-surface card fails"
-    assert gate(fresh + [("A1F-041", "new", True)], "new", "implicit") == 0, \
-        "implicit: the one-surface case passes"
-    assert gate(fresh + [("A1F-041", "new", False)], "new") == 0, \
-        "explicit: the one-surface case is a known failure"
+    assert gate(fresh, "new", "implicit") == 0, "no case is expected on one surface only"
     print("check_scorecards tests passed")
 
 

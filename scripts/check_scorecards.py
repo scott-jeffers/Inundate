@@ -19,11 +19,9 @@ from pathlib import Path
 
 EXPECTED_PASS = [
     "A1D-001", "A1D-002", "A1D-003", "A1D-004", "A1D-005",
-    "A2A-001", "A2A-010",
-    # Run with --upwind-face-depth (spec 3.2; scripts/score_benchmark1d2d.sh).
-    "A2A-020",
+    "A2A-001", "A2A-010", "A2A-020",
     "A12-010", "A12-011", "A12-012",
-    "A1F-001", "A1F-043", "A1F-040",
+    "A1F-001", "A1F-043", "A1F-040", "A1F-020", "A1F-041",
     "A2C-EA1", "A2C-EA2",
 ]
 # Optional (slow) cases: checked when their scorecard exists.
@@ -34,8 +32,6 @@ ACCURATE_ONLY = {
     "A1F-010": "docs/results/stage2a-wetting-front.md",
     "A1F-011": "docs/results/benchmark1d2d-audit.md",
     "A1F-042": "docs/results/benchmark1d2d-audit.md",
-    # Exact on every grid (round-off): the scorer gives no convergence verdict.
-    "A1F-020": "docs/results/benchmark1d2d-audit.md",
 }
 KNOWN_FAILING = {
     "B-EXTRAN-001": "docs/results/stage1b-extran.md",
@@ -44,9 +40,7 @@ KNOWN_FAILING = {
 # Cases that pass on one surface only (GATE_SURFACE, `explicit` by default, as `inundate
 # couple`): expected to pass on that one, known failures on the other.
 SURFACE = os.environ.get("GATE_SURFACE", "explicit")
-ONE_SURFACE = {
-    "A1F-041": ("implicit", "docs/results/benchmark1d2d-audit.md"),
-}
+ONE_SURFACE: dict[str, tuple[str, str]] = {}
 for cid, (passes_on, why) in ONE_SURFACE.items():
     if SURFACE == passes_on:
         EXPECTED_PASS.append(cid)

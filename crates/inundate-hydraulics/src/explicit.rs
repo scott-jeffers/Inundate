@@ -28,6 +28,8 @@ pub struct ExplicitOptions {
     /// Advection of momentum in the face update (spec 4.3's Stelling-Duinmeijer form, design
     /// Section 1); `false`: local inertial.
     pub advection: bool,
+    /// A face's flow area at its upwind cell's level (spec 4.3, `StepOptions::upwind_face_depth`).
+    pub upwind_depth: bool,
 }
 
 impl Default for ExplicitOptions {
@@ -38,6 +40,7 @@ impl Default for ExplicitOptions {
             threads: 1,
             island_area: 300.0,
             advection: true,
+            upwind_depth: false,
         }
     }
 }
@@ -475,7 +478,14 @@ impl ExplicitSurface {
                 Side::Cell(c) => eta[c],
                 Side::Head(_) => self.heads[k],
             };
-            let (a, w) = f.real.volume_slope(lev(f.ends.0).max(lev(f.ends.1)));
+            // At the area the face update takes (spec 4.3): the higher level, or the upwind.
+            let (l0, l1) = (lev(f.ends.0), lev(f.ends.1));
+            let level = match (opts.upwind_depth, x) {
+                (true, x) if x > 0.0 => l0,
+                (true, x) if x < 0.0 => l1,
+                _ => l0.max(l1),
+            };
+            let (a, w) = f.real.volume_slope(level);
             sh.qs.set(k, x);
             sh.us.set(k, advecting_velocity(x, a, w));
         }
@@ -712,7 +722,13 @@ impl Geo {
                     continue;
                 }
                 let f = &self.faces[k];
-                let (a, w) = f.section.volume_slope(lvl(f.from, k).max(lvl(f.to, k)));
+                let (l_from, l_to) = (lvl(f.from, k), lvl(f.to, k));
+                let level = match (opts.upwind_depth, q.get(k)) {
+                    (true, x) if x > 0.0 => l_from,
+                    (true, x) if x < 0.0 => l_to,
+                    _ => l_from.max(l_to),
+                };
+                let (a, w) = f.section.volume_slope(level);
                 let lim = if a > 0.0 && w > 0.0 {
                     let h = a / w;
                     // A film carries no advection and sets no speed limit (spec 4.3, as the
@@ -949,7 +965,13 @@ impl Geo {
                         let mut qk = get_q(fr, &local);
                         // Each level read once: they are atomics, whose loads are not merged.
                         let (l_from, l_to) = (lvl(f.from, k), lvl(f.to, k));
-                        let (a, w) = f.section.volume_slope(l_from.max(l_to));
+                        // The flow area at the higher level, or at the upwind one (spec 4.3).
+                        let level = match (opts.upwind_depth, qk) {
+                            (true, q) if q > 0.0 => l_from,
+                            (true, q) if q < 0.0 => l_to,
+                            _ => l_from.max(l_to),
+                        };
+                        let (a, w) = f.section.volume_slope(level);
                         if fr.primary() {
                             sh.fa.set(k, a);
                             sh.fw.set(k, w);

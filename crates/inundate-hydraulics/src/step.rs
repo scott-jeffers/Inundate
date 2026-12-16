@@ -1258,6 +1258,10 @@ pub struct StepOptions {
     pub newton: NewtonOptions,
     /// The advection scheme of 2D faces (spec 4.3).
     pub face_advection: FaceAdvection,
+    /// A 2D face's flow area at its upwind cell's level, by the direction of its time-`n`
+    /// flow, as Stelling and Duinmeijer (2003) take it; `false` (the default): at the higher
+    /// of its two cells' levels (Bates et al. 2010). Spec 4.3.
+    pub upwind_face_depth: bool,
     /// An optional accuracy limit on 2D faces: `(|u| + √(g h)) Δt / L ≤ wave_courant` on every
     /// wet face, `h` its hydraulic depth (spec 4.4). Not needed for stability; for rapidly
     /// varied flow and refinement studies at a fixed Courant number.
@@ -1464,6 +1468,7 @@ impl Default for StepOptions {
             structure_theta: 0.5,
             g: STANDARD_GRAVITY,
             face_advection: FaceAdvection::StellingDuinmeijer,
+            upwind_face_depth: false,
             wave_courant: None,
             normal_flow_limit: None,
             swmm_momentum: false,
@@ -2326,14 +2331,17 @@ fn step_once(
     for st in &net.structures {
         st.validate().map_err(SolveError::BadInput)?;
     }
-    // 2D faces: the flow area is taken at the higher of the two levels (Bates et al.); a face
-    // is dry when its upwind cell's level does not reach it.
+    // 2D faces: the flow area is taken at the higher of the two levels (Bates et al.), or at
+    // the upwind cell's level (`upwind_face_depth`); a face is dry when its upwind cell's level
+    // does not reach it.
     let nf0 = nc + net.structures.len();
-    let face_level = |f: &Face| level(f.from).max(level(f.to));
+    let face_level_k =
+        |k: usize, f: &Face| face_flow_level(level(f.from), level(f.to), state.q[nf0 + k], opts);
     let face_area: Vec<f64> = net
         .faces
         .iter()
-        .map(|f| f.section.volume(face_level(f)))
+        .enumerate()
+        .map(|(k, f)| f.section.volume(face_level_k(k, f)))
         .collect();
     let sd = opts.face_advection == FaceAdvection::StellingDuinmeijer;
     // A face's velocity at time n (spec 4.3). Under the damped scheme it is the discharge over
@@ -2351,7 +2359,7 @@ fn step_once(
     // damped scheme also Fr ≥ 1, which includes the thin films at a moving shoreline).
     let face_u = |k: usize| {
         let f = &net.faces[k];
-        let (a, w) = (face_area[k], f.section.slope(face_level(f)));
+        let (a, w) = (face_area[k], f.section.slope(face_level_k(k, f)));
         let u = velocity(k);
         if face_advects(opts.face_advection, u, a, w, g) {
             u
@@ -2378,7 +2386,7 @@ fn step_once(
         }
         let area = face_area[f_idx];
         new_face_area[f_idx] = area;
-        let width = f.section.slope(face_level(f));
+        let width = f.section.slope(face_level_k(f_idx, f));
         q_old[j] = q;
         let r = area / width;
         let u = velocity(f_idx);
@@ -3832,6 +3840,16 @@ pub fn conduit_depths(net: &Network, state: &State, opts: &StepOptions) -> Vec<f
         .collect()
 }
 
+/// The level a 2D face's flow area is taken at (spec 3.2): the higher of its two ends', or
+/// with [`StepOptions::upwind_face_depth`] the upwind end's by the direction of its flow `q`.
+fn face_flow_level(from: f64, to: f64, q: f64, opts: &StepOptions) -> f64 {
+    match (opts.upwind_face_depth, q) {
+        (true, q) if q > 0.0 => from,
+        (true, q) if q < 0.0 => to,
+        _ => from.max(to),
+    }
+}
+
 /// The largest step that keeps every wet link's advective Courant number `|u| Δt / L` at most
 /// `courant`, from the state at time `n` (spec 4.4). Infinite for the local-inertial model or
 /// when nothing flows.
@@ -3846,7 +3864,7 @@ pub fn stable_dt(net: &Network, state: &State, opts: &StepOptions, courant: f64)
     // The optional gravity-wave limit on wet faces (spec 4.4), for every momentum model.
     if let Some(cw) = opts.wave_courant {
         for (k, f) in net.faces.iter().enumerate() {
-            let lev = level(f.from).max(level(f.to));
+            let lev = face_flow_level(level(f.from), level(f.to), state.q[nf0 + k], opts);
             let (area, width) = (f.section.volume(lev), f.section.slope(lev));
             if area > 0.0 && width > 0.0 {
                 let u = match opts.face_advection {
@@ -3900,7 +3918,7 @@ pub fn stable_dt(net: &Network, state: &State, opts: &StepOptions, courant: f64)
     // (spec 4.4); a single face's own number is the special case of a cell with one outflow.
     let mut rate = vec![0.0_f64; net.volumes.len()];
     for (k, f) in net.faces.iter().enumerate() {
-        let lev = level(f.from).max(level(f.to));
+        let lev = face_flow_level(level(f.from), level(f.to), state.q[nf0 + k], opts);
         let (area, width) = (f.section.volume(lev), f.section.slope(lev));
         let q = state.q[nf0 + k];
         let u = match opts.face_advection {

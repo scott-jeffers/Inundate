@@ -376,3 +376,32 @@ Moving held cells with the surface step's fluxes alone was stable but left the i
 **Also tried, on A12-011, and dropped:** de Almeida et al. (2012) flow smoothing with weight 0.9 (0.048–0.063 m at 7,200 s) and 0.7 (0.049–0.057 m); held levels extrapolated at the network step's last rate (worse than main); one level for a whole island (0.042–0.071 m).
 
 **Gate** (local, benchmark1d2d `ee4ac22`): 13/13 expected passes for both surfaces. **Speed** (1 thread, best of 3, same session, alternating): plane_h10 0.507/0.515 s main, 0.522/0.529 s this change; plane_h5 3.30/3.40 s main, 3.28/3.34 s this change. No measurable cost.
+
+## Update 14: the velocity is the state (2026-12-16)
+
+The Benchmark1D2D audit (`docs/results/benchmark1d2d-audit.md`) found the explicit surface far off on Ritter's dry-bed dam break (A1F-010), hidden because the gate lists that case as a known failure for its convergence verdict. The wet front stalled 200 m short. Cause: each face update took the discharge `Q^k` as the state and divided it by the face's current area. At a front a face deepens quickly, so its old discharge over the new area is a much lower speed, and every update slowed the front again: one tier (`--lts-levels 1`, more updates) put the front at 1,028 m, four tiers at 1,164 m, against the exact 1,376 m. Turning advection off (`--local-inertial`) gave 1,094 m; shorter sync steps or a lower surface CFL changed little.
+
+**Change.** A face's inertia now carries its last velocity, as on the implicit surface (spec 4.3): `P = us A − δt A a_u − g A δt Δη / L`, with `us = Q / A` at the area of the face's last update (the value its neighbours' advection already reads). A face with no velocity yet (a film under `SD_FILM_DEPTH`, or a face just set by the network step or the driver) keeps its discharge. `--local-inertial` is unchanged. The run stays deterministic at any thread count: both blocks of a shared face read the same `us`.
+
+**A1F-010** (finest grid, 1.25 m; benchmark1d2d `ee4ac22`):
+
+| run | front at 60 s (m) | depth at the dam (m, exact 0.4444) | volume-front error (m, limit 9.8) | front-position error (m) | order (90 % interval) |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| explicit, main `037da2b` | 1,164 | 0.470 | −82.76 | 193.6 | 0.05 (−0.02 to 0.13) |
+| explicit, this change | 1,362 | 0.4448 | −0.63 | 3.85 | 0.77 (0.75 to 0.79) |
+| implicit surface | 1,326 | 0.4453 | −2.37 | 32.4 | 0.79 (0.72 to 0.86) |
+
+The exact front is at 1,376 m. A1F-010 stays a known failure under both surfaces: the scorer wants an order whose interval reaches 0.8.
+
+**Every other gate number** (both runs 13/13) moves at round-off or below: A1F-040 L1_Q 5.4e-7 → 9.5e-10 m²/s, L1_h 5.1697e-4 → 5.1706e-4 m; A1F-001 L1_h 1.1396e-4 → 1.1464e-4 m, order 1.036 → 1.034; A2A-010 depth L1 1.4506e-4 → 1.4583e-4 m, order 1.025 → 1.023; A12-011 final level 0.003226 → 0.003230 m, discharged volume −1.3393 → −1.3395 %; A12-012 surface-empty 3.85e-4 → 3.77e-4 m; A12-010 changes in the ninth decimal. The implicit run is byte-identical.
+
+**Small models** (`scripts/small1d2d/accuracy.py`, default steps, against the implicit surface at 0.5 s):
+
+| grid | run | manhole peak diff (m) | manhole worst RMS / max (m) | cell depth RMS / max (m) |
+| :--- | :--- | ---: | ---: | ---: |
+| h20 | main | 0.001 | 0.048 / 0.338 | 0.0003 / 0.008 |
+| h20 | this change | 0.001 | 0.042 / 0.303 | 0.0003 / 0.011 |
+| h10 | main | 0.000 | 0.025 / 0.176 | 0.0002 / 0.008 |
+| h10 | this change | 0.000 | 0.025 / 0.176 | 0.0002 / 0.008 |
+
+Speed was not timed: the change adds one load and one multiply per face update.

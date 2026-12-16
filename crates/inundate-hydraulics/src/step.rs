@@ -2335,14 +2335,8 @@ fn step_once(
     // the upwind cell's level (`upwind_face_depth`); a face is dry when its upwind cell's level
     // does not reach it.
     let nf0 = nc + net.structures.len();
-    let face_level_k = |k: usize, f: &Face| {
-        let q = state.q[nf0 + k];
-        match (opts.upwind_face_depth, q) {
-            (true, q) if q > 0.0 => level(f.from),
-            (true, q) if q < 0.0 => level(f.to),
-            _ => level(f.from).max(level(f.to)),
-        }
-    };
+    let face_level_k =
+        |k: usize, f: &Face| face_flow_level(level(f.from), level(f.to), state.q[nf0 + k], opts);
     let face_area: Vec<f64> = net
         .faces
         .iter()
@@ -3846,6 +3840,16 @@ pub fn conduit_depths(net: &Network, state: &State, opts: &StepOptions) -> Vec<f
         .collect()
 }
 
+/// The level a 2D face's flow area is taken at (spec 3.2): the higher of its two ends', or
+/// with [`StepOptions::upwind_face_depth`] the upwind end's by the direction of its flow `q`.
+fn face_flow_level(from: f64, to: f64, q: f64, opts: &StepOptions) -> f64 {
+    match (opts.upwind_face_depth, q) {
+        (true, q) if q > 0.0 => from,
+        (true, q) if q < 0.0 => to,
+        _ => from.max(to),
+    }
+}
+
 /// The largest step that keeps every wet link's advective Courant number `|u| Δt / L` at most
 /// `courant`, from the state at time `n` (spec 4.4). Infinite for the local-inertial model or
 /// when nothing flows.
@@ -3860,7 +3864,7 @@ pub fn stable_dt(net: &Network, state: &State, opts: &StepOptions, courant: f64)
     // The optional gravity-wave limit on wet faces (spec 4.4), for every momentum model.
     if let Some(cw) = opts.wave_courant {
         for (k, f) in net.faces.iter().enumerate() {
-            let lev = level(f.from).max(level(f.to));
+            let lev = face_flow_level(level(f.from), level(f.to), state.q[nf0 + k], opts);
             let (area, width) = (f.section.volume(lev), f.section.slope(lev));
             if area > 0.0 && width > 0.0 {
                 let u = match opts.face_advection {
@@ -3914,7 +3918,7 @@ pub fn stable_dt(net: &Network, state: &State, opts: &StepOptions, courant: f64)
     // (spec 4.4); a single face's own number is the special case of a cell with one outflow.
     let mut rate = vec![0.0_f64; net.volumes.len()];
     for (k, f) in net.faces.iter().enumerate() {
-        let lev = level(f.from).max(level(f.to));
+        let lev = face_flow_level(level(f.from), level(f.to), state.q[nf0 + k], opts);
         let (area, width) = (f.section.volume(lev), f.section.slope(lev));
         let q = state.q[nf0 + k];
         let u = match opts.face_advection {

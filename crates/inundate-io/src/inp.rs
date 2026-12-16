@@ -23,7 +23,7 @@ use super::{
 use inundate_geom::{AreaCurve, Section, Shape, ShapeKind};
 use inundate_hydraulics::step::{
     End, Losses, NormalFlowLimit, Rating, RatingCurve, Roadway, SolverWork, State, StepOptions,
-    Structure, StructureKind, Weir, stable_dt, step,
+    Structure, StructureKind, Weir, darcy_friction_factor, stable_dt, step,
 };
 use std::collections::HashMap;
 
@@ -70,7 +70,6 @@ const SOLVER_OPTIONS: &[&str] = &[
     "DRY_DAYS",
     "WET_STEP",
     "DRY_STEP",
-    "FORCE_MAIN_EQUATION",
     "VARIABLE_STEP",
     "LENGTHENING_STEP",
     "MAX_TRIALS",
@@ -535,6 +534,7 @@ pub fn parse_inp_in(
             "FLOW_UNITS",
             "FLOW_ROUTING",
             "ALLOW_PONDING",
+            "FORCE_MAIN_EQUATION",
             "LINK_OFFSETS",
             "INERTIAL_DAMPING",
             "NORMAL_FLOW_LIMITED",
@@ -686,6 +686,17 @@ depths that control rules read"
     let mut barrels: HashMap<String, u32> = HashMap::new();
     // Each conduit's culvert code, where it has one.
     let mut culverts: HashMap<String, u32> = HashMap::new();
+    // Each force main's roughness field: Hazen–Williams C, or the Darcy–Weisbach roughness
+    // height in inches or millimetres (link.c, conduit_validate).
+    let mut force_mains: HashMap<String, f64> = HashMap::new();
+    let darcy = match opt("FORCE_MAIN_EQUATION")
+        .map(str::to_ascii_uppercase)
+        .as_deref()
+    {
+        None | Some("H-W") => false,
+        Some("D-W") => true,
+        Some(v) => return Err(bad(format!("FORCE_MAIN_EQUATION {v}: not H-W or D-W"))),
+    };
     for r in rows("XSECTIONS", 6)? {
         let shape = r[1].to_ascii_uppercase();
         if shape == "IRREGULAR" {
@@ -703,7 +714,7 @@ depths that control rules read"
             xsec_shape.insert(r[0].clone(), shape);
             continue;
         }
-        if matches!(shape.as_str(), "STREET" | "FORCE_MAIN") {
+        if shape == "STREET" {
             return Err(bad(format!(
                 "link {}: shape {shape} is not supported yet",
                 r[0]
@@ -779,6 +790,15 @@ depths that control rules read"
                 shaped(Shape::custom(g[0] * len, pts))?
             }
             "CIRCULAR" => Section::circular(g[0] * len),
+            // A force main (spec 3.3): a circle, with its Hazen–Williams C or Darcy–Weisbach
+            // roughness height in the second field (xsect.c, xsect_setParams).
+            "FORCE_MAIN" => {
+                if g[1] <= 0.0 {
+                    return Err(bad(format!("link {}: invalid FORCE_MAIN roughness", r[0])));
+                }
+                force_mains.insert(r[0].clone(), g[1]);
+                Section::circular(g[0] * len)
+            }
             "TRAPEZOIDAL" => Section::Trapezoid {
                 bottom: g[1] * len,
                 left: g[2],
@@ -972,6 +992,46 @@ depths that control rules read"
                 "conduit {id}: a flow limit is not supported yet"
             )));
         }
+        // A force main's law when full, and EPA SWMM's equivalent Manning's n for it when not
+        // (forcmain.c, forcemain_getEquivN; spec 3.3). EPA SWMM's formulas are in feet.
+        let (friction, equiv_n) = match force_mains.get(&id) {
+            None => (super::RawFriction::Manning, None),
+            Some(&rough) => {
+                let d_ft = section.depth() / FT;
+                if darcy {
+                    let eps = rough * if us_units { 0.0254 } else { 0.001 };
+                    let f = darcy_friction_factor(1e12, eps / section.depth());
+                    (
+                        super::RawFriction::DarcyWeisbach {
+                            roughness: eps,
+                            viscosity: super::water_viscosity(),
+                        },
+                        Some((f / 185.0).sqrt() * d_ft.powf(1.0 / 6.0)),
+                    )
+                } else {
+                    let length_ft = num(&r, 3, "conduit length")? * len / FT;
+                    let z = |i: usize, node: &str| -> Result<f64, ModelError> {
+                        Ok(invert_of.get(node).copied().unwrap_or(0.0) + offset(i, node)?)
+                    };
+                    let delta = ((z(5, &r[1])? - z(6, &r[2])?).abs() / FT).max(0.001);
+                    let mut slope = if delta >= length_ft {
+                        delta / length_ft
+                    } else {
+                        delta / (length_ft * length_ft - delta * delta).sqrt()
+                    };
+                    slope = slope.max(
+                        opt("MIN_SLOPE")
+                            .and_then(|v| v.parse::<f64>().ok())
+                            .unwrap_or(0.0)
+                            / 100.0,
+                    );
+                    (
+                        super::RawFriction::HazenWilliams { c: rough },
+                        Some(1.067 / rough * (d_ft / slope).powf(0.04)),
+                    )
+                }
+            }
+        };
         conduits.push(RawConduit {
             id: id.clone(),
             from: r[1].clone(),
@@ -984,6 +1044,7 @@ depths that control rules read"
                 Section::Shaped(sh) => sh.roughness(),
                 _ => None,
             }
+            .or(equiv_n)
             .map_or_else(|| num(&r, 4, "conduit roughness"), Ok)?,
             in_offset: offset(5, &r[1])?,
             out_offset: offset(6, &r[2])?,
@@ -997,6 +1058,7 @@ depths that control rules read"
             culvert: culverts.get(&id).copied().unwrap_or(0),
             losses: losses.get(&id).map_or(Losses::NONE, |l| l.0),
             flap_gate: losses.get(&id).is_some_and(|l| l.1),
+            friction,
         });
     }
 
@@ -3818,13 +3880,65 @@ J1 0 0
         }
     }
 
+    /// Force mains (spec 3.3): `FORCE_MAIN` is a circle with Hazen–Williams C, or under
+    /// `FORCE_MAIN_EQUATION D-W` a roughness height in inches (US) or millimetres, and EPA
+    /// SWMM's equivalent Manning's n below full (forcmain.c, forcemain_getEquivN).
+    #[test]
+    fn force_mains_are_read() {
+        use inundate_hydraulics::step::Friction;
+        let fm = TWO_PIPES.replace("C2 TRAPEZOIDAL 3 4 1 1 1", "C2 FORCE_MAIN 3 120 0 0 1");
+        let k = &parse_inp(&fm, None).unwrap().model.net.conduits[1];
+        assert_eq!(k.friction, Friction::HazenWilliams { c: 120.0 });
+        assert!(matches!(k.section, Section::Circular { .. }));
+        // Slope 1 ft in 500 ft: n = 1.067 / C (d / S)^0.04.
+        let s = 1.0 / (500.0_f64 * 500.0 - 1.0).sqrt();
+        assert!(
+            (k.n - 1.067 / 120.0 * (3.0 / s).powf(0.04)).abs() < 1e-12,
+            "{}",
+            k.n
+        );
+        let dw = fm
+            .replace("C2 FORCE_MAIN 3 120", "C2 FORCE_MAIN 3 0.06")
+            .replace(
+                "LINK_OFFSETS DEPTH",
+                "LINK_OFFSETS DEPTH\nFORCE_MAIN_EQUATION D-W",
+            );
+        let k = &parse_inp(&dw, None).unwrap().model.net.conduits[1];
+        let Friction::DarcyWeisbach {
+            roughness,
+            viscosity,
+        } = k.friction
+        else {
+            panic!("{:?}", k.friction)
+        };
+        assert!((roughness - 0.06 * 0.0254).abs() < 1e-15);
+        assert!((viscosity - 1.1e-5 * FT * FT).abs() < 1e-20);
+        assert!(
+            parse_inp(
+                &fm.replace("C2 FORCE_MAIN 3 120", "C2 FORCE_MAIN 3 0"),
+                None
+            )
+            .is_err()
+        );
+        assert!(
+            parse_inp(
+                &fm.replace(
+                    "LINK_OFFSETS DEPTH",
+                    "LINK_OFFSETS DEPTH\nFORCE_MAIN_EQUATION X"
+                ),
+                None
+            )
+            .is_err()
+        );
+    }
+
     #[test]
     fn refuses_what_it_does_not_read() {
         for (from, to) in [
             ("[COORDINATES]", "[SUBCATCHMENTS]"),
             ("HEAD_TOLERANCE 0.005", "WIDGETS 1"),
             ("FLOW_ROUTING DYNWAVE", "FLOW_ROUTING KINWAVE"),
-            ("C2 TRAPEZOIDAL 3 4 1 1 1", "C2 FORCE_MAIN 3 120 0 0 1"),
+            ("C2 TRAPEZOIDAL 3 4 1 1 1", "C2 STREET ST1 0 0 0 1"),
             ("C2 TRAPEZOIDAL 3 4 1 1 1", "C2 RECT_OPEN 3 4 1 0 1"),
             ("C2 TRAPEZOIDAL 3 4 1 1 1", "C2 WIDGET 3 4 1 0 1"),
             ("O1 98 FREE NO", "O1 98 TIDAL T1 NO"),

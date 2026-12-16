@@ -43,6 +43,7 @@ fn random_network(rng: &mut Rng, n: usize) -> Network {
             closed: false,
             inlet_control: None,
             losses: Default::default(),
+            friction: Default::default(),
         });
     }
     let volumes = (0..n)
@@ -338,6 +339,7 @@ fn draining_to_a_boundary_balances() {
             closed: false,
             inlet_control: None,
             losses: Default::default(),
+            friction: Default::default(),
         });
         let mut s = State {
             eta: net
@@ -425,6 +427,7 @@ fn a1d001_normal_depth_by_time_stepping() {
                 closed: false,
                 inlet_control: None,
                 losses: Default::default(),
+                friction: Default::default(),
             })
             .collect();
         conduits.shrink_to_fit();
@@ -515,6 +518,7 @@ fn a1d002_surcharged_grade_line_by_time_stepping() {
             closed: false,
             inlet_control: None,
             losses: Default::default(),
+            friction: Default::default(),
         })
         .collect();
     let volumes: Vec<VolumeFn> = (0..5)
@@ -601,6 +605,7 @@ fn local_losses_raise_a_surcharged_grade_line() {
                 exit: 1.0,
                 avg: 0.3,
             },
+            friction: Default::default(),
         })
         .collect();
     let volumes: Vec<VolumeFn> = (0..5)
@@ -701,6 +706,7 @@ fn a1d005_backwater_through_manholes() {
             closed: false,
             inlet_control: None,
             losses: Default::default(),
+            friction: Default::default(),
         })
         .collect();
     let volumes: Vec<VolumeFn> = (0..20)
@@ -802,6 +808,7 @@ fn backflow_fills_a_nearly_dry_storage() {
             closed: false,
             inlet_control: None,
             losses: Default::default(),
+            friction: Default::default(),
         }],
         structures: Vec::new(),
         faces: Vec::new(),
@@ -864,6 +871,7 @@ fn normal_flow_limit_caps_a_steep_pipe_at_its_upstream_normal_flow() {
                 closed: false,
                 inlet_control: None,
                 losses: Default::default(),
+                friction: Default::default(),
             }],
             structures: Vec::new(),
             faces: Vec::new(),
@@ -927,6 +935,7 @@ fn swmm_momentum_reproduces_epa_swmm_conduit_update() {
             closed: false,
             inlet_control: None,
             losses: Default::default(),
+            friction: Default::default(),
         }],
         structures: Vec::new(),
         faces: Vec::new(),
@@ -1006,6 +1015,7 @@ fn swmm_end_conditions_hold_an_offset_end_at_critical_depth() {
             closed: false,
             inlet_control: None,
             losses: Default::default(),
+            friction: Default::default(),
         }],
         structures: Vec::new(),
         faces: Vec::new(),
@@ -1070,6 +1080,7 @@ fn swmm_courant_limit_uses_swmm_mid_area() {
             closed: false,
             inlet_control: None,
             losses: Default::default(),
+            friction: Default::default(),
         }],
         structures: Vec::new(),
         faces: Vec::new(),
@@ -1153,6 +1164,7 @@ fn upwinded_conduit_advection_keeps_a_near_critical_chain_steady() {
             closed: false,
             inlet_control: None,
             losses: Default::default(),
+            friction: Default::default(),
         })
         .collect();
     let net = Network {
@@ -1274,6 +1286,7 @@ fn surcharged_reach_meets_a_free_surface_profile() {
             closed: false,
             inlet_control: None,
             losses: Default::default(),
+            friction: Default::default(),
         })
         .collect();
     let volumes: Vec<VolumeFn> = (0..nseg)
@@ -1364,6 +1377,7 @@ fn a_conduit_film_does_not_limit_the_time_step() {
             closed: false,
             inlet_control: None,
             losses: Default::default(),
+            friction: Default::default(),
         }],
         structures: Vec::new(),
         faces: Vec::new(),
@@ -1452,6 +1466,7 @@ fn a_pressurization_front_conserves_momentum() {
                 closed: false,
                 inlet_control: None,
                 losses: Default::default(),
+                friction: Default::default(),
             })
             .collect(),
         structures: Vec::new(),
@@ -1527,6 +1542,7 @@ fn a_dead_end_branch_takes_no_through_flow_momentum() {
         closed: false,
         inlet_control: None,
         losses: Default::default(),
+        friction: Default::default(),
     };
     let yn = section_normal_depth(&Section::circular(d), n, 0.005, q_in);
     let conduits = vec![
@@ -1544,6 +1560,7 @@ fn a_dead_end_branch_takes_no_through_flow_momentum() {
             closed: false,
             inlet_control: None,
             losses: Default::default(),
+            friction: Default::default(),
         },
     ];
     let volumes = vec![
@@ -1612,6 +1629,7 @@ fn a_rising_pipe_passes_nothing_below_its_lip() {
             closed: false,
             inlet_control: None,
             losses: Default::default(),
+            friction: Default::default(),
         }],
         structures: Vec::new(),
         faces: Vec::new(),
@@ -1660,6 +1678,7 @@ fn steep_chain_settles_at_normal_depth() {
                 closed: false,
                 inlet_control: None,
                 losses: Default::default(),
+                friction: Default::default(),
             })
             .collect();
         let volumes: Vec<VolumeFn> = (0..10)
@@ -1786,6 +1805,7 @@ fn without_an_entrance_a_still_pond_keeps_the_mean() {
                     closed: false,
                     inlet_control: None,
                     losses: Default::default(),
+                    friction: Default::default(),
                 }],
                 structures: Vec::new(),
                 faces: Vec::new(),
@@ -1843,6 +1863,7 @@ fn reservoir_into_a_steep_pipe_reaches_critical_entrance_energy() {
                 closed: false,
                 inlet_control: None,
                 losses: Default::default(),
+                friction: Default::default(),
             }],
             structures: Vec::new(),
             faces: Vec::new(),
@@ -1894,6 +1915,7 @@ fn reservoir_into_a_mild_pipe_reaches_normal_flow_energy() {
                 closed: false,
                 inlet_control: None,
                 losses: Default::default(),
+                friction: Default::default(),
             }],
             structures: Vec::new(),
             faces: Vec::new(),
@@ -1918,4 +1940,36 @@ fn reservoir_into_a_mild_pipe_reaches_normal_flow_energy() {
             s.eta[0]
         );
     }
+}
+
+/// Spec 3.3: the Darcy friction factor. Colebrook–White solved to round-off (Benchmark1D2D
+/// A1P-001: Re 3 × 10⁵, relative roughness 5 × 10⁻⁴, f = 0.018210), laminar `64 / Re`, and the
+/// transition continuous at both ends. Hazen–Williams' rate gives back `u = 0.849 C R^0.63 S^0.54`.
+#[test]
+fn force_main_friction_laws() {
+    use inundate_hydraulics::step::{Friction, darcy_friction_factor};
+    let f = darcy_friction_factor(3.0e5, 5.0e-4);
+    let cw = -2.0 * (5.0e-4 / 3.7 + 2.51 / (3.0e5 * f.sqrt())).log10();
+    assert!((1.0 / f.sqrt() - cw).abs() < 1e-12, "{f}");
+    assert!((f - 0.018_210).abs() < 5e-7, "{f}");
+    assert_eq!(darcy_friction_factor(1000.0, 1e-3), 0.064);
+    assert!((darcy_friction_factor(2000.0 + 1e-9, 1e-3) - 0.032).abs() < 1e-9);
+    let f4 = darcy_friction_factor(4000.0, 1e-3);
+    assert!((darcy_friction_factor(4000.0 - 1e-9, 1e-3) - f4).abs() < 1e-9);
+    // Darcy–Weisbach rate: γ = f |u| / (2 D).
+    let (g, u, d) = (9.81, 1.0, 0.3);
+    let dw = Friction::DarcyWeisbach {
+        roughness: 1.5e-4,
+        viscosity: 1e-6,
+    };
+    let gamma = dw.full_rate(g, u, d / 4.0).expect("full");
+    assert!((gamma - f * u / (2.0 * d)).abs() < 1e-15);
+    // Hazen–Williams: the slope γ u / g read back through the law.
+    let (c, r) = (130.0, 0.1);
+    let gamma = Friction::HazenWilliams { c }
+        .full_rate(g, u, r)
+        .expect("full");
+    let s = gamma * u / g;
+    assert!((0.849 * c * r.powf(0.63) * s.powf(0.54) - u).abs() < 1e-12);
+    assert!(Friction::Manning.full_rate(g, u, r).is_none());
 }

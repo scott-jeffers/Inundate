@@ -1217,3 +1217,47 @@ fn ponded_junctions_and_dummy_links_behave_as_in_epa_swmm() {
     );
     assert!(stats(&csv, "JD", 3).0 < 0.01, "the sump stays dry");
 }
+
+/// Spec 3.3: EPA SWMM force mains (`forcemain_hw.inp`, `forcemain_dw.inp`). Two full 1 ft
+/// force mains, 2,000 ft, carry 2 and 4 cfs into an outfall held 11 ft above the junctions'
+/// inverts. The head lost above that level agrees with EPA SWMM 5.2.4's within 0.2 % under
+/// Hazen–Williams (C = 120, the same law), and within 0.6 % under Darcy–Weisbach (0.06 in of
+/// roughness), where EPA SWMM takes Swamee–Jain's approximation of Colebrook–White
+/// (`docs/results/force-mains.md`).
+#[test]
+fn force_mains_lose_head_as_epa_swmm_does() {
+    use inundate_io::inp::simulate_inp;
+    for (deck, reference, tol) in [
+        (
+            include_str!("swmm/forcemain_hw.inp"),
+            include_str!("swmm/forcemain_hw.report.csv"),
+            0.002,
+        ),
+        (
+            include_str!("swmm/forcemain_dw.inp"),
+            include_str!("swmm/forcemain_dw.report.csv"),
+            0.006,
+        ),
+    ] {
+        let mut im = parse_inp(deck, Some(150.0)).expect("parses");
+        let mut state = im.model.initial_state();
+        let (csv, sum) = simulate_inp(&mut im, &mut state, 5.0, 0.9).expect("runs");
+        assert!(sum.mass_error < 1e-4, "{sum:?}");
+        let at = |text: &str, id: &str| -> f64 {
+            text.lines()
+                .filter(|l| l.starts_with("10800,"))
+                .find_map(|l| {
+                    let f: Vec<&str> = l.split(',').collect();
+                    (f[1] == id).then(|| f[3].parse().expect("value"))
+                })
+                .expect("element")
+        };
+        for id in ["J1", "J2"] {
+            let (ours, theirs) = (at(&csv, id) - 11.0, at(reference, id) - 11.0);
+            assert!(
+                (ours - theirs).abs() < tol * theirs,
+                "{id}: {ours} ft against EPA SWMM's {theirs} ft"
+            );
+        }
+    }
+}

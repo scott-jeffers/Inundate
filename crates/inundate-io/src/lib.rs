@@ -22,8 +22,8 @@ use inundate_hydraulics::culvert::InletControl;
 use inundate_hydraulics::newton::SolveError;
 use inundate_hydraulics::section::{critical_depth, normal_depth};
 use inundate_hydraulics::step::{
-    Conduit, End, Losses, Network, Rating, State, StepOptions, Structure, StructureKind, Weir,
-    conduit_depths, stable_dt, step,
+    Conduit, End, Friction, Losses, Network, Rating, State, StepOptions, Structure, StructureKind,
+    Weir, conduit_depths, stable_dt, step,
 };
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -136,6 +136,35 @@ struct RawConduit {
     /// A flap gate from EPA SWMM's `[LOSSES]`: no flow from `to` to `from` (spec 6.1).
     #[serde(skip)]
     flap_gate: bool,
+    /// The full conduit's friction law (spec 3.3): Manning (the default), Hazen–Williams or
+    /// Darcy–Weisbach.
+    #[serde(default)]
+    friction: RawFriction,
+}
+
+/// A conduit's friction law in a network file (spec 3.3).
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum RawFriction {
+    #[default]
+    Manning,
+    /// `{"hazen_williams": {"C": 130}}`.
+    HazenWilliams {
+        #[serde(rename = "C")]
+        c: f64,
+    },
+    /// `{"darcy_weisbach": {"roughness": 0.00015, "viscosity": 1e-6}}`, m and m²/s.
+    DarcyWeisbach {
+        roughness: f64,
+        #[serde(default = "water_viscosity")]
+        viscosity: f64,
+    },
+}
+
+/// Kinematic viscosity of water, m²/s: EPA SWMM 5.2.4's `VISCOS`, 1.1 × 10⁻⁵ ft²/s
+/// (forcmain.c).
+pub(crate) fn water_viscosity() -> f64 {
+    1.1e-5 * 0.3048 * 0.3048
 }
 
 #[derive(Debug, Deserialize)]
@@ -643,6 +672,7 @@ fn split_conduits(raw: &mut RawNetwork, dx: f64) -> Result<(), ModelError> {
                 },
                 // A flap gate at the conduit's outlet end: its last segment.
                 flap_gate: c.flap_gate && k + 1 == n,
+                friction: c.friction,
             });
         }
     }
@@ -773,6 +803,28 @@ fn build_model(mut raw: RawNetwork) -> Result<Model, ModelError> {
         let (from, to) = (end(&c.from, &c.id)?, end(&c.to, &c.id)?);
         let z_from = invert_of(&c.from).expect("checked by end()") + c.in_offset;
         let z_to = invert_of(&c.to).expect("checked by end()") + c.out_offset;
+        let friction = match c.friction {
+            RawFriction::Manning => Friction::Manning,
+            RawFriction::HazenWilliams { c: hw } if hw > 0.0 && hw.is_finite() => {
+                Friction::HazenWilliams { c: hw }
+            }
+            RawFriction::DarcyWeisbach {
+                roughness,
+                viscosity,
+            } if roughness >= 0.0 && roughness.is_finite() && viscosity > 0.0 => {
+                Friction::DarcyWeisbach {
+                    roughness,
+                    viscosity,
+                }
+            }
+            _ => return bad(format!("conduit {}: invalid friction law", c.id)),
+        };
+        if friction != Friction::Manning && !matches!(section, Section::Circular { .. }) {
+            return bad(format!(
+                "conduit {}: Hazen–Williams and Darcy–Weisbach need a circular section",
+                c.id
+            ));
+        }
         let inlet_control = InletControl::new(c.culvert, &section, (z_from - z_to) / c.length)
             .map_err(|e| ModelError::Unsupported(format!("conduit {}: {e}", c.id)))?;
         conduits.push(Conduit {
@@ -787,6 +839,7 @@ fn build_model(mut raw: RawNetwork) -> Result<Model, ModelError> {
             closed: false,
             inlet_control,
             losses: c.losses,
+            friction,
         });
         link_ids.push(c.id.clone());
         link_ends.push((c.from.clone(), c.to.clone()));

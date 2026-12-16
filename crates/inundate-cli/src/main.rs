@@ -434,6 +434,19 @@ fn run_inp(a: &Args) -> Result<(), String> {
                 im.model.link_ids[j]
             ));
         }
+        if let Some(j) = im
+            .model
+            .net
+            .conduits
+            .iter()
+            .position(|k| k.friction != inundate_hydraulics::step::Friction::Manning)
+        {
+            return Err(format!(
+                "conduit {}: force mains are run by the core engine only, not by the frozen \
+--swmm5 mode (spec 8)",
+                im.model.link_ids[j]
+            ));
+        }
         im.options.normal_flow_limit = im.swmm_normal_flow;
         im.options.swmm_momentum = true;
         im.options.conduit_damping = im.swmm_damping;

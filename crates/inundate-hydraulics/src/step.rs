@@ -57,6 +57,92 @@ pub struct Conduit {
     /// Local losses (EPA SWMM's `[LOSSES]`, spec 3.1): velocity heads lost at the `from` end,
     /// the `to` end and along the conduit.
     pub losses: Losses,
+    /// The friction law of the full conduit (spec 3.3, force mains); Manning's `n` applies
+    /// whenever it is not full.
+    pub friction: Friction,
+}
+
+/// A full conduit's friction law (spec 3.3, force mains; EPA SWMM's `FORCE_MAIN`). Below full
+/// depth every conduit takes Manning's law with its `n`.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum Friction {
+    /// Manning's law with the conduit's `n`, full or not.
+    #[default]
+    Manning,
+    /// Hazen–Williams with coefficient `c`: `u = 0.849 c R^0.63 S^0.54` (SI).
+    HazenWilliams {
+        /// The Hazen–Williams coefficient.
+        c: f64,
+    },
+    /// Darcy–Weisbach, `S = f u² / (2 g D)` with `D = 4 R`, the friction factor `f` from
+    /// Colebrook–White for the wall roughness and the water's kinematic viscosity.
+    DarcyWeisbach {
+        /// Wall roughness height, m.
+        roughness: f64,
+        /// Kinematic viscosity, m²/s.
+        viscosity: f64,
+    },
+}
+
+/// The Hazen–Williams constant of the SI form `u = k c R^0.63 S^0.54`.
+pub const HAZEN_WILLIAMS_K: f64 = 0.849;
+
+impl Friction {
+    /// The friction rate `γ` (1/s) of a full conduit with speed `u` and hydraulic radius `r`:
+    /// the momentum equation loses `γ Q`, which is `g A S` for the friction slope `S`.
+    #[must_use]
+    pub fn full_rate(&self, g: f64, u: f64, r: f64) -> Option<f64> {
+        match *self {
+            Self::Manning => None,
+            _ if r <= 0.0 => Some(f64::INFINITY),
+            // S = (|u| / (k c R^0.63))^(1/0.54); γ = g S / |u|. EPA SWMM 5.2.4 forcmain.c,
+            // forcemain_getFricSlope, takes the exponents 1.852 and 0.63 · 1.852 = 1.1667.
+            Self::HazenWilliams { c } => {
+                let e = 1.0 / 0.54;
+                Some(g * u.abs().powf(e - 1.0) / (HAZEN_WILLIAMS_K * c * r.powf(0.63)).powf(e))
+            }
+            Self::DarcyWeisbach {
+                roughness,
+                viscosity,
+            } => {
+                let d = 4.0 * r;
+                let f = darcy_friction_factor(u.abs() * d / viscosity, roughness / d);
+                Some(f * u.abs() / (2.0 * d))
+            }
+        }
+    }
+}
+
+/// The Darcy friction factor at Reynolds number `re` and relative roughness `rel` (spec 3.3):
+/// `64 / Re` up to 2000; Colebrook–White, solved to round-off, from 4000; linear in `Re`
+/// between `0.032` and its value at 4000 in the transition, as EPA SWMM 5.2.4 interpolates it
+/// (forcmain.c, forcemain_getFricFactor, which takes Swamee–Jain in place of Colebrook–White).
+#[must_use]
+pub fn darcy_friction_factor(re: f64, rel: f64) -> f64 {
+    let re = re.max(10.0);
+    if re <= 2000.0 {
+        return 64.0 / re;
+    }
+    if re < 4000.0 {
+        let f4 = darcy_friction_factor(4000.0, rel);
+        return 0.032 + (f4 - 0.032) * (re - 2000.0) / 2000.0;
+    }
+    // Colebrook–White, 1/√f = −2 log10(rel/3.7 + 2.51/(Re √f)), by Newton's method on
+    // x = 1/√f from the Swamee–Jain value.
+    let sj = 0.25 / (rel / 3.7 + 5.74 / re.powf(0.9)).log10().powi(2);
+    let mut x = 1.0 / sj.sqrt();
+    for _ in 0..50 {
+        let a = rel / 3.7 + 2.51 * x / re;
+        let fx = x + 2.0 * a.log10();
+        let dfx = 1.0 + 2.0 * (2.51 / re) / (a * std::f64::consts::LN_10);
+        let next = x - fx / dfx;
+        if (next - x).abs() <= 1e-15 * next.abs() {
+            x = next;
+            break;
+        }
+        x = next;
+    }
+    1.0 / (x * x)
 }
 
 /// A conduit's local-loss coefficients (spec 3.1, EPA SWMM's `[LOSSES]`): the head lost is
@@ -1348,6 +1434,7 @@ pub enum ConduitAdvection {
 fn node_flux_and_entrances(
     net: &Network,
     state: &State,
+    sources: &[f64],
     opts: &StepOptions,
     a_crit: &mut [Option<f64>],
 ) -> (Vec<Option<NodeFlux>>, Vec<Option<Entrance>>) {
@@ -1358,7 +1445,7 @@ fn node_flux_and_entrances(
         return (Vec::new(), Vec::new());
     }
     let (nv, g) = (net.volumes.len(), opts.g);
-    let first = conduit_node_flux(net, state, nv, g, a_crit, &[]);
+    let first = conduit_node_flux(net, state, sources, nv, g, a_crit, &[]);
     if !opts.entrance_energy {
         return (first, Vec::new());
     }
@@ -1383,7 +1470,7 @@ fn node_flux_and_entrances(
         .map(|e| e.map_or(0.0, |e| e.drop))
         .collect();
     (
-        conduit_node_flux(net, state, nv, g, a_crit, &drops),
+        conduit_node_flux(net, state, sources, nv, g, a_crit, &drops),
         entrances,
     )
 }
@@ -1402,6 +1489,7 @@ fn critical_area(cache: &mut [Option<f64>], j: usize, section: &Section, q: f64,
 fn conduit_node_flux(
     net: &Network,
     state: &State,
+    sources: &[f64],
     nv: usize,
     g: f64,
     a_crit: &mut [Option<f64>],
@@ -1443,8 +1531,12 @@ fn conduit_node_flux(
         }
     }
     // Structures carry no momentum flux, but the flow they take out of a node takes its share
-    // of the feeders' flux with it, out of the conduit network.
+    // of the feeders' flux with it, out of the conduit network. So does a withdrawal (a
+    // negative inflow), such as a water network's demand (spec 4.3).
     let mut q_out_all = q_out.clone();
+    for (q, s) in q_out_all.iter_mut().zip(sources) {
+        *q += (-s).max(0.0);
+    }
     let nc = net.conduits.len();
     for (s, st) in net.structures.iter().enumerate() {
         let q = state.q[nc + s];
@@ -2103,7 +2195,8 @@ fn step_once(
         time_n.a_crit = vec![None; nc];
     }
     if time_n.node_flux.is_none() {
-        let (flux, entrances) = node_flux_and_entrances(net, state, opts, &mut time_n.a_crit);
+        let (flux, entrances) =
+            node_flux_and_entrances(net, state, sources, opts, &mut time_n.a_crit);
         time_n.node_flux = Some(flux);
         time_n.entrances = entrances;
     }
@@ -2213,7 +2306,13 @@ fn step_once(
                             };
                             courant = speed * dt / k.length;
                         }
-                        let mut gamma = friction_rate(g, k.n, u, r);
+                        // A full force main takes its own law (spec 3.3); otherwise Manning's.
+                        let mut gamma = if h >= k.section.depth() {
+                            k.friction.full_rate(g, u, r)
+                        } else {
+                            None
+                        }
+                        .unwrap_or_else(|| friction_rate(g, k.n, u, r));
                         // Local losses (spec 3.1) add to the friction rate, at the speeds at the ends
                         // and the mean depth. An end shallower than the flow's critical depth passes it
                         // at critical depth, so its speed is at most the critical speed, as in the
@@ -3883,7 +3982,7 @@ pub fn conduit_depths(net: &Network, state: &State, opts: &StepOptions) -> Vec<f
         Vec::new()
     };
     let entrances = if opts.entrance_energy {
-        node_flux_and_entrances(net, state, opts, &mut vec![None; net.conduits.len()]).1
+        node_flux_and_entrances(net, state, &[], opts, &mut vec![None; net.conduits.len()]).1
     } else {
         Vec::new()
     };

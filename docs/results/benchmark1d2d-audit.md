@@ -33,7 +33,7 @@ Set up with the strip models of `scripts/a1f_inputs.py` (one cell wide), the cas
 
 | Case | What is missing |
 | :--- | :--- |
-| A1F-020 (Bélanger hydraulic jump) | A supercritical inflow edge (both `q` and `h` held) |
+| A1F-020 (Bélanger hydraulic jump) | Done (16 Dec 2026): a `supercritical_inflow` edge (spec 3.2), whose inflow enters at its own speed. Both surfaces hold the exact step to round-off (relative L1 3.5e-11 %, limit 1 %) on every grid. At a face the S-D momentum-conservative form is the discrete Rankine–Hugoniot balance, `q (u₁ − u₂) = g h̄ Δh` with `h̄` the mean depth. The scorer then gives no convergence verdict ("errors at round-off on every grid"), so the gate checks its accuracy only. Started half a cell off (x = 50.25 m, 0.5 m cells), the implicit surface settles to a sharp jump at 50.75 m with the exact depths and flow. The explicit surface drains the cell ahead of the jump to 0.09 m, the jump drifts to 48.75 m, and the flow still swings (0.50 to 0.72 m²/s at 200 s). This is the same fault as on A1F-041. |
 | A2A-020 (oblique hydraulic jump, 2D) | The same supercritical inflow edge |
 | A2C-EA1 (EA test 1, pond behind a sill; 700 cells, 20 h) | Done: a level series at an edge. Pond levels within 5 mm, peak within 5 mm (limits 20 mm). The non-gating volume check reads 6.6 % because the scorer sums depth above each cell's lowest pixel; the engine's own stored volume is 10,136 m³ against 9,954 m³ (+1.8 %) |
 | A2C-EA2 (EA test 2, floodplain depressions; 10,000 cells, 48 h) | Done: mass error 5e-12 % (limit 0.1 %); its active area is the whole square. 16 s explicit, 108 s implicit |
@@ -54,6 +54,6 @@ Drafts whose inputs are not yet built or not redistributable: A1F-030, A1F-110, 
 
 1. The explicit surface's dry-bed front (done: `explicit-surface.md` Update 14).
 2. A1F-011 and A1F-042 into the gate, with their accuracy checked even while their convergence is open, so that a change like the one Update 14 fixes fails the gate (done: `ACCURATE_ONLY` in `scripts/check_scorecards.py`, with A1F-010 moved there from `KNOWN_FAILING`; both surfaces pass it).
-3. Edge conditions: free outflow (A1F-041), supercritical inflow (A1F-020, A2A-020), a level in time (EA1); EA1 and EA2 inputs. Free outflow is done (implicit passes A1F-041; spec 3.2), and so are the level in time and EA1 and EA2 (`scripts/ea_inputs.py`; both pass on both surfaces and are in the gate). Adding EA1 found an explicit-surface oscillation at held levels (`explicit-surface.md` Update 15), also fixed.
+3. Edge conditions: free outflow (A1F-041), supercritical inflow (A1F-020, A2A-020), a level in time (EA1); EA1 and EA2 inputs. Free outflow and supercritical inflow are done (implicit passes A1F-041; A1F-020 exact on both; spec 3.2), and so are the level in time and EA1 and EA2 (`scripts/ea_inputs.py`; both pass on both surfaces and are in the gate). Adding EA1 found an explicit-surface oscillation at held levels (`explicit-surface.md` Update 15), also fixed.
 4. The gate's benchmark pin moved to the benchmark's head.
 5. Force mains (A1P-001, A1P-010).

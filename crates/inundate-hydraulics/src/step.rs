@@ -1197,6 +1197,10 @@ pub struct Face {
     /// `None` is a wall (no flow). A side beyond a fixed head continues the face's own flow
     /// (zero gradient) whatever this says (spec 4.3).
     pub beyond: [Option<f64>; 2],
+    /// The speed of a known inflow beyond (in this face's direction, m/s), where the edge
+    /// sets it (supercritical inflow, spec 3.2); otherwise the inflow is taken at this face's
+    /// area.
+    pub beyond_speed: [Option<f64>; 2],
     /// The parallel faces on the low and high transverse side, if any: on an x-face, the
     /// x-faces south and north of it. Used by the cross terms (spec 4.3).
     pub side: [Option<usize>; 2],
@@ -2405,7 +2409,7 @@ fn step_once(
             // a known edge inflow enters at this face's area; a wall carries nothing.
             let beyond = |side: usize, end: End| match (end, f.beyond[side]) {
                 (End::Head(_), _) => (q, u),
-                (End::Volume(_), Some(b)) => (b, b / area),
+                (End::Volume(_), Some(b)) => (b, f.beyond_speed[side].unwrap_or(b / area)),
                 (End::Volume(_), None) => (0.0, 0.0),
             };
             let (q_prev, u_prev) = f

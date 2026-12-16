@@ -201,7 +201,8 @@ enum RawBoundary {
 struct RawBoundarySpec {
     /// `unit_inflow` (needs `q`), `level` (needs `level`, or `series` for a level that
     /// varies in time), `depth` (needs `depth`), `free` (a transmissive edge: the level
-    /// beyond is the edge cell's own) or `inflow` (needs `series`, optionally `span`).
+    /// beyond is the edge cell's own), `supercritical_inflow` (needs `q` and `depth`) or
+    /// `inflow` (needs `series`, optionally `span`).
     #[serde(rename = "type")]
     kind: String,
     /// Total inflow hydrograph `[t (s), Q (m³/s)]` (`inflow`), or the level held at the edge
@@ -814,21 +815,31 @@ pub fn parse_coupling_in(json: &str, base: &std::path::Path) -> Result<CoupledMo
                     net.structures.push(st);
                 }
             }
-            ("unit_inflow", Some(q), None, None) => {
+            ("unit_inflow", Some(q), None, None)
+            | ("supercritical_inflow", Some(q), None, Some(_)) => {
                 if !q.is_finite() {
                     return bad(format!("{side} boundary: unit inflow must be finite"));
                 }
+                // Supercritical inflow sets its depth too: it enters at its own speed `q / h`,
+                // not at the face's area (spec 3.2).
+                let speed = match depth {
+                    Some(h) if h > 0.0 && h.is_finite() => Some(q / h),
+                    Some(_) => return bad(format!("{side} boundary: depth must be positive")),
+                    None => None,
+                };
                 // Sources on the edge cells: q per metre of edge (spec 7). The interior face
                 // behind each edge cell sees the inflow as the flow beyond it, so the water
                 // enters with its momentum (spec 4.3).
                 edge_inflow.extend(edge.iter().map(|&(c, _, _)| (c, q * dx)));
                 for k in 0..edge.len() {
-                    match side {
-                        "left" => net.faces[xf(0, k)].beyond[0] = Some(q * dx),
-                        "right" => net.faces[xf(nx - 2, k)].beyond[1] = Some(-q * dx),
-                        "bottom" => net.faces[yf(k, 0)].beyond[0] = Some(q * dx),
-                        _ => net.faces[yf(k, ny - 2)].beyond[1] = Some(-q * dx),
-                    }
+                    let (f, s, sign) = match side {
+                        "left" => (xf(0, k), 0, 1.0),
+                        "right" => (xf(nx - 2, k), 1, -1.0),
+                        "bottom" => (yf(k, 0), 0, 1.0),
+                        _ => (yf(k, ny - 2), 1, -1.0),
+                    };
+                    net.faces[f].beyond[s] = Some(sign * q * dx);
+                    net.faces[f].beyond_speed[s] = speed.map(|u| sign * u);
                 }
             }
             ("level" | "depth" | "free", None, l, d)
@@ -885,6 +896,7 @@ pub fn parse_coupling_in(json: &str, base: &std::path::Path) -> Result<CoupledMo
                         prev,
                         next,
                         beyond: [None, None],
+                        beyond_speed: [None, None],
                         // No cross terms on a face to a fixed head (spec 4.3).
                         side: [None, None],
                         corner: [[None, None], [None, None]],
@@ -2265,6 +2277,38 @@ mod surface_tests {
         }
     }
 
+    /// Supercritical inflow sets both depth and discharge: started dry, a frictionless flat
+    /// strip fills to uniform flow at the inflow's depth, leaving across a free edge.
+    #[test]
+    fn supercritical_inflow_sets_depth_and_discharge() {
+        let (h1, q1) = (0.2_f64, 0.7_f64);
+        let json = format!(
+            r#"{{
+          "surface": {{"x0": 0.0, "x1": 50.0, "y0": 0.0, "y1": 1.0, "cell_size": 1.0,
+                      "manning_n": 0.0, "bed": {{"type": "flat", "z": 0.0}},
+                      "boundaries": {{"left": {{"type": "supercritical_inflow", "q": {q1},
+                                               "depth": {h1}}},
+                                     "right": "free", "top": "wall", "bottom": "wall"}}}},
+          "duration_s": 120, "output_interval_s": 120
+        }}"#
+        );
+        for explicit in [false, true] {
+            let mut cm = parse_coupling(&json).expect("parses");
+            if explicit {
+                cm.explicit_surface = Some(ExplicitOptions::default());
+            }
+            let mut st = cm.initial_state();
+            simulate_coupled(&mut cm, &mut st, 0.5, 0.9, &StepOptions::default()).expect("runs");
+            for (c, &z) in cm.cell_bed.iter().enumerate() {
+                let h = st.eta[c] - z;
+                assert!(
+                    (h - h1).abs() < 0.01 * h1,
+                    "explicit {explicit}, cell {c}: {h}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn refuses_bad_boundaries() {
         let base = r#"{"surface": {"x0": 0.0, "x1": 20.0, "y0": 0.0, "y1": 20.0, "cell_size": 10.0,
@@ -2278,6 +2322,8 @@ mod surface_tests {
             r#""moat""#,
             r#"{"type": "depth", "depth": 1.0, "speed": 2.0}"#,
             r#"{"type": "free", "depth": 1.0}"#,
+            r#"{"type": "supercritical_inflow", "q": 1.0}"#,
+            r#"{"type": "supercritical_inflow", "depth": 1.0}"#,
         ] {
             let json = base.replace("LEFT", left);
             assert!(parse_coupling(&json).is_err(), "{left} should be refused");

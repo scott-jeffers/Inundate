@@ -26,6 +26,9 @@ EXPECTED_PASS = [
 ]
 # Optional (slow) cases: checked when their scorecard exists.
 OPTIONAL_PASS = ["A2C-EA4"]
+# Cases slow on the implicit surface only: expected on the explicit one, optional on the implicit
+# (A2C-EA5: 60 s explicit, 410 s implicit; docs/results/ea5-valley.md).
+SLOW_ON_IMPLICIT = ["A2C-EA5"]
 # Accurate on their finest grid, convergence not yet verified: the gate fails if any of their
 # cards is not accurate, and notes when one becomes verified.
 ACCURATE_ONLY = {
@@ -46,6 +49,9 @@ for cid, (passes_on, why) in ONE_SURFACE.items():
         EXPECTED_PASS.append(cid)
     else:
         KNOWN_FAILING[cid] = why
+
+for cid in SLOW_ON_IMPLICIT:
+    (OPTIONAL_PASS if SURFACE == "implicit" else EXPECTED_PASS).append(cid)
 
 version = sys.argv[2] if len(sys.argv) > 2 else None
 cards = {}

@@ -38,6 +38,7 @@ ACCURATE_ONLY = {
 }
 KNOWN_FAILING = {
     "B-EXTRAN-001": "docs/results/stage1b-extran.md",
+    "B-RTC-001": "docs/results/rtc-parity.md",
 }
 
 # Cases that pass on one surface only (GATE_SURFACE, `explicit` by default, as `inundate

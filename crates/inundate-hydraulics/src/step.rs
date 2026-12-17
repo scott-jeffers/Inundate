@@ -1400,6 +1400,9 @@ pub struct StepOptions {
     /// flow, as Stelling and Duinmeijer (2003) take it (the default); `false`: at the higher
     /// of its two cells' levels (Bates et al. 2010). Spec 3.2.
     pub upwind_face_depth: bool,
+    /// A still conduit's Courant limit from the flow the water at its higher end can start
+    /// (spec 4.4, reachable flow); `false`: no limit from a conduit that carries nothing.
+    pub reachable_courant: bool,
     /// An optional accuracy limit on 2D faces: `(|u| + √(g h)) Δt / L ≤ wave_courant` on every
     /// wet face, `h` its hydraulic depth (spec 4.4). Not needed for stability; for rapidly
     /// varied flow and refinement studies at a fixed Courant number.
@@ -1580,6 +1583,11 @@ pub enum FaceAdvection {
 /// (2019) threshold.
 pub const SD_FILM_DEPTH: f64 = 1e-8;
 
+/// A flow left on a drained conduit whose critical depth is below this (m) sets no reachable
+/// Courant limit (spec 4.4): it is a trickle, not a flow that can empty its upstream junction
+/// within a step. The same 1 mm as the pump and outlet dry-depth regularisations.
+pub const REACHABLE_TRICKLE_DEPTH: f64 = 1e-3;
+
 /// Most sweeps of the explicit-outflow limiter's inflow count in a step (spec 4.2).
 const MAX_LIMITER_SWEEPS: usize = 64;
 
@@ -1613,6 +1621,7 @@ impl Default for StepOptions {
             g: STANDARD_GRAVITY,
             face_advection: FaceAdvection::StellingDuinmeijer,
             upwind_face_depth: true,
+            reachable_courant: true,
             wave_courant: None,
             normal_flow_limit: None,
             swmm_momentum: false,
@@ -4106,6 +4115,34 @@ pub fn stable_dt(net: &Network, state: &State, opts: &StepOptions, courant: f64)
         }
         let h = depths[j];
         let area = k.section.area(h);
+        // A still conduit with water at its higher end (spec 4.4, reachable flow): within the
+        // step that water can start to run in at critical depth, `2/3` of its depth over the
+        // inlet, so its speed bounds the step as a running conduit's would. Without it a
+        // conduit that a step left dry set no limit, the next step was long enough to drain
+        // its upstream junction past empty, and the two alternated (`docs/results/rtc-parity.md`).
+        let still = state.q[j] == 0.0 || h < SD_FILM_DEPTH;
+        if still && !k.closed && opts.reachable_courant {
+            // A flow on a film (its ends drained by the last step) runs at least at its own
+            // critical depth; a trickle whose critical depth is under `REACHABLE_TRICKLE_DEPTH`
+            // sets none (the Bellinge film test in `tests/step.rs`).
+            let q = state.q[j].abs();
+            if q > 0.0 {
+                let yc = critical_depth(&k.section, q, opts.g);
+                let a = k.section.area(yc);
+                if yc >= REACHABLE_TRICKLE_DEPTH && a > 0.0 {
+                    dt = dt.min(courant * k.length * a / q);
+                }
+            }
+            let (yf, yt) = (level(k.from) - k.z_from, level(k.to) - k.z_to);
+            let y = yf.max(yt).min(k.section.depth());
+            if y >= SD_FILM_DEPTH {
+                let yc = 2.0 * y / 3.0;
+                let (a, w) = (k.section.area(yc), k.section.top_width(yc));
+                if a > 0.0 && w > 0.0 {
+                    dt = dt.min(courant * k.length / (opts.g * a / w).sqrt());
+                }
+            }
+        }
         // As in `step`: a film carries no advection and sets no limit (spec 4.4).
         if h >= SD_FILM_DEPTH && area > 0.0 && state.q[j] != 0.0 {
             // As in `step`, the speed is the flow over the larger of the area and the area at

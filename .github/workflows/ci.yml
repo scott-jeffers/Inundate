@@ -56,6 +56,7 @@ jobs:
           python scripts/fetch_inputs.py A2C-EA1
           python scripts/fetch_inputs.py A2C-EA2
           python scripts/fetch_inputs.py A2C-EA5
+          python scripts/fetch_inputs.py B-RTC-001
       # SKIP_SLOW leaves out EA Test 4 (80,000 cells, several minutes); run it locally or on
       # a schedule.
       # pipefail: the gate's exit status, not tee's, decides the step.

@@ -4,7 +4,13 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Inundate QA/QC</title>
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 16 16%22%3E%3Ccircle cx=%228%22 cy=%228%22 r=%227%22 fill=%22%232370cd%22/%3E%3C/svg%3E">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 16 16%22%3E%3Ccircle cx=%228%22 cy=%228%22 r=%227%22 fill=%22%231e2b2f%22/%3E%3Cpath d=%22M3 9c2-2 3.5 2 5 0s3 2 5 0%22 fill=%22none%22 stroke=%22%238ec1da%22 stroke-width=%221.6%22/%3E%3C/svg%3E">
+<script>
+// Theme before first paint: saved choice, else the system setting.
+(function () { var t = localStorage.getItem("qaqc.theme"); if (t !== "light" && t !== "dark") t = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light"; document.documentElement.dataset.theme = t; })();
+</script>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Public+Sans:wght@400;600;700&display=swap">
 <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
 <link rel="stylesheet" href="/static/style.css">
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
@@ -13,19 +19,38 @@
 </head>
 <body>
 <header>
-  <h1>Inundate QA/QC</h1>
-  <select id="model-select" title="Model"></select>
+  <h1 class="brand"><svg width="24" height="24" viewBox="0 0 24 24" aria-hidden="true"><path d="M2 15c3.5-3.5 6 3.5 10 0s6.5 3.5 10 0" fill="none" stroke="var(--water-4)" stroke-width="2.2" stroke-linecap="round"/><path d="M2 9c3.5-3.5 6 3.5 10 0s6.5 3.5 10 0" fill="none" stroke="var(--water-2)" stroke-width="2.2" stroke-linecap="round"/></svg>Inundate <span class="sub">QA/QC</span></h1>
+  <select id="model-select" aria-label="Model"></select>
   <span id="model-info" class="muted"></span>
   <span class="grow"></span>
-  <input id="find" list="find-list" placeholder="Find node or link…" autocomplete="off">
+  <input id="find" list="find-list" placeholder="Find node or link" autocomplete="off" aria-label="Find node or link">
   <datalist id="find-list"></datalist>
   <span id="ws" class="muted small"></span>
+  <button id="theme-btn" class="icon-btn ghost" aria-label="Switch to dark theme" title="Light or dark theme"><svg width="18" height="18" viewBox="0 0 24 24" stroke-width="2" aria-hidden="true"><path d="M21 13A9 9 0 1 1 11 3a7 7 0 0 0 10 10z"/></svg></button>
 </header>
 
 <main>
   <aside id="side">
+    <section class="runs">
+      <h2>Runs <span class="small muted">A is the reference, B is compared with it</span></h2>
+      <table id="runs-table">
+        <thead><tr><th title="Plot this run">Plot</th><th>Engine</th><th title="Reference">A</th><th title="Compared">B</th><th>Wall</th><th title="SWMM: flow routing continuity error. Inundate: summed |mass error| over inflow">Cont. %</th><th></th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </section>
+
     <section>
-      <h2>Model</h2>
+      <h2>Run engines</h2>
+      <div id="engine-boxes"></div>
+      <div class="row">
+        <input id="ind-args" placeholder="Extra Inundate flags, e.g. --max-segment none" title="Added to the plain Inundate run">
+      </div>
+      <div class="row"><button id="run-btn" class="primary">Run selected engines</button></div>
+      <div id="job" class="small"></div>
+    </section>
+
+    <details id="setup">
+      <summary>Model setup</summary>
       <div class="row">
         <input id="add-path" placeholder="Path to a .inp (or Inundate coupling .json) on this computer">
         <button id="add-btn">Add</button>
@@ -36,7 +61,7 @@
       </div>
       <div class="row">
         <label for="epsg" class="small">Map CRS (EPSG)</label>
-        <input id="epsg" placeholder="e.g. 2272" size="7">
+        <input id="epsg" placeholder="for example 2272" size="7">
         <button id="epsg-btn" class="ghost">Apply</button>
       </div>
       <div id="cpl-row" style="display:none">
@@ -47,25 +72,7 @@
         </div>
       </div>
       <p class="small muted">With an EPSG code the network is drawn over OpenStreetMap; without one, in the model's own coordinates.</p>
-    </section>
-
-    <section>
-      <h2>Run</h2>
-      <div id="engine-boxes"></div>
-      <div class="row">
-        <input id="ind-args" placeholder="Extra Inundate flags, e.g. --max-segment none" title="Added to the plain Inundate run">
-      </div>
-      <div class="row"><button id="run-btn" class="primary">Run selected engines</button></div>
-      <div id="job" class="small"></div>
-    </section>
-
-    <section class="runs">
-      <h2>Runs <span class="small muted">A = reference, B = compared</span></h2>
-      <table id="runs-table">
-        <thead><tr><th title="Plot this run">Plot</th><th>Engine</th><th title="Reference">A</th><th title="Compared">B</th><th>Wall</th><th title="SWMM: flow routing continuity error. Inundate: summed |mass error| over inflow">Cont. %</th><th></th></tr></thead>
-        <tbody></tbody>
-      </table>
-    </section>
+    </details>
   </aside>
 
   <section id="center">
@@ -89,14 +96,14 @@
           <label class="small">2D surface <select id="surf-field">
             <option value="none">off</option><option value="depth" selected>Depth</option><option value="head">Water level</option><option value="speed">Speed</option>
           </select></label>
-          <label class="small" title="Depths below this are not drawn">dry &lt; <input id="surf-dry" type="number" value="0.01" step="0.01" min="0" style="width:60px"> m</label>
+          <label class="small" title="Depths below this are not drawn">dry &lt; <input id="surf-dry" type="number" value="0.01" step="0.01" min="0" style="width:72px"> m</label>
         </div>
       </div>
       <div id="legend" class="panel"></div>
       <div id="time-bar" class="panel">
-        <button id="play" title="Play / pause">▶</button>
-        <input type="range" id="time" min="0" max="0" value="0">
-        <span id="time-label" class="mono"></span>
+        <button id="play" title="Play or pause" aria-label="Play">▶</button>
+        <input type="range" id="time" min="0" max="0" value="0" aria-label="Simulation time">
+        <span id="time-label"></span>
       </div>
     </div>
 

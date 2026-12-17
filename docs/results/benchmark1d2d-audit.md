@@ -1,6 +1,6 @@
 # Benchmark1D2D: every case, what Inundate runs, and what is missing (2026-12-16)
 
-An audit of the whole catalog (benchmark1d2d at the gate's pin `ee4ac22` and at its head `8f21859`), with each case Inundate could set up run on both surfaces. The gate (`scripts/score_benchmark1d2d.sh`, `scripts/check_scorecards.py`) runs 15 of the catalog's 46 cases. Inundate `037da2b` (main), plus the fix of `explicit-surface.md` Update 14 where noted.
+An audit of the whole catalog (benchmark1d2d at the gate's pin `ee4ac22` and at its head `8f21859`). On 17 Dec 2026 the gate's pin moved to `8f21859`: on Inundate a89ee83 (explicit, `SKIP_SLOW`) every scorecard is the same at both versions except the known failure B-EXTRAN-001, whose v3.0.0 reference reports every 30 s (volume +2.77 % → +6.08 %, peak −10.29 % → −10.29 %); 21/21 expected passes at both, with each case Inundate could set up run on both surfaces. The gate (`scripts/score_benchmark1d2d.sh`, `scripts/check_scorecards.py`) runs 15 of the catalog's 46 cases. Inundate `037da2b` (main), plus the fix of `explicit-surface.md` Update 14 where noted.
 
 ## In the gate
 

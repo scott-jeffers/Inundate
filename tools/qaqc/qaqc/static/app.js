@@ -1,13 +1,32 @@
 // Inundate QA/QC dashboard. Plain JS over the server's JSON API (qaqc/server.py).
 "use strict";
 
-// Fixed colours per engine (categorical slots in a fixed order, never cycled).
-const ENGINE_COLORS = { swmm5: "#257de0", openswmm: "#f47230", inundate: "#00b894", "inundate-swmm5": "#f2a600" };
-const EXTRA_COLORS = ["#ee7fac", "#008a17", "#6a4ce2", "#ec4647"];
-// Sequential (magnitude): one blue hue, light to dark. Diverging (B - A): blue, grey, red.
-const SEQ = ["#cce3fd", "#9dc8f7", "#6aabf1", "#338ced", "#2370cd", "#1757ac", "#0e3d7e"];
-const DIV = ["#1757ac", "#338ced", "#9dc8f7", "#e4e4e4", "#f5a3a3", "#ec4647", "#b32222"];
-const NULL_COLOR = "#b8bec6";
+// Every colour comes from the theme tokens in style.css (light "Topo sheet", dark "Control room"),
+// read again whenever the theme changes. Engines keep fixed categorical slots, never cycled.
+// Sequential (magnitude): water, light to dark (dark theme: dark to light). Diverging (B - A):
+// ochre or amber below zero, neutral at zero, purple or lilac above.
+let ENGINE_COLORS = {}, EXTRA_COLORS = [], SEQ = [], DIV = [], NULL_COLOR = "", C = {};
+function readTheme() {
+  const cs = getComputedStyle(document.documentElement), v = (k) => cs.getPropertyValue("--" + k).trim();
+  ENGINE_COLORS = { swmm5: v("eng-swmm5"), openswmm: v("eng-openswmm"), inundate: v("eng-inundate"), "inundate-swmm5": v("eng-inundate-swmm5") };
+  EXTRA_COLORS = [0, 1, 2, 3].map((i) => v("eng-x" + i));
+  SEQ = [0, 1, 2, 3, 4, 5, 6].map((i) => v("water-" + i));
+  DIV = [0, 1, 2, 3, 4, 5, 6].map((i) => v("div-" + i));
+  NULL_COLOR = v("null");
+  C = Object.fromEntries(["text", "text-2", "surface", "line", "sel", "casing", "node-stroke", "outfall", "polygon", "extent",
+    "ground", "crown", "invert", "grid", "zero", "diff-line", "cursor", "font"].map((k) => [k.replace(/-(.)/g, (_, c) => c.toUpperCase()), v(k)]));
+}
+readTheme();
+// Plotly layouts get the theme's font, text, grid and background here.
+function plotReact(el, traces, layout, config) {
+  const ax = (a) => ({ gridcolor: C.grid, linecolor: C.line, zerolinecolor: C.zero, tickcolor: C.line, ...a });
+  const lay = { ...layout, paper_bgcolor: "rgba(0,0,0,0)", plot_bgcolor: "rgba(0,0,0,0)", font: { family: C.font, color: C.text2, size: 12 },
+    hoverlabel: { bgcolor: C.surface, bordercolor: C.line, font: { family: C.font, color: C.text } } };
+  for (const k of Object.keys(lay)) if (/^[xy]axis\d*$/.test(k)) lay[k] = ax(lay[k]);
+  if (lay.legend) lay.legend = { ...lay.legend, font: { color: C.text, ...(lay.legend.font || {}) } };
+  return Plotly.react(el, traces, lay, config);
+}
+const emptyPlot = (el, text) => plotReact(el, [], { annotations: [{ text, showarrow: false, xref: "paper", yref: "paper", x: 0.5, y: 0.5, font: { color: C.text2, size: 13 } }], xaxis: { visible: false }, yaxis: { visible: false }, margin: { t: 10 } }, { responsive: true });
 
 const NODE_VARS = { depth: "Depth", head: "Head (HGL)", flooding: "Flooding", total_inflow: "Total inflow", volume: "Volume" };
 const LINK_VARS = { flow: "Flow", velocity: "Velocity", depth: "Depth", capacity: "Capacity (d/D)" };
@@ -44,6 +63,8 @@ function toast(msg, ms = 3500) {
   clearTimeout(toast._t); toast._t = setTimeout(() => (t.style.display = "none"), ms);
 }
 const fmt = (v, d = 4) => (v === null || v === undefined || Number.isNaN(v)) ? "–" : (Math.abs(v) >= 1e5 || (Math.abs(v) < 1e-3 && v !== 0) ? v.toExponential(2) : (+v.toPrecision(d)).toString());
+// Run summaries: below 0.001 reads as "< 0.001", not as an exponent.
+const small = (v, d) => (v !== null && v !== undefined && Math.abs(v) < 1e-3 && v !== 0 ? "&lt;&nbsp;0.001" : fmt(v, d));
 function hms(s) {
   const sign = s < 0 ? "-" : ""; s = Math.abs(Math.round(s));
   const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), x = s % 60;
@@ -51,12 +72,13 @@ function hms(s) {
 }
 const runById = (id) => S.runs.find((r) => r.id === id);
 function runColor(run) {
-  if (!run) return "#888";
+  if (!run) return C.text2;
   if (ENGINE_COLORS[run.engine]) return ENGINE_COLORS[run.engine];
   const extras = [...new Set(S.runs.map((r) => r.engine).filter((e) => !ENGINE_COLORS[e]))];
   return EXTRA_COLORS[extras.indexOf(run.engine) % EXTRA_COLORS.length];
 }
-const runName = (run) => run ? `${run.label} · ${run.id.slice(9, 13).replace(/(..)(..)/, "$1:$2")}` : "";
+// The run's own clock time ("ran 04:24"), so it never reads as a simulation time.
+const runName = (run) => run ? `${run.label}, ran ${run.id.slice(9, 13).replace(/(..)(..)/, "$1:$2")}` : "";
 function unitOf(kind, v) {
   if (!S.net) return "";
   const L = S.net.length_unit, Q = S.net.flow_units.toLowerCase();
@@ -74,7 +96,7 @@ async function init() {
     const ok = S.status.engines[p.kind].ok;
     const l = document.createElement("label");
     if (!ok) l.className = "na";
-    l.innerHTML = `<input type="checkbox" value="${p.key}" ${ok ? "checked" : "disabled"}> <span class="swatch" style="background:${ENGINE_COLORS[p.key]}"></span> ${p.label}` +
+    l.innerHTML = `<input type="checkbox" value="${p.key}" ${ok ? "checked" : "disabled"}> <span class="swatch" data-engine="${p.key}" style="background:${ENGINE_COLORS[p.key]}"></span> ${p.label}` +
       (ok ? "" : ` <span class="small">(not installed: ${S.status.engines[p.kind].hint})</span>`);
     box.appendChild(l);
   }
@@ -88,7 +110,8 @@ async function loadModels(select) {
   S.models = await api("/api/models");
   const sel = $("#model-select");
   sel.innerHTML = "";
-  if (!S.models.length) sel.add(new Option("No models yet: add a .inp on the left", ""));
+  if (!S.models.length) sel.add(new Option("No models yet: add a .inp under Model setup", ""));
+  $("#setup").open = !S.models.length;
   for (const m of S.models) sel.add(new Option(m.name + (m.exists ? "" : " (file missing)"), m.key));
   const want = select || localStorage.getItem("qaqc.model");
   if (want && S.models.some((m) => m.key === want)) sel.value = want;
@@ -110,7 +133,7 @@ async function openModel(key) {
     else if (!box.dataset.touched) box.checked = true;
   }
   S.net = await api(`/api/models/${key}/network`);
-  $("#model-info").textContent = `${S.net.nodes.length} nodes · ${S.net.links.length} links · ${S.net.flow_units}` + (S.net.title ? ` · ${S.net.title}` : "");
+  $("#model-info").textContent = `${S.net.nodes.length} nodes, ${S.net.links.length} links, ${S.net.flow_units}` + (S.net.title ? `. ${S.net.title}` : "");
   const dl = $("#find-list"), nl = $("#node-list");
   dl.innerHTML = ""; nl.innerHTML = "";
   for (const n of S.net.nodes) { dl.appendChild(new Option(n.id, "node:" + n.id)); nl.appendChild(new Option(n.id)); }
@@ -158,20 +181,21 @@ async function setupProjection(epsg) {
   }
 }
 const ll = (x, y) => (S.proj ? S.proj(x, y) : S.local(x, y));
+const nodeStroke = (n) => (n && n.kind === "outfall" ? C.outfall : C.nodeStroke);
 
 function drawNetwork() {
   const nodes = Object.fromEntries(S.net.nodes.map((n) => [n.id, n]));
-  S.layers = { nodes: {}, links: {} };
+  S.layers = { nodes: {}, links: {}, casing: [], deco: [] };
   S.group = L.featureGroup().addTo(S.map);
   const renderer = L.canvas({ tolerance: 6 });
   for (const p of S.net.polygons) {
-    if (p.xy.length > 2) L.polygon(p.xy.map(([x, y]) => ll(x, y)), { renderer, color: "#9aa5b1", weight: 1, fillOpacity: 0.06, interactive: false }).addTo(S.group);
+    if (p.xy.length > 2) S.layers.deco.push(L.polygon(p.xy.map(([x, y]) => ll(x, y)), { renderer, color: C.polygon, weight: 1, opacity: 0.6, fillOpacity: 0.05, interactive: false, role: "polygon" }).addTo(S.group));
   }
   for (const lk of S.net.links) {
     const a = nodes[lk.from], b = nodes[lk.to];
     if (!a || !b || a.x === null || b.x === null) continue;
     const pts = [[a.x, a.y], ...lk.vertices, [b.x, b.y]].map(([x, y]) => ll(x, y));
-    L.polyline(pts, { renderer, color: "#5b6670", weight: lk.kind === "conduit" ? 5 : 4, opacity: 0.55, interactive: false }).addTo(S.group);
+    S.layers.casing.push(L.polyline(pts, { renderer, color: C.casing, weight: lk.kind === "conduit" ? 6 : 5, opacity: 0.9, interactive: false }).addTo(S.group));
     const line = L.polyline(pts, { renderer, color: NULL_COLOR, weight: lk.kind === "conduit" ? 3 : 2.5, dashArray: lk.kind === "conduit" ? null : "4 3" });
     line.on("click", (e) => { L.DomEvent.stopPropagation(e); select("link", lk.id); });
     line.bindTooltip(() => tipText("link", lk.id), { sticky: true });
@@ -182,7 +206,7 @@ function drawNetwork() {
     if (n.x === null) continue;
     const big = n.kind === "storage" || n.kind === "outfall";
     const c = L.circleMarker(ll(n.x, n.y), {
-      renderer, radius: (big ? 6 : 4) * (S.net.nodes.length > 500 ? 0.6 : 1), weight: n.kind === "outfall" ? 2 : 1, color: n.kind === "outfall" ? "#191919" : "#4a5560",
+      renderer, radius: (big ? 6 : 4) * (S.net.nodes.length > 500 ? 0.6 : 1), weight: n.kind === "outfall" ? 2 : 1, color: nodeStroke(n),
       fillColor: NULL_COLOR, fillOpacity: 1,
     });
     c.on("click", (e) => { L.DomEvent.stopPropagation(e); e.originalEvent.shiftKey ? profilePick(n.id) : select("node", n.id); });
@@ -194,7 +218,7 @@ function drawNetwork() {
   if (S.net.surface_extent) {
     const [x0, y0, x1, y1] = S.net.surface_extent;
     b.extend(L.latLng(ll(x0, y0))); b.extend(L.latLng(ll(x1, y1)));
-    L.rectangle([ll(x0, y0), ll(x1, y1)], { renderer, color: "#8a939c", weight: 1, dashArray: "4 4", fill: false, interactive: false }).addTo(S.group);
+    S.layers.deco.push(L.rectangle([ll(x0, y0), ll(x1, y1)], { renderer, color: C.extent, weight: 1, dashArray: "4 4", fill: false, interactive: false, role: "extent" }).addTo(S.group));
   }
   S.map.invalidateSize();
   if (b.isValid()) S.map.fitBounds(b, { paddingTopLeft: [30, 90], paddingBottomRight: [220, 70] });
@@ -279,7 +303,7 @@ async function paintFrame() {
     const isSel = S.sel && S.sel.kind === "link" && S.sel.id === id;
     l.setStyle({ color: colorFor(S.frame.link.get(id), S.scale.link), weight: isSel ? 7 : (l.options.dashArray ? 2.5 : 3) });
   }
-  if (S.sel && S.sel.kind === "node" && S.layers.nodes[S.sel.id]) S.layers.nodes[S.sel.id].setStyle({ color: "#ec4647", weight: 3 });
+  if (S.sel && S.sel.kind === "node" && S.layers.nodes[S.sel.id]) S.layers.nodes[S.sel.id].setStyle({ color: C.sel, weight: 3 });
   await paintSurface();
   drawLegend();
 }
@@ -333,16 +357,16 @@ function renderRuns() {
   for (const r of S.runs) {
     const ok = r.status === "ok";
     const tr = document.createElement("tr");
-    if (r.status === "error") tr.className = "err";
+    tr.className = [r.status === "error" ? "err" : "", S.A === r.id ? "is-a" : "", S.B === r.id ? "is-b" : ""].join(" ").trim();
     const cont = r.routing_continuity_pct ?? r.mass_error_pct;
     tr.innerHTML = `
       <td>${ok ? `<input type="checkbox" data-plot="${r.id}" ${S.plot.has(r.id) ? "checked" : ""}>` : ""}</td>
-      <td class="eng" title="${r.id}\n${r.version || ""}${r.message ? "\n" + r.message : ""}"><div><span class="swatch" style="background:${runColor(r)}"></span> ${r.label}</div><div class="when">${r.started || ""}${r.status !== "ok" ? " · " + r.status : ""}</div></td>
+      <td class="eng" title="${r.id}\n${r.version || ""}${r.message ? "\n" + r.message : ""}"><div><span class="swatch" style="background:${runColor(r)}"></span> ${S.A === r.id ? '<span class="ab" title="Reference run">A</span>' : ""}${S.B === r.id ? '<span class="ab" title="Compared run">B</span>' : ""}${r.label}</div><div class="when">${(r.started || "").slice(5, 16)}${r.status !== "ok" ? " · " + r.status : ""}</div></td>
       <td>${ok ? `<input type="radio" name="runA" data-a="${r.id}" ${S.A === r.id ? "checked" : ""}>` : ""}</td>
       <td>${ok ? `<input type="radio" name="runB" data-b="${r.id}" ${S.B === r.id ? "checked" : ""}>` : ""}</td>
-      <td class="num">${r.wall_s !== undefined ? fmt(r.wall_s, 2) + "&nbsp;s" : ""}</td>
-      <td class="num">${cont !== undefined && cont !== null ? fmt(cont, 2) : ""}</td>
-      <td class="acts"><button data-log="${r.id}" title="Log and report">log</button><button data-del="${r.id}" title="Delete run">✕</button></td>`;
+      <td class="num">${r.wall_s !== undefined ? small(r.wall_s, 2) + "&nbsp;s" : ""}</td>
+      <td class="num">${cont !== undefined && cont !== null ? small(cont, 2) : ""}</td>
+      <td class="acts"><button data-log="${r.id}" title="Log and report">Log</button> <button data-del="${r.id}" title="Delete run" aria-label="Delete run">✕</button></td>`;
     tb.appendChild(tr);
   }
 }
@@ -379,9 +403,9 @@ function updateTimeLabel() {
   let abs = "";
   if (S.net && S.net.start) {
     const d = new Date(Date.parse(S.net.start + "Z") + t * 1000);
-    abs = "  (" + d.toISOString().slice(0, 19).replace("T", " ") + ")";
+    abs = ", " + d.toISOString().slice(0, 16).replace("T", " ");
   }
-  $("#time-label").textContent = `t = ${hms(t)}${abs}`;
+  $("#time-label").innerHTML = `${hms(t)} <span class="muted small">into the run${abs}</span>`;
 }
 
 // ---------------------------------------------------------------- comparison table
@@ -441,7 +465,7 @@ function renderTable() {
 function select(kind, id, zoom) {
   if (S.sel && S.sel.kind === "node" && S.layers.nodes[S.sel.id]) {
     const n = S.net.nodes.find((x) => x.id === S.sel.id);
-    S.layers.nodes[S.sel.id].setStyle({ color: n && n.kind === "outfall" ? "#191919" : "#4a5560", weight: n && n.kind === "outfall" ? 2 : 1 });
+    S.layers.nodes[S.sel.id].setStyle({ color: nodeStroke(n), weight: n && n.kind === "outfall" ? 2 : 1 });
   }
   S.sel = { kind, id };
   if (kind === "cell") {
@@ -456,7 +480,7 @@ function select(kind, id, zoom) {
     if (kind === "node") S.map.setView(layer.getLatLng(), Math.max(S.map.getZoom(), S.proj ? 18 : S.map.getZoom() + 2));
     else S.map.fitBounds(layer.getBounds().pad(0.6));
   }
-  if (kind === "node" && layer) layer.setStyle({ color: "#ec4647", weight: 3 });
+  if (kind === "node" && layer) layer.setStyle({ color: C.sel, weight: 3 });
   refreshMap();
   activateTab("ts");
   drawSeries();
@@ -466,7 +490,7 @@ function select(kind, id, zoom) {
 async function drawSeries() {
   const el = $("#ts-plot");
   if (!S.sel) {
-    Plotly.react(el, [], { annotations: [{ text: "Click a node or link on the map, or a row in the A vs B table", showarrow: false, xref: "paper", yref: "paper", x: 0.5, y: 0.5, font: { color: "#666" } }], xaxis: { visible: false }, yaxis: { visible: false }, margin: { t: 10 } }, { responsive: true });
+    emptyPlot(el, "Click a node or link on the map, or a row in the A vs B table, to plot it here");
     return;
   }
   if (S.sel.kind === "cell") return drawCellSeries();
@@ -485,7 +509,7 @@ async function drawSeries() {
   }
   const shapes = [];
   const t = S.times[S.ti];
-  if (t !== undefined) shapes.push({ type: "line", x0: t / 3600, x1: t / 3600, yref: "paper", y0: 0, y1: 1, line: { color: "#999", width: 1, dash: "dot" } });
+  if (t !== undefined) shapes.push({ type: "line", x0: t / 3600, x1: t / 3600, yref: "paper", y0: 0, y1: 1, line: { color: C.cursor, width: 1, dash: "dot" } });
   const layout = {
     margin: { l: 60, r: 10, t: 24, b: 36 }, showlegend: true, legend: { orientation: "h", y: 1.12 },
     hovermode: "x unified", shapes,
@@ -504,13 +528,13 @@ async function drawSeries() {
       return bv[j - 1] === null || bv[j] === null ? null : bv[j - 1] * (1 - w) + bv[j] * w;
     };
     const d = a.times.map((tt, i) => { const y = interp(tt); return y === null || a.values[i] === null ? null : y - a.values[i]; });
-    traces.push({ x: a.times.map((tt) => tt / 3600), y: d, name: "B − A", xaxis: "x", yaxis: "y2", mode: "lines", line: { color: "#666", width: 1.5 }, showlegend: false, hovertemplate: "B − A %{y:.4g}<extra></extra>" });
-    layout.yaxis2 = { title: { text: "B − A", font: { size: 11 } }, domain: [0, 0.28], zeroline: true, zerolinecolor: "#bbb" };
+    traces.push({ x: a.times.map((tt) => tt / 3600), y: d, name: "B − A", xaxis: "x", yaxis: "y2", mode: "lines", line: { color: C.diffLine, width: 1.5 }, showlegend: false, hovertemplate: "B − A %{y:.4g}<extra></extra>" });
+    layout.yaxis2 = { title: { text: "B − A", font: { size: 11 } }, domain: [0, 0.28], zeroline: true };
   } else {
     layout.yaxis.domain = [0, 1];
     layout.xaxis.anchor = "y";
   }
-  Plotly.react(el, traces, layout, { responsive: true, displaylogo: false });
+  plotReact(el, traces, layout, { responsive: true, displaylogo: false });
 }
 
 // ---------------------------------------------------------------- profile
@@ -563,7 +587,7 @@ function buildProfile() {
 async function drawProfile() {
   const el = $("#pf-plot");
   if (!S.profile) {
-    Plotly.react(el, [], { annotations: [{ text: "Pick a start and end node (or shift-click two nodes on the map)", showarrow: false, xref: "paper", yref: "paper", x: 0.5, y: 0.5, font: { color: "#666" } }], xaxis: { visible: false }, yaxis: { visible: false }, margin: { t: 10 } }, { responsive: true });
+    emptyPlot(el, "Pick a start and end node, or shift-click two nodes on the map");
     return;
   }
   const { pts, segs, nodes } = S.profile;
@@ -574,9 +598,9 @@ async function drawProfile() {
     if (s.link.height) { xCrown.push(s.ch0, s.ch1, null); yCrown.push(s.inv0 + s.link.height, s.inv1 + s.link.height, null); }
   }
   const ground = pts.map((p) => { const n = nodes[p.id]; return n.max_depth ? n.invert + n.max_depth : null; });
-  traces.push({ x: pts.map((p) => p.ch), y: ground, name: "Ground (rim)", mode: "lines+markers", line: { color: "#8a6d3b", width: 1.5 }, marker: { size: 4 }, connectgaps: true, hovertemplate: "rim %{y:.4g}<extra></extra>" });
-  traces.push({ x: xCrown, y: yCrown, name: "Crown", mode: "lines", line: { color: "#555", width: 1.5 }, hoverinfo: "skip" });
-  traces.push({ x: xInv, y: yInv, name: "Invert", mode: "lines", line: { color: "#191919", width: 2 }, fill: "none", hoverinfo: "skip" });
+  traces.push({ x: pts.map((p) => p.ch), y: ground, name: "Ground (rim)", mode: "lines+markers", line: { color: C.ground, width: 1.5 }, marker: { size: 4 }, connectgaps: true, hovertemplate: "rim %{y:.4g}<extra></extra>" });
+  traces.push({ x: xCrown, y: yCrown, name: "Crown", mode: "lines", line: { color: C.crown, width: 1.5 }, hoverinfo: "skip" });
+  traces.push({ x: xInv, y: yInv, name: "Invert", mode: "lines", line: { color: C.invert, width: 2 }, fill: "none", hoverinfo: "skip" });
   const runs = [...S.plot].filter((r) => runById(r));
   const t = S.times[S.ti];
   for (const id of runs) {
@@ -594,7 +618,7 @@ async function drawProfile() {
   }
   const L = S.net.length_unit;
   $("#pf-info").textContent = `${pts.length} nodes, ${fmt(pts[pts.length - 1].ch)} ${L} · HGL at t = ${t !== undefined ? hms(t) : "–"}, dashed = peak over the run`;
-  Plotly.react(el, traces, {
+  plotReact(el, traces, {
     margin: { l: 60, r: 10, t: 10, b: 36 }, legend: { orientation: "v", x: 1.01, y: 1, font: { size: 11 } }, hovermode: "closest",
     xaxis: { title: { text: `distance (${L})`, font: { size: 11 } } },
     yaxis: { title: { text: `elevation (${L})`, font: { size: 11 } } },
@@ -664,8 +688,8 @@ function wire() {
   $("#runs-table").addEventListener("click", async (e) => {
     const t = e.target;
     if (t.dataset.plot) { t.checked ? S.plot.add(t.dataset.plot) : S.plot.delete(t.dataset.plot); drawSeries(); drawProfile(); }
-    else if (t.dataset.a) { S.A = t.dataset.a; await runsChanged(); }
-    else if (t.dataset.b) { S.B = t.dataset.b; await runsChanged(); }
+    else if (t.dataset.a) { S.A = t.dataset.a; renderRuns(); await runsChanged(); }
+    else if (t.dataset.b) { S.B = t.dataset.b; renderRuns(); await runsChanged(); }
     else if (t.dataset.log) { $("#log").textContent = await api(`/api/runs/${S.model}/${t.dataset.log}/log`); activateTab("log"); }
     else if (t.dataset.del) {
       await api(`/api/runs/${S.model}/${t.dataset.del}`, { method: "DELETE" });
@@ -689,8 +713,8 @@ function wire() {
   $("#link-var").addEventListener("change", async (e) => { S.linkVar = e.target.value; await loadCompare(); await computeScales(); refreshMap(); drawSeries(); });
   $("#time").addEventListener("input", (e) => { S.ti = +e.target.value; updateTimeLabel(); refreshMap(); throttledPlots(); });
   $("#play").addEventListener("click", () => {
-    if (S.playing) { clearInterval(S.playing); S.playing = null; $("#play").textContent = "▶"; return; }
-    $("#play").textContent = "❚❚";
+    if (S.playing) { clearInterval(S.playing); S.playing = null; $("#play").textContent = "▶"; $("#play").setAttribute("aria-label", "Play"); return; }
+    $("#play").textContent = "❚❚"; $("#play").setAttribute("aria-label", "Pause");
     S.playing = setInterval(() => {
       if (!S.times.length) return;
       if (S.frameBusy) return; // wait for the map to catch up
@@ -714,6 +738,35 @@ function wire() {
     e.target.value = "";
   });
   $("#pf-go").addEventListener("click", buildProfile);
+  $("#theme-btn").addEventListener("click", () => setTheme(document.documentElement.dataset.theme === "dark" ? "light" : "dark", true));
+  matchMedia("(prefers-color-scheme: dark)").addEventListener("change", (e) => { if (!localStorage.getItem("qaqc.theme")) setTheme(e.matches ? "dark" : "light", false); });
+  themeButton();
+}
+
+function themeButton() {
+  const dark = document.documentElement.dataset.theme === "dark";
+  $("#theme-btn").setAttribute("aria-label", dark ? "Switch to light theme" : "Switch to dark theme");
+  $("#theme-btn").innerHTML = dark
+    ? '<svg width="18" height="18" viewBox="0 0 24 24" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="4.5"/><path d="M12 2v2.5M12 19.5V22M2 12h2.5M19.5 12H22M4.9 4.9l1.8 1.8M17.3 17.3l1.8 1.8M4.9 19.1l1.8-1.8M17.3 6.7l1.8-1.8"/></svg>'
+    : '<svg width="18" height="18" viewBox="0 0 24 24" stroke-width="2" aria-hidden="true"><path d="M21 13A9 9 0 1 1 11 3a7 7 0 0 0 10 10z"/></svg>';
+}
+
+// Switch theme and repaint everything drawn with theme colours (map, legend, runs, plots).
+async function setTheme(t, remember) {
+  document.documentElement.dataset.theme = t;
+  if (remember) localStorage.setItem("qaqc.theme", t);
+  readTheme();
+  themeButton();
+  document.querySelectorAll("#engine-boxes .swatch[data-engine]").forEach((sw) => (sw.style.background = ENGINE_COLORS[sw.dataset.engine] || ""));
+  if (!S.net) return;
+  for (const l of S.layers.casing || []) l.setStyle({ color: C.casing });
+  for (const l of S.layers.deco || []) l.setStyle({ color: l.options.role === "extent" ? C.extent : C.polygon });
+  for (const [id, m] of Object.entries(S.layers.nodes)) m.setStyle({ color: nodeStroke(S.net.nodes.find((n) => n.id === id)) });
+  if (S.sel && S.sel.kind === "node" && S.layers.nodes[S.sel.id]) S.layers.nodes[S.sel.id].setStyle({ color: C.sel, weight: 3 });
+  renderRuns();
+  await refreshMap();
+  drawSeries();
+  drawProfile();
 }
 
 let plotTimer = null;
@@ -779,7 +832,7 @@ const SurfaceLayer = L.Layer.extend({
     }
     ctx.globalAlpha = 1;
     if (S.sel && S.sel.kind === "cell" && S.sel.id < m.nFaces) {
-      const b = S.sel.id * 4; ctx.strokeStyle = "#ec4647"; ctx.lineWidth = 2.5; ctx.beginPath();
+      const b = S.sel.id * 4; ctx.strokeStyle = C.sel; ctx.lineWidth = 2.5; ctx.beginPath();
       ctx.moveTo(px[m.faces[b]], py[m.faces[b]]);
       for (let j = 1; j < 4; j++) { const q = m.faces[b + j]; if (q >= 0) ctx.lineTo(px[q], py[q]); }
       ctx.closePath(); ctx.stroke();
@@ -890,10 +943,10 @@ async function drawCellSeries() {
   const t = S.times[S.ti];
   const layout = {
     margin: { l: 60, r: 10, t: 24, b: 36 }, showlegend: true, legend: { orientation: "h", y: 1.12 }, hovermode: "x unified",
-    shapes: t !== undefined ? [{ type: "line", x0: t / 3600, x1: t / 3600, yref: "paper", y0: 0, y1: 1, line: { color: "#999", width: 1, dash: "dot" } }] : [],
+    shapes: t !== undefined ? [{ type: "line", x0: t / 3600, x1: t / 3600, yref: "paper", y0: 0, y1: 1, line: { color: C.cursor, width: 1, dash: "dot" } }] : [],
     xaxis: { title: { text: "hours after start", font: { size: 11 } }, anchor: "y" },
     yaxis: { title: { text: `2D cell ${face}: ${SURF_FIELDS[field]} (${SURF_UNITS[field]})`, font: { size: 11 } } },
   };
   if (!traces.length) layout.annotations = [{ text: "No ticked run has this mesh", showarrow: false, xref: "paper", yref: "paper", x: 0.5, y: 0.5 }];
-  Plotly.react(el, traces, layout, { responsive: true, displaylogo: false });
+  plotReact(el, traces, layout, { responsive: true, displaylogo: false });
 }

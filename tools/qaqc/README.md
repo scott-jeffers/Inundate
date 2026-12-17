@@ -9,6 +9,7 @@ What it does:
 - **Time series.** Click a node or link: every ticked run's series, with B − A underneath.
 - **Profile.** Shift-click two nodes: ground, crown and invert along the shortest path, with each run's hydraulic grade line at the chosen time and its peak.
 - **A vs B table.** For every element: peaks, peak difference, peak timing, largest |B − A|, RMSE and Nash–Sutcliffe efficiency of B against A. Sort by any column; click a row to find the element on the map.
+- **Light and dark themes.** A light "Topo sheet" theme (paper and ink, with blue kept for water values only) and a dark "Control room" theme for long sessions. The dashboard follows the system setting until you press the sun or moon button in the header, then remembers your choice. All colours, including the map ramps and engine colours, are tokens at the top of `qaqc/static/style.css`.
 
 Run B is interpolated in time onto run A's report times, so engines that report at different times can be compared. Inundate reports node depth (and head, from the `.inp` inverts) and link flow; EPA SWMM and OpenSWMM also report flooding, inflow, volume, velocity and capacity, which the map and plots show for their runs.
 

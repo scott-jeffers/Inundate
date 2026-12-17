@@ -1,0 +1,33 @@
+; A 10 m pipe at 8 % falls freely from manhole J0 (no plan area of its own) into a deep pit J1,
+; which a DUMMY link drains. 0.15 m3/s enters J0. Steady, J0 stands about 0.14 m deep
+; (EPA SWMM 5.2.4: 0.138 m). Before relaxing reversing pressure areas (spec 4.2), 5 s steps
+; left J0 alternating between empty and 0.145 m, the pipe between 0.3 m3/s and none.
+[OPTIONS]
+FLOW_UNITS CMS
+FLOW_ROUTING DYNWAVE
+LINK_OFFSETS ELEVATION
+START_DATE 01/01/2020
+START_TIME 00:00:00
+END_DATE 01/01/2020
+END_TIME 01:00:00
+REPORT_STEP 00:00:05
+ROUTING_STEP 0:00:05
+[JUNCTIONS]
+J0 9.5 5 0 0 0
+J1 0 0 0 0 0
+J2 9 3 0 0 0
+[OUTFALLS]
+O1 8 FREE NO
+[CONDUITS]
+C0 J0 J1 10 0.013 9.5 8.7 0 0
+D1 J1 J2 500 0.013 5 9 0 0
+C2 J2 O1 100 0.013 9 8 0 0
+[XSECTIONS]
+D1 DUMMY 0 0 0 0 1
+C2 CIRCULAR 0.6 0 0 0 1
+C0 CIRCULAR 0.4 0 0 0 1
+[INFLOWS]
+J0 FLOW "" FLOW 1.0 1.0 0.15
+[REPORT]
+NODES ALL
+LINKS ALL

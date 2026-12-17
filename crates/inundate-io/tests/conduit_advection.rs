@@ -81,3 +81,39 @@ fn a_lateral_inflow_beside_an_idle_feeder_keeps_a_surcharged_outlet_steady() {
     assert!(hi - lo < 1e-3, "M5 swings from {lo} to {hi} m");
     assert!((hi - 1.37).abs() < 0.05, "M5 at {hi} m, EPA SWMM 1.37 m");
 }
+
+/// `decks/overfall_chatter.inp`: 0.15 m³/s falls through a short steep pipe from a manhole with
+/// no plan area of its own. At fixed 5 s steps the manhole must stand steady, as at 1 s steps
+/// (about 0.143 m; EPA SWMM 5.2.4 0.138 m): over the last ten minutes its depth must stay
+/// between 0.12 and 0.16 m and the pipe's flow within 10 % of the inflow. Before reversing
+/// pressure areas were relaxed (spec 4.2), each step's passes alternated to the re-solve cap,
+/// and the steps alternated between an empty manhole with the pipe carrying 0.3 m³/s and a
+/// 0.145 m manhole with none.
+#[test]
+fn a_free_overfall_from_a_small_manhole_is_steady_at_five_second_steps() {
+    let mut im = parse_inp(include_str!("decks/overfall_chatter.inp"), None).expect("parses");
+    im.step_control = None;
+    let mut state = im.model.initial_state();
+    let span = inundate_io::inp::Span::default();
+    let (csv, sum, _) =
+        inundate_io::inp::simulate_inp_span(&mut im, &mut state, 5.0, 0.75, &span).expect("runs");
+    assert!(sum.mass_error < 1e-6, "{sum:?}");
+    for line in csv.lines().skip(1) {
+        let f: Vec<&str> = line.split(',').collect();
+        let t: f64 = f[0].parse().expect("t");
+        if t < 3_000.0 {
+            continue;
+        }
+        match (f[1], f[2]) {
+            ("J0", "node") => {
+                let h: f64 = f[3].parse().expect("h");
+                assert!((0.12..0.16).contains(&h), "J0 at {t} s: {h} m");
+            }
+            ("C0", "link") => {
+                let q: f64 = f[4].parse().expect("Q");
+                assert!((q - 0.15).abs() < 0.015, "C0 at {t} s: {q} m³/s");
+            }
+            _ => {}
+        }
+    }
+}

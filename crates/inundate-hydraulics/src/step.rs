@@ -1838,6 +1838,9 @@ struct TimeN {
     /// Each volume's full plan area, `VolumeFn::full_area`, which scales its tolerance in every
     /// solve of the step (spec 5.2.1): found once, as a manhole's walks all its parts.
     full: Vec<f64>,
+    /// Pressure areas a re-solve takes as they are, under-relaxed where the passes reversed a
+    /// conduit's area (spec 4.2); `None`: the area at the pass's levels.
+    area_override: Vec<Option<f64>>,
 }
 
 /// What a conduit's momentum takes from time `n` alone (spec 4.1, 4.3): everything but its
@@ -1971,6 +1974,8 @@ pub fn step(
         &mut conduit_pre,
         &mut culverts,
     )?;
+    // Each conduit's last change of pressure area between passes.
+    let mut last_move = vec![0.0_f64; net.conduits.len()];
     for _ in 0..MAX_PRESSURE_RESOLVES {
         let theta = opts.theta;
         let levels: Vec<f64> = state
@@ -1979,7 +1984,8 @@ pub fn step(
             .zip(&start.eta)
             .map(|(&new, &old)| theta * new + (1.0 - theta) * old)
             .collect();
-        let (moved, areas) = pressure_areas_moved(net, &used, &levels);
+        let (moved, mut areas) = pressure_areas_moved(net, &used, &levels);
+        relax_reversed_areas(&used, &mut areas, &mut last_move, &mut time_n.area_override);
         if !moved {
             break;
         }
@@ -2013,6 +2019,36 @@ pub fn step(
     }
     settle_empty(&mut state.eta, &start.eta, &time_n.bed);
     Ok(rep)
+}
+
+/// Under-relaxes the pressure areas of conduits whose area the passes moved one way and then
+/// back (spec 4.2): from then on in the step, a pass takes the mean of the area the last pass
+/// was solved with and the area at that pass's levels. Taken as they were, such areas
+/// alternated from pass to pass up to the re-solve cap: a conduit out of a node with little
+/// storage drained it far below its bed with the area of a full pipe, then let it fill with no
+/// area at all, and the step ended on whichever pass the cap fell. EPA SWMM 5 relaxes every
+/// iteration by half (`dynwave.c`, `OMEGA`); here only the conduits that reversed are relaxed,
+/// so a fixed point that the passes approach steadily is reached as before.
+fn relax_reversed_areas(
+    used: &[Option<(f64, AreaWeight)>],
+    areas: &mut [Option<f64>],
+    last_move: &mut [f64],
+    area_override: &mut Vec<Option<f64>>,
+) {
+    if area_override.len() != areas.len() {
+        *area_override = vec![None; areas.len()];
+    }
+    for (j, (u, a)) in used.iter().zip(areas.iter_mut()).enumerate() {
+        let (Some((old, _)), Some(new)) = (u, a.as_mut()) else {
+            area_override[j] = None;
+            continue;
+        };
+        let d = *new - *old;
+        if area_override[j].is_some() || d * last_move[j] < 0.0 {
+            area_override[j] = Some(0.5 * (*old + *new));
+        }
+        last_move[j] = d;
+    }
 }
 
 /// The levels at which a step's first pass takes its conduits' pressure areas (spec 4.2):
@@ -2446,12 +2482,16 @@ fn step_once(
             };
             // Found already by the pass test, at these levels and by this weight, for a
             // conduit that had a pressure term in the last pass.
-            let area_p = known_areas
-                .and_then(|a| a[j])
-                .unwrap_or_else(|| weight.pressure_area(k, p_from, p_to));
-            debug_assert_eq!(
-                area_p.to_bits(),
-                weight.pressure_area(k, p_from, p_to).to_bits(),
+            // An area the passes reversed is taken under-relaxed, as the pass test set it.
+            let relaxed = time_n.area_override.get(j).copied().flatten();
+            let area_p = relaxed.unwrap_or_else(|| {
+                known_areas
+                    .and_then(|a| a[j])
+                    .unwrap_or_else(|| weight.pressure_area(k, p_from, p_to))
+            });
+            debug_assert!(
+                relaxed.is_some()
+                    || area_p.to_bits() == weight.pressure_area(k, p_from, p_to).to_bits(),
                 "a pass test's pressure area must be the re-solve's"
             );
             pressure_area[j] = Some((area_p, weight));

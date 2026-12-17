@@ -30,7 +30,9 @@ The same 2.5 m case at different time steps:
 
 Exact: 0.3962 m. At CFL 0.1 the explicit plateau converges with the cells: 0.4008, 0.3963, 0.3953, 0.3951 m. Because the time step shrinks with the cell size at a fixed Courant number, an error set by the Courant number stays as the cells shrink, and the order falls.
 
-Likely cause (not yet tested): the momentum-conservative Stelling-Duinmeijer form (spec 4.3) conserves momentum across a jump only if its control-volume mass `h̄` and its flux differences `Δq̄` are at the time level that continuity uses. The face update takes them from the start of the step (the volumes, and the flows of the last base step, `sh.qs`), while continuity moves the volumes with the new flows. That mismatch is of order the Courant number at a jump. The plateau is set by the shock's jump condition, so it moves with the time step.
+Likely cause: the momentum-conservative Stelling-Duinmeijer form (spec 4.3) conserves momentum across a jump only if its control-volume mass `h̄` and its flux differences `Δq̄` are at the time level that continuity uses. The face update takes them from the start of the step (the volumes, and the flows of the last base step, `sh.qs`), while continuity moves the volumes with the new flows. That mismatch is of order the Courant number at a jump. The plateau is set by the shock's jump condition, so it moves with the time step.
+
+A first test of that idea did not work. Dividing the advection by the control volume's mass after the step's own fluxes (`h̄* = h̄ − δt (Δq̄ + cross flux) / L`) moved the default explicit plateau from 0.390 m to 0.412 m on 1.25 m cells, an overshoot of the same size on the other side. Scaling gravity by `h̄/h̄*` as well made it 0.429 m. The patch is kept at `/mnt/project-files/benchmark1d2d/sd-end-of-step-mass-attempt.patch` in the project files. So the time-level mismatch is real, but the fix needs a derivation of the discrete momentum balance with local time steps and the deferred cell updates. Patching the formula alone did not get there.
 
 ## 2. What remains at a small Courant number is the rarefaction's tail corner
 
@@ -42,7 +44,7 @@ Observed orders: Basilisk 0.97, GeoClaw 0.91, ANUGA 0.92, OpenSWMM FV 0.91, TELE
 
 ## Next
 
-1. Make the momentum-conservative form use the time level that continuity uses, then repeat the table in section 1. This is a method change, so the spec changes first.
+1. Derive the discrete momentum balance of the face update, including local time steps and deferred cell updates. Make the momentum-conservative form exact under it, then repeat the table in section 1. This is a method change, so the spec changes first.
 2. If the order is still below 0.8, the rarefaction corner needs less numerical diffusion (for example a limited second-order reconstruction of the upwind velocity in accelerating flow).
 
 Scripts: the region split and the exact solution are in the PR description; runs used `inundate couple A1F-011_dx*.json [--lts-levels 1 --surface-cfl C | --implicit-surface --dt-max S]` on decks from `scripts/a1f_inputs.py`.

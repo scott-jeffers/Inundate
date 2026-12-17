@@ -31,6 +31,9 @@ pub struct ExplicitOptions {
     /// A face's flow area at its upwind cell's level (the default; spec 3.2,
     /// `StepOptions::upwind_face_depth`).
     pub upwind_depth: bool,
+    /// Show lower tiers' faces a higher-tier cell's level between its steps (design Section
+    /// 2); off: its level at the start of its step.
+    pub interpolate_between: bool,
 }
 
 impl Default for ExplicitOptions {
@@ -42,6 +45,7 @@ impl Default for ExplicitOptions {
             island_area: 300.0,
             advection: true,
             upwind_depth: true,
+            interpolate_between: true,
         }
     }
 }
@@ -670,6 +674,12 @@ impl Geo {
         // step ends (Sanders 2008): within its step a cell's level holds still, as the faces
         // of lower tiers beside it see it. `changed[m]`: the cells of tier `m` with some.
         let mut pending = vec![0.0; b.cells.len()];
+        // Of `pending`, what the faces of each own cell's own tier moved (all at its step's
+        // start), and the cells of a higher tier that a lower tier's face moved water into or
+        // out of in this cycle (design Section 2, levels between steps).
+        let mut pend_own = vec![0.0; b.cells.len()];
+        let mut between: Vec<usize> = Vec::new();
+        let mut is_between = vec![false; b.cells.len()];
         let mut changed: Vec<Vec<usize>> = vec![Vec::new(); levels_n];
         let mut dirty = vec![false; b.cells.len()];
         let (mut fell, mut visit, mut seen) = (Vec::new(), Vec::new(), vec![false; b.cells.len()]);
@@ -681,6 +691,7 @@ impl Geo {
                          cells_by_tier: &[Vec<usize>],
                          changed: &mut [Vec<usize>],
                          pending: &mut [f64],
+                         pend_own: &mut [f64],
                          dirty: &mut [bool]| {
             for (m, cells) in cells_by_tier.iter().enumerate().take(m_max + 1) {
                 #[allow(clippy::cast_precision_loss)]
@@ -708,6 +719,7 @@ impl Geo {
                     vol.set(c, v);
                     eta.set(c, self.cells[c].level(v.max(0.0)));
                     pending[c - base] = 0.0;
+                    pend_own[c - base] = 0.0;
                     dirty[c - base] = false;
                 }
                 list.clear();
@@ -1086,9 +1098,16 @@ impl Geo {
                             match s {
                                 Side::Cell(c) if mine(c) => {
                                     pending[c - base] += sign * v;
+                                    let tc = tiers[c].load(Relaxed) as usize;
+                                    if tc == m {
+                                        pend_own[c - base] += sign * v;
+                                    } else if !is_between[c - base] {
+                                        is_between[c - base] = true;
+                                        between.push(c);
+                                    }
                                     if !dirty[c - base] {
                                         dirty[c - base] = true;
-                                        changed[tiers[c].load(Relaxed) as usize].push(c);
+                                        changed[tc].push(c);
                                     }
                                 }
                                 Side::Cell(_) => {}
@@ -1124,8 +1143,47 @@ impl Geo {
                     &cells_by_tier,
                     &mut changed,
                     &mut pending,
+                    &mut pend_own,
                     &mut dirty,
                 );
+                // A cell whose step goes on, beside a lower tier's faces, shows those faces
+                // its level at the time of their next update: its own tier's transfers and its
+                // source in proportion to the part of its step gone by, and the lower tier's
+                // transfers so far. Held at its level from the start of its step, it answered
+                // them late, and in deep, still water, where friction vanishes, that delay grew
+                // cell-to-cell level noise (`docs/results/lts-levels-between-steps.md`). In a steady
+                // state the level shown is the cell's own, so steady states are unchanged.
+                if opts.interpolate_between {
+                    for &c in &between {
+                        let m = tiers[c].load(Relaxed) as usize;
+                        if m <= ending {
+                            continue; // its step ended: its level is its own
+                        }
+                        let span = 1usize << m;
+                        #[allow(clippy::cast_precision_loss)]
+                        let phi = ((step + 1) % span) as f64 / span as f64;
+                        #[allow(clippy::cast_precision_loss)]
+                        let dtm = delta * span as f64;
+                        let own = pend_own[c - base] + sources.get(c) * dtm;
+                        let low = pending[c - base] - pend_own[c - base];
+                        let v = (vol.get(c) + phi * own + low).max(0.0);
+                        eta.set(c, self.cells[c].level(v));
+                    }
+                }
+                if ending + 1 >= levels_n {
+                    for &c in &between {
+                        is_between[c - base] = false;
+                    }
+                    between.clear();
+                } else {
+                    between.retain(|&c| {
+                        let keep = (tiers[c].load(Relaxed) as usize) > ending;
+                        if !keep {
+                            is_between[c - base] = false;
+                        }
+                        keep
+                    });
+                }
                 rep.base_steps += 1;
             }
             sh.barrier.wait();

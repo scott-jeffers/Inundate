@@ -78,6 +78,13 @@ job_extran() {
     --out "$OUT/B-EXTRAN-001.csv"
   score B-EXTRAN-001 --results "$OUT/B-EXTRAN-001.csv"
 }
+# Track B: B-RTC-001, two pump stations switched by control rules, against EPA SWMM 5.2.4.
+# Not yet within its parity bands (docs/results/rtc-parity.md); a known failure.
+job_rtc() {
+  "$INUNDATE" run "$BENCH/test_catalog/track_b/tier_pr/B-RTC-001_pump_station_rules/inputs/network.inp" ${INUNDATE_FLAGS:-} \
+    --out "$OUT/B-RTC-001.csv"
+  score B-RTC-001 --results "$OUT/B-RTC-001.csv"
+}
 # A2A-010 (MacDonald 2D): four grids from the case's own bed, outlet at the exact depth,
 # scored with convergence (docs/results/stage2a-boundaries.md).
 job_a2a010() {
@@ -157,6 +164,7 @@ launch A12-011 job_coupled A12-011 track_a/coupled_1d2d/A12-011_flood_draining_i
 launch A2A-010 job_a2a010
 launch A12-012 job_coupled A12-012 track_a/coupled_1d2d/A12-012_surcharge_and_return
 launch B-EXTRAN-001 job_extran
+launch B-RTC-001 job_rtc
 launch A1F-010 job_a1f A1F-010 10.0 5.0 2.5 1.25
 launch A1F-001 job_a1f A1F-001 40.0 20.0 10.0 5.0
 launch A1F-043 job_a1f A1F-043 0.2 0.1 0.05

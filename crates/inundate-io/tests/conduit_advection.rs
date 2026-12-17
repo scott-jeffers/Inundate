@@ -117,3 +117,50 @@ fn a_free_overfall_from_a_small_manhole_is_steady_at_five_second_steps() {
         }
     }
 }
+
+/// `decks/overfall_into_junction.inp`: 0.072 m³/s falls through a 10 m pipe from a junction of
+/// no plan area of its own into a sump junction 8.7 m below, drained by a DUMMY link, under the
+/// default step control (steps up to 30 s, spec 4.4). The upstream junction must stand steady
+/// (about 0.11 m) and the pipe carry the inflow. Before a still conduit's reachable flow bounded
+/// the step (spec 4.4), a step that drained the junction left the pipe on a film, which set no
+/// Courant limit; the next step, 10 s or more, drained the refilled junction past empty, and
+/// the report steps alternated between an empty junction with the pipe at 0.144 m³/s and a
+/// 0.32 m junction with none (`docs/results/rtc-parity.md`).
+#[test]
+fn an_overfall_into_a_junction_is_steady_under_step_control() {
+    let mut im = parse_inp(include_str!("decks/overfall_into_junction.inp"), None).expect("parses");
+    // As `inundate run` sets it.
+    im.step_control = Some(inundate_io::step_control::StepControl {
+        level_tol: inundate_io::step_control::LEVEL_TOL,
+        min_step: im.routing_step_s.min(10.0),
+    });
+    let mut state = im.model.initial_state();
+    let span = inundate_io::inp::Span::default();
+    let (csv, sum, _) = inundate_io::inp::simulate_inp_span(
+        &mut im,
+        &mut state,
+        inundate_io::step_control::CONTROLLED_DT_MAX,
+        0.75,
+        &span,
+    )
+    .expect("runs");
+    assert!(sum.mass_error < 1e-6, "{sum:?}");
+    for line in csv.lines().skip(1) {
+        let f: Vec<&str> = line.split(',').collect();
+        let t: f64 = f[0].parse().expect("t");
+        if !(1_200.0..=2_700.0).contains(&t) {
+            continue;
+        }
+        match (f[1], f[2]) {
+            ("Out_U435", "node") => {
+                let h: f64 = f[3].parse().expect("h");
+                assert!((0.09..0.13).contains(&h), "Out_U435 at {t} s: {h} m");
+            }
+            ("fictive", "link") => {
+                let q: f64 = f[4].parse().expect("Q");
+                assert!((q - 0.072).abs() < 0.0072, "fictive at {t} s: {q} m³/s");
+            }
+            _ => {}
+        }
+    }
+}

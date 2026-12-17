@@ -312,6 +312,7 @@ surface, not with --implicit-surface"
         island_area: a.island_area.unwrap_or(d.island_area),
         advection: !a.local_inertial,
         upwind_depth: !a.max_face_depth,
+        interpolate_between: d.interpolate_between,
     }))
 }
 

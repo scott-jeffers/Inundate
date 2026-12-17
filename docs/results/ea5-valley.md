@@ -22,11 +22,11 @@ Both pass. Depths at the probes at 30 h (not scored; for comparison between the 
 | :--- | ---: | ---: | ---: |
 | P1 (235200, 832400) | 171.354 | 0.920 | 0.920 |
 | P2 (236700, 833800) | 162.711 | 0.008 | 0.008 |
-| P3 (237800, 835200) | 150.752 | 1.908 | 1.912 |
-| P4 (239400, 838000) | 146.721 | 4.229 | 3.552 |
+| P3 (237800, 835200) | 150.752 | 1.912 | 1.912 |
+| P4 (239400, 838000) | 146.721 | 3.552 | 3.552 |
 | P5 (243300, 840300) | 144.482 | 4.164 | 4.164 |
 
-P1 to P3 and P5 agree within 4 mm. P4's level at 30 h is 0.68 m higher on the explicit surface, and above P5's (150.95 m against 148.65 m), so the water between them is still draining at 30 h and the two surfaces drain it at different rates. Why was not investigated. The case's probe criteria are context only and the published results are not available, so nothing here can say which is nearer.
+All five agree to the millimetre (17 Dec 2026). Before then the explicit surface ended P4 0.68 m higher (4.229 m) and P3 4 mm lower: in the reservoir's deep, still water its local time steps grew cell-to-cell level noise, fixed by showing lower tiers a higher-tier cell's level between its steps (`lts-levels-between-steps.md`). The case's probe criteria are context only and the published results are not available, so the agreement says the surfaces agree, not that either matches the references.
 
 ## Gate
 

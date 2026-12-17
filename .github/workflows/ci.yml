@@ -33,7 +33,7 @@ jobs:
           repository: scott-jeffers/benchmark1d2d
           # Pinned, so the gate scores against a known benchmark version. Move it in its own
           # pull request that reports before and after numbers (spec 10.1).
-          ref: ee4ac22cc2df87f646c8dbdf83336bab2e65fc95
+          ref: 8f21859afcf15a78f5ceb13ed69f87f81579bcbd
           path: benchmark1d2d
       # The components rust-toolchain.toml lists: without them, rustup's sync on the first
       # cargo call fails ("detected conflict: bin/cargo-fmt").

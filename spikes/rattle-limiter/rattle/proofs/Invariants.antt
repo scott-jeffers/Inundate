@@ -1,0 +1,26 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.limiter.crate.given use factors-given, outflows-given, scale-given
+from Rattle.limiter.specs use AllNonneg, AllUnit, Pairwise, Shrinks
+from RattleGenerated.Prelude use length, ◌-◌, ◌≡◌, ◌≤◌
+
+abbrev pub outflows {𝓁} : outflows-given {𝓁, _}
+outflows = record {
+  loop-i = λ now. (length now.out ≡ now.i) × (now.i ≤ now.nv) × AllNonneg now.out;
+  loop-i-measure = λ now. now.nv - now.i;
+  loop-j = λ now. (length now.out ≡ now.nv) × (now.j ≤ length now.e.now) × AllNonneg now.out;
+  loop-j-measure = λ now. length now.e - now.j;
+}
+
+abbrev pub factors {𝓁} : factors-given {𝓁, _}
+factors = record {
+  loop-i = λ now. (length now.factor ≡ now.i) × (now.i ≤ length now.out.now) × AllUnit now.factor;
+  loop-i-measure = λ now. length now.out - now.i;
+}
+
+abbrev pub scale {𝓁} : scale-given {𝓁, _}
+scale = record {
+  loop-j = λ now. (length now.scaled ≡ now.j) × (now.j ≤ length now.e.now) × Pairwise Shrinks now.e.now now.scaled;
+  loop-j-measure = λ now. length now.e - now.j;
+}

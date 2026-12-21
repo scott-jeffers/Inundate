@@ -1,0 +1,13 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+pub mod Each
+pub mod Floats
+pub mod Products
+pub mod Outflows
+pub mod Factors
+pub mod Scale
+
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+pub from Rattle.limiter.crate.proofs.Outflows use outflows-loop-i-preserved, outflows-loop-j-preserved
+pub from Rattle.limiter.crate.proofs.Factors use factors-loop-i-preserved
+pub from Rattle.limiter.crate.proofs.Scale use scale-loop-j-preserved

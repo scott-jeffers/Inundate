@@ -1,0 +1,8 @@
+"""The Rattle port of Inundate's explicit-outflow limiter (spike). Needs a Rattle checkout with
+build/rattle bootstrapped; set its path below (anthropics/rattle, folder `rattle/`)."""
+
+bazel_dep(name = "rattle")
+local_path_override(
+    module_name = "rattle",
+    path = "/home/user/ext/rattle/rattle",
+)

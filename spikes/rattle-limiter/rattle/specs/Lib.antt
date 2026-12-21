@@ -1,0 +1,60 @@
+-- What the limiter's contracts say, over binary64 values (`Float`) as the code computes them.
+
+from RattleGenerated.Prelude use Bool, List, Option, Some, false, true, ℕ, ◌≡◌
+from native.List use get_elem?
+from RattleIeee.Compare use le
+from RattleIeee.Float use Float, fin, is_nan
+from RattleIntegers.Integer use pos
+from RattleFloats.Proofs.ErrorFree use Good
+from RattleFloats.Value use val
+from reals.Rational.Rat use abs, nat, ◌≤◌
+from Prim.Native.Nat use ◌^◌
+
+abbrev pub zero : Float
+zero = fin false 0 (pos 0)
+
+abbrev pub one : Float
+one = fin false 1 (pos 0)
+
+-- Every element of a list has property `P`.
+abbrev pub Each : (Float → Type 0) → List Float → Type 0
+Each P xs = (i : ℕ) (v : Float) → get_elem? xs i ≡ Some v → P v
+
+abbrev pub IsNumber : Float → Type 0
+IsNumber x = is_nan x ≡ false
+
+-- At least +0 (or −0), and not NaN, since a NaN compares false. +∞ counts.
+abbrev pub IsNonneg : Float → Type 0
+IsNonneg x = le zero x ≡ true
+
+-- A number in [0, 1] that the format holds as written (finite, in its one spelling).
+abbrev pub IsUnit : Float → Type 0
+IsUnit x = Good x × le zero x ≡ true × le x one ≡ true
+
+-- A flux that is finite, held as written, and at most 2^1020 in size, so that no product with a
+-- factor in [0, 1] overflows. Inundate's fluxes are volumes per step, far below this.
+abbrev pub IsModerate : Float → Type 0
+IsModerate x = Good x × abs (val x) ≤ nat (2 ^ 1020)
+
+abbrev pub AllNumbers : List Float → Type 0
+AllNumbers = Each IsNumber
+
+abbrev pub AllNonneg : List Float → Type 0
+AllNonneg = Each IsNonneg
+
+abbrev pub AllUnit : List Float → Type 0
+AllUnit = Each IsUnit
+
+abbrev pub AllModerate : List Float → Type 0
+AllModerate = Each IsModerate
+
+-- A limited flux `r` of the flux `x`: same direction, and no larger.
+abbrev pub Shrinks : Float → Float → Type 0
+Shrinks x r =
+    (le zero x ≡ true → le zero r ≡ true × le r x ≡ true)
+    × (le x zero ≡ true → le x r ≡ true × le r zero ≡ true)
+
+-- `R` holds between the elements at each index of two lists.
+abbrev pub Pairwise : (Float → Float → Type 0) → List Float → List Float → Type 0
+Pairwise R xs ys =
+    (i : ℕ) (x y : Float) → get_elem? xs i ≡ Some x → get_elem? ys i ≡ Some y → R x y

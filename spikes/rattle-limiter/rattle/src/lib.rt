@@ -1,0 +1,105 @@
+//! The first pass of Inundate's explicit-outflow limiter (design spec 4.2; `step.rs`,
+//! `solve_links`), ported to Rattle as a spike. Same flat arrays as `../rust/src/lib.rs`.
+//!
+//! `from[j]`, `to[j]` are volume indices, or any index `>= nv` for a fixed-head boundary.
+//! `e[j]` is link `j`'s explicit flux in the step (positive from `from` to `to`), and
+//! `avail[i]` is what volume `i` may send away, `max(0, V_i^n + Δt P_i)`.
+#![targets("x86_64-linux")]
+
+/// Each volume's explicit outflow: the positive fluxes leaving it. Every entry is a number
+/// (no NaN) and at least +0, though it may be +∞.
+#[total]
+pub fn outflows(nv: usize, from: &[usize], to: &[usize], e: &[f64]) -> Vec<f64>
+    requires from_len { length from.now ≡ length e.now }
+    requires to_len { length to.now ≡ length e.now }
+    requires numbers { specs.AllNumbers e.now }
+    ensures len { length result ≡ nv }
+    ensures nonneg { specs.AllNonneg result }
+{
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < nv {
+        out.push(0.0);
+        i += 1;
+    }
+    let mut j = 0;
+    while j < e.len() {
+        let x = e[j];
+        if x > 0.0 {
+            let a = from[j];
+            if a < nv {
+                out[a] += x;
+            }
+        } else if x < 0.0 {
+            let b = to[j];
+            if b < nv {
+                out[b] -= x;
+            }
+        }
+        j += 1;
+    }
+    out
+}
+
+/// Each volume's factor: 1, or `avail / out` where it would send away more than it has.
+/// Every factor is a number in [0, 1].
+#[total]
+pub fn factors(avail: &[f64], out: &[f64]) -> Vec<f64>
+    requires len { length avail.now ≡ length out.now }
+    requires avail_nonneg { specs.AllNonneg avail.now }
+    requires out_nonneg { specs.AllNonneg out.now }
+    ensures len { length result ≡ length out.now }
+    ensures unit { specs.AllUnit result }
+{
+    let mut factor = Vec::new();
+    let mut i = 0;
+    while i < out.len() {
+        let o = out[i];
+        let a = avail[i];
+        if o > a {
+            factor.push(a / o);
+        } else {
+            factor.push(1.0);
+        }
+        i += 1;
+    }
+    factor
+}
+
+/// Each link's flux scaled by the factor of the volume it leaves. A limited flux keeps its
+/// direction and never grows: each result is between 0 and the flux it came from.
+#[total]
+pub fn scale(nv: usize, from: &[usize], to: &[usize], factor: &[f64], e: &[f64]) -> Vec<f64>
+    requires from_len { length from.now ≡ length e.now }
+    requires to_len { length to.now ≡ length e.now }
+    requires factor_len { length factor.now ≡ nv }
+    requires moderate { specs.AllModerate e.now }
+    requires unit { specs.AllUnit factor.now }
+    ensures len { length result ≡ length e.now }
+    ensures shrinks { specs.Pairwise specs.Shrinks e.now result }
+{
+    let mut scaled = Vec::new();
+    let mut j = 0;
+    while j < e.len() {
+        let x = e[j];
+        let mut f = 1.0;
+        if x > 0.0 {
+            let a = from[j];
+            if a < nv {
+                f = factor[a];
+            }
+        } else if x < 0.0 {
+            let b = to[j];
+            if b < nv {
+                f = factor[b];
+            }
+        }
+        if f < 1.0 {
+            scaled.push(x * f);
+        } else {
+            scaled.push(x);
+        }
+        j += 1;
+    }
+    scaled
+}

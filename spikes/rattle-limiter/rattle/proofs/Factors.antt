@@ -1,0 +1,43 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Factors ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], false, inl, inr, length, pos, refl, true, ℕ, ◌++◌,
+    ◌+◌, ◌-◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from Rattle.limiter.crate.needs use factors-loop-i-preserved-goal
+from Rattle.limiter.crate.proofs.Each use each_snoc
+from Rattle.limiter.crate.proofs.Floats use factor_unit
+from Rattle.limiter.specs use AllUnit, IsUnit
+from RattleIeee.Arithmetic use div
+from RattleIeee.Float use binary64, fin
+from RattleSep.Proofs.Ieee.Class use fits
+from RattleIeee.Bits use of_bits as float_of_bits
+from native.List use get_elem?, lengths
+from std.Path use ap, subst, sym, ◌∙◌
+
+one_unit : IsUnit (fin false 1 (pos 0))
+unfolding fits
+one_unit = ((tt, tt), refl, refl)
+
+pub factors-loop-i-preserved {𝓁} : factors-loop-i-preserved-goal {𝓁}
+factors-loop-i-preserved known =
+    let inv = known.loop-i.invariant in
+    let ile : known.i.result ≤ length known.args.out.now =
+      omega only (known.i.is, known.loop-i-test.is, known.len.ensures.value) in
+    elim known.if-o-a.branch [
+      | inl way ↦
+          let a = known.element-avail.value in
+          let o = known.element-out.value in
+          let pushed : known.if-o-a.factor ≡ known.loop-i.factor ++ [ div binary64 a o ] =
+            way.factor-is ∙ way.push.ensures.value in
+          let a_ok = known.requires.avail_nonneg _ a known.element-avail.is in
+          (grind (lengths, inv.0, known.i.is, pushed), ile,
+            subst AllUnit (sym pushed) (each_snoc IsUnit _ _ inv.2 (factor_unit a o a_ok way.if-o-a.is)))
+      | inr way ↦
+          let pushed : known.if-o-a.factor ≡ known.loop-i.factor ++ [ fin false 1 (pos 0) ] =
+            way.factor-is ∙ way.push-else-o-a.ensures.value in
+          let one_ok : IsUnit (fin false 1 (pos 0)) = one_unit in
+          (grind (lengths, inv.0, known.i.is, pushed), ile,
+            subst AllUnit (sym pushed) (each_snoc IsUnit _ _ inv.2 one_ok))
+    ]

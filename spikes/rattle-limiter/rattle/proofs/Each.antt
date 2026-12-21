@@ -1,0 +1,61 @@
+-- Facts about `Each` and `Pairwise` as lists grow by `push` or change by `set`.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_back, at_bound, at_front, at_set_other, at_set_same
+from Rattle.limiter.specs use Each, Pairwise
+from RattleIeee.Float use Float
+from native.List use elements, get_elem?, lengths, set
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- What the one-element list holds at j.
+single : (v w : Float) (j : ℕ) → get_elem? [ v ] j ≡ Some w → w ≡ v
+single v w zero found = cc
+single v w (suc j) found = absurd cc
+
+pub each_nil : (P : Float → Type 0) → Each P []
+each_nil P i w found = absurd cc
+
+pub each_snoc : (P : Float → Type 0) (xs : List Float) (v : Float) → Each P xs → P v → Each P (xs ++ [ v ])
+each_snoc P xs v old new i w found =
+    let cases : (i < length xs) ⊎ (length xs ≤ i) = omega in
+    elim cases [
+      | inl lt ↦ old i w (sym (at_front xs [ v ] i lt) ∙ found)
+      | inr ge ↦
+          let back = at_back xs [ v ] i (i - length xs) omega in
+          subst P (sym (single v w (i - length xs) (sym back ∙ found))) new
+    ]
+
+pub each_set : (P : Float → Type 0) (xs : List Float) (k : ℕ) (v : Float)
+    → k < length xs → Each P xs → P v → Each P (set xs k v)
+each_set P xs k v below old new i w found =
+    let cases : (i ≡ k) ⊎ ((i < k) ⊎ (k < i)) = omega in
+    elim cases [
+      | inl same ↦
+          let there : Some v ≡ Some w =
+            sym (at_set_same xs k v below) ∙ ap (λ n. get_elem? (set xs k v) n) (sym same) ∙ found in
+          let is : w ≡ v = cc in
+          subst P (sym is) new
+      | inr apart ↦
+          let differs : i ≢ k = λ same. elim apart [ inl a ↦ absurd omega | inr b ↦ absurd omega ] in
+          old i w (sym (at_set_other xs k i v differs) ∙ found)
+    ]
+
+pub pairwise_snoc : (R : Float → Float → Type 0) (xs ys : List Float) (x v : Float) (j : ℕ)
+    → Pairwise R xs ys → length ys ≡ j → get_elem? xs j ≡ Some x → R x v → Pairwise R xs (ys ++ [ v ])
+pairwise_snoc R xs ys x v j old len at new i x' y' fx fy =
+    let cases : (i < length ys) ⊎ (length ys ≤ i) = omega in
+    elim cases [
+      | inl lt ↦ old i x' y' fx (sym (at_front ys [ v ] i lt) ∙ fy)
+      | inr ge ↦
+          let back = at_back ys [ v ] i (i - length ys) omega in
+          let yv : y' ≡ v = single v y' (i - length ys) (sym back ∙ fy) in
+          let b1 : i - length ys < 1 = at_bound [ v ] (i - length ys) (sym back ∙ fy) in
+          let ij : i ≡ j = omega only (len, ge, b1) in
+          let there : Some x ≡ Some x' = sym at ∙ ap (λ n. get_elem? xs n) (sym ij) ∙ fx in
+          let xx : x' ≡ x = cc in
+          subst (λ a. R a y') (sym xx) (subst (λ b. R x b) (sym yv) new)
+    ]

@@ -1,0 +1,58 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Scale ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], false, inl, inr, length, pos, refl, true, ℕ, ◌++◌,
+    ◌+◌, ◌-◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from Rattle.limiter.crate.needs use scale-loop-j-preserved-goal
+from Rattle.limiter.crate.proofs.Each use pairwise_snoc
+from Rattle.limiter.crate.proofs.Products use shrinks_self, shrinks_unit
+from Rattle.limiter.specs use IsUnit, Pairwise, Shrinks
+from RattleIeee.Float use Float, binary64, fin
+from RattleSep.Proofs.Ieee.Class use fits
+from native.List use get_elem?, lengths
+from std.Path use ap, subst, sym, ◌∙◌
+
+one_unit : IsUnit (fin false 1 (pos 0))
+unfolding fits
+one_unit = ((tt, tt), refl, refl)
+
+pub scale-loop-j-preserved {𝓁} : scale-loop-j-preserved-goal {𝓁}
+scale-loop-j-preserved known =
+    let inv = known.loop-j.invariant in
+    let x = known.element-e.value in
+    let f = known.if-x-gt0.f in
+    let small = known.requires.moderate known.loop-j.j x known.element-e.is in
+    let jle : known.j.result ≤ length known.args.e.now =
+      omega only (known.j.is, known.loop-j-test.is, known.len.ensures.value) in
+    let one_ok : IsUnit (fin false 1 (pos 0)) = one_unit in
+    -- The factor picked for this link is in [0, 1]: a factor of a volume, or 1.
+    let unit : IsUnit f = elim known.if-x-gt0.branch [
+      | inl w1 ↦ elim w1.if-a-nv.branch [
+          | inl w2 ↦ subst IsUnit (sym (w1.f-is ∙ w2.f-is))
+              (known.requires.unit w1.element-from.value w2.element-factor.value w2.element-factor.is)
+          | inr w2 ↦ subst IsUnit (sym (w1.f-is ∙ w2.f-is)) one_ok
+        ]
+      | inr w1 ↦ elim w1.if-x-lt0.branch [
+          | inl w2 ↦ elim w2.if-b-nv.branch [
+              | inl w3 ↦ subst IsUnit (sym (w1.f-is ∙ w2.f-is ∙ w3.f-is))
+                  (known.requires.unit w2.element-to.value w3.element-factor.value w3.element-factor.is)
+              | inr w3 ↦ subst IsUnit (sym (w1.f-is ∙ w2.f-is ∙ w3.f-is)) one_ok
+            ]
+          | inr w2 ↦ subst IsUnit (sym (w1.f-is ∙ w2.f-is)) one_ok
+        ]
+    ] in
+    elim known.if-f-lt.branch [
+      | inl way ↦
+          let pushed = way.scaled-is ∙ way.push.ensures.value in
+          (grind (lengths, inv.0, known.j.is, pushed), jle,
+            subst (Pairwise Shrinks known.args.e.now) (sym pushed)
+              (pairwise_snoc Shrinks _ _ x _ known.loop-j.j inv.2 inv.0 known.element-e.is
+                (shrinks_unit x f small unit)))
+      | inr way ↦
+          let pushed = way.scaled-is ∙ way.push-else-f-lt.ensures.value in
+          (grind (lengths, inv.0, known.j.is, pushed), jle,
+            subst (Pairwise Shrinks known.args.e.now) (sym pushed)
+              (pairwise_snoc Shrinks _ _ x _ known.loop-j.j inv.2 inv.0 known.element-e.is
+                (shrinks_self x small)))
+    ]

@@ -35,7 +35,13 @@ fn load(path: &str) -> Vec<Call> {
             e.push(f64_at(&mut p));
         }
         let avail = (0..nv).map(|_| f64_at(&mut p)).collect();
-        calls.push(Call { nv, from, to, e, avail });
+        calls.push(Call {
+            nv,
+            from,
+            to,
+            e,
+            avail,
+        });
     }
     calls
 }

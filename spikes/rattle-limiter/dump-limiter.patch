@@ -1,0 +1,27 @@
+diff --git a/crates/inundate-hydraulics/src/step.rs b/crates/inundate-hydraulics/src/step.rs
+index 463055f..97ab3c6 100644
+--- a/crates/inundate-hydraulics/src/step.rs
++++ b/crates/inundate-hydraulics/src/step.rs
+@@ -3161,6 +3161,22 @@ fn solve_links(
+                 if out[i] > avail { avail / out[i] } else { 1.0 }
+             })
+             .collect();
++        // SPIKE (not for merge): dump the first-pass limiter's inputs for the Rattle benchmark.
++        if let Ok(path) = std::env::var("INUNDATE_DUMP_LIMITER") {
++            use std::io::Write;
++            let mut fh = std::fs::OpenOptions::new().create(true).append(true).open(path).unwrap();
++            let mut line = format!("C {} {}\n", nv, live.len());
++            for &j in live.iter() {
++                let e = outflow_of(j, &big_g, &q_old);
++                let ix = |end: End| match end { End::Volume(a) => a, _ => nv };
++                let (fr, to) = ends[j];
++                line += &format!("L {} {} {:e}\n", ix(fr), ix(to), e);
++            }
++            for i in 0..nv {
++                line += &format!("A {:e}\n", (vol_n[i] + dt * sources[i]).max(0.0));
++            }
++            fh.write_all(line.as_bytes()).unwrap();
++        }
+         // Water arriving through links in the step counts as available too (spec 4.2), each
+         // inflow scaled by the factor of the volume it leaves: the largest factors that satisfy
+         // every volume at once, by Jacobi iteration down from the factors above, which they can

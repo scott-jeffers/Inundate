@@ -1,0 +1,79 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Outflows ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], false, inl, inr, length, pos, refl, true, ℕ, ◌++◌,
+    ◌+◌, ◌-◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from Rattle.limiter.crate.needs use outflows-loop-i-preserved-goal, outflows-loop-j-preserved-goal
+from Rattle.limiter.crate.proofs.Each use each_set, each_snoc
+from Rattle.limiter.crate.proofs.Floats use add_nonneg, sub_nonneg
+from RattleIeee.Arithmetic use add, sub
+from native.List use get_elem?, set
+from Rattle.limiter.specs use AllNonneg, IsNonneg
+from native.List use lengths
+from std.Path use ap, subst, sym, ◌∙◌
+from RattleIeee.Float use binary64
+from RattleIeee.Bits use of_bits as float_of_bits
+
+pub outflows-loop-i-preserved {𝓁} : outflows-loop-i-preserved-goal {𝓁}
+outflows-loop-i-preserved known =
+    let inv = known.loop-i.invariant in
+    let pushed = known.push.ensures.value in
+    let zero_ok : IsNonneg (float_of_bits binary64 0) = refl in
+    (grind (lengths, inv.0, known.i.is, pushed), omega only (known.loop-i-test.is, known.i.is),
+      subst AllNonneg (sym pushed) (each_snoc IsNonneg _ _ inv.2 zero_ok))
+
+pub outflows-loop-j-preserved {𝓁} : outflows-loop-j-preserved-goal {𝓁}
+outflows-loop-j-preserved known =
+    let inv = known.loop-j.invariant in
+    let jle : known.j.result ≤ length known.args.e.now =
+      omega only (known.j.is, known.loop-j-test.is, known.len.ensures.value) in
+    let x = known.element-e.value in
+    elim known.if-x-gt0.branch [
+      | inl way ↦ elim way.if-a-nv.branch [
+          | inl w2 ↦
+              let old_is : w2.deref_mut.result.old ≡ known.loop-j.out = grind in
+              let new_is : known.if-x-gt0.out ≡ w2.deref_mut.result.new = grind in
+              let a = way.element-from.value in
+              let v = w2.element-value.value in
+              let set_is : known.if-x-gt0.out ≡ set known.loop-j.out a (add binary64 v x) =
+                new_is ∙ w2.end-value ∙ ap (λ l. set l a (add binary64 v x)) old_is in
+              let v_at : get_elem? known.loop-j.out a ≡ Some v =
+                sym (ap (λ l. get_elem? l a) old_is) ∙ w2.element-value.is in
+              let a_below : a < length known.loop-j.out = omega only (inv.0, w2.if-a-nv.is) in
+              let sum_ok : IsNonneg (add binary64 v x) =
+                add_nonneg binary64 v x (inv.2 a v v_at) way.if-x-gt0.is in
+              (grind (lengths, inv.0, set_is), jle,
+                subst AllNonneg (sym set_is)
+                  (each_set IsNonneg known.loop-j.out a (add binary64 v x) a_below inv.2 sum_ok))
+          | inr w2 ↦
+              let same : known.if-x-gt0.out ≡ known.loop-j.out = grind in
+              (grind (inv.0, same), jle, subst AllNonneg (sym same) inv.2)
+        ]
+      | inr way ↦ elim way.if-x-lt0.branch [
+          | inl w3 ↦ elim w3.if-b-nv.branch [
+              | inl w4 ↦
+                  let old_is : w4.deref_mut-then-b-nv.result.old ≡ known.loop-j.out = grind in
+                  let new_is : known.if-x-gt0.out ≡ w4.deref_mut-then-b-nv.result.new = grind in
+                  let b = w3.element-to.value in
+                  let v = w4.element-value.value in
+                  let set_is : known.if-x-gt0.out ≡ set known.loop-j.out b (sub binary64 v x) =
+                    new_is ∙ w4.end-value ∙ ap (λ l. set l b (sub binary64 v x)) old_is in
+                  let v_at : get_elem? known.loop-j.out b ≡ Some v =
+                    sym (ap (λ l. get_elem? l b) old_is) ∙ w4.element-value.is in
+                  let b_below : b < length known.loop-j.out = omega only (inv.0, w4.if-b-nv.is) in
+                  let diff_ok : IsNonneg (sub binary64 v x) =
+                    sub_nonneg binary64 v x (inv.2 b v v_at) w3.if-x-lt0.is in
+                  (grind (lengths, inv.0, set_is), jle,
+                    subst AllNonneg (sym set_is)
+                      (each_set IsNonneg known.loop-j.out b (sub binary64 v x) b_below inv.2 diff_ok))
+              | inr w4 ↦
+                  let same : known.if-x-gt0.out ≡ known.loop-j.out = grind in
+                  (grind (inv.0, same), jle, subst AllNonneg (sym same) inv.2)
+            ]
+          | inr w3 ↦
+              let same : known.if-x-gt0.out ≡ known.loop-j.out = grind in
+              (grind (inv.0, same), jle, subst AllNonneg (sym same) inv.2)
+        ]
+    ]

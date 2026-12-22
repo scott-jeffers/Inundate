@@ -1,0 +1,10 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+# The timing driver. It reads the dump and has no contract of its own.
+rattle_binary(
+    name = "bench",
+    o3 = True,
+    # The driver itself is not proved (file parsing, timing); the limiter it calls is.
+    proved = False,
+    deps = ["//:limiter", "@rattle//library/std"],
+)

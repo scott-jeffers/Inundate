@@ -1,0 +1,158 @@
+-- Float facts behind the limiter's contracts: sums of nonnegatives, the factor a / o in [0, 1].
+from Prim.Native.Nat use suc, zero, ℕ
+from RattleSep.Proofs.Ieee.Fits use down_pos, up_pos
+from Prim.Native.Nat use ◌<◌, ◌≤◌
+from RattleSep.Proofs.Ieee.Order use round_mono
+from RattleSep.Proofs.Ieee.Exact use HasValue, round_exact
+from RattleSep.Proofs.Ieee.Numbers use is_true
+from RattleIeee.Arithmetic use add, div, mul, sub, sum, unlike
+from native.Bool use eqb
+from RattleIeee.Compare use le, lt, eq, below, level
+from RattleIeee.Float use Float, Format, binary64, fin, inf, nan, neg, up, down
+from RattleIeee.Round use round, units, odd, count_trailing_zeros, minus, nearest, size
+from RattleFloats.Proofs.ErrorFree use Good
+from RattleFloats.Proofs.Bounds use finite_between
+from RattleSep.Proofs.Ieee.Fits use div-fits
+from RattleSep.Proofs.Ieee.Class use fits
+from RattleTriples.Tests use T
+from RattleIeee.Float use emax, prec, low
+from Prim.Native.Nat use compare, ◌*◌, ◌+◌, ◌-◌, ◌^◌, ◌/◌, ◌%◌
+from native.Compare use is_le
+from native.Bool use ltb
+from RattleIntegers.Integer use pos, ℤ
+from std.Bool use Bool, false, true, ◌||◌, ◌&&◌, cond
+from std.Path use refl, sym, ◌∙◌, ◌≡◌
+
+abbrev fzero : Float
+fzero = fin false 0 (pos 0)
+
+nonneg_fin : (m : ℕ) (e : ℤ) → le fzero (fin false m e) ≡ true
+nonneg_fin m e = grind
+
+nonneg_inf : le fzero (inf false) ≡ true
+nonneg_inf = refl
+
+odd_nonneg : (d : ℕ) (q k l : ℕ) → le fzero (odd d false q k l) ≡ true
+odd_nonneg d zero k l = nonneg_fin zero (pos zero)
+odd_nonneg d (suc q) k l =
+    nonneg_fin (suc q / 2 ^ count_trailing_zeros d (suc q)) (minus (k + count_trailing_zeros d (suc q)) l)
+
+cond_nonneg : (b : Bool) (x : Float) → le fzero x ≡ true → le fzero (cond b x (inf false)) ≡ true
+cond_nonneg true x p = p
+cond_nonneg false x p = refl
+
+units_nonneg : (f : Format) (q k : ℕ) → le fzero (units f false q k) ≡ true
+units_nonneg f q k =
+    cond_nonneg (ltb (q * 2 ^ k) (2 ^ (low f + suc (emax f)))) (odd (suc (prec f)) false q k (low f))
+      (odd_nonneg (suc (prec f)) q k (low f))
+
+-- Rounding with sign + gives at least +0.
+round_nonneg : (f : Format) (a c : ℕ) → le fzero (round f false a c) ≡ true
+round_nonneg f a c = units_nonneg f _ _
+
+false_true : false ≡ true → ⊥
+false_true p = cc
+
+-- ±a/c + b/c with b's sign + and a = 0 if its sign is −: at least +0.
+sum_nonneg : (f : Format) (s : Bool) (a b c : ℕ) → (s ≡ true → a ≡ 0) → le fzero (sum f s a false b c) ≡ true
+sum_nonneg f false a b c _ = round_nonneg f (a + b) c
+sum_nonneg f true a b c h =
+    let a0 : a ≡ 0 = h refl in
+    let no : ltb b a ≡ false = grind in
+    rw no (both (ltb a b) (round_nonneg f (b - a) c) (round_nonneg f (a - b) c))
+  where
+    both : (k : Bool) {x y : Float} → le fzero x ≡ true → le fzero y ≡ true → le fzero (cond k x y) ≡ true
+    both true p _ = p
+    both false _ q = q
+
+-- Adding a positive number to one that is at least +0 gives at least +0 (+∞ included), never NaN.
+pub add_nonneg : (f : Format) (a x : Float) → le fzero a ≡ true → lt fzero x ≡ true → le fzero (add f a x) ≡ true
+add_nonneg f (fin s m e) (fin false n d) ha hx =
+    sum_nonneg f s (m * up e * down d) (n * up d * down e) (down e * down d) (zero_if_negative s ha)
+  where
+    zero_if_negative : (k : Bool) → le fzero (fin k m e) ≡ true → k ≡ true → m * up e * down d ≡ 0
+    zero_if_negative true h _ = grind
+    zero_if_negative false _ p = absurd (false_true p)
+add_nonneg f (fin s m e) (fin true n d) ha hx = absurd (false_true hx)
+add_nonneg f (fin s m e) (inf false) ha hx = refl
+add_nonneg f (fin s m e) (inf true) ha hx = absurd (false_true hx)
+add_nonneg f (inf s) (fin t n d) ha hx = ha
+add_nonneg f (inf false) (inf false) ha hx = refl
+add_nonneg f (inf true) (inf t) ha hx = absurd (false_true ha)
+add_nonneg f (inf s) (inf true) ha hx = absurd (false_true hx)
+add_nonneg f (nan p q r) x ha hx = ha
+add_nonneg f a (nan p q r) ha hx = hx
+
+abbrev fone : Float
+fone = fin false 1 (pos 0)
+
+one_is : round binary64 false 1 1 ≡ fone
+one_is = refl
+
+-- A positive fraction below one rounds into [0, 1].
+round_unit : (a b : ℕ) → 0 < b → a ≤ b → (le fzero (round binary64 false a b) ≡ true) × (le (round binary64 false a b) fone ≡ true)
+round_unit a b bpos small =
+    (round_nonneg binary64 a b,
+      rw one_is (is_true _ (round_mono binary64 a b 1 1 bpos omega omega)))
+
+-- A float whose value is 0 is in [0, 1].
+zero_unit : (x : Float) (s : Bool) (a c : ℕ) → a ≡ 0 → 0 < c → HasValue x s a c → (le fzero x ≡ true) × (le x fone ≡ true)
+zero_unit (fin k m e) s a c a0 cpos (_, v) =
+    let mz : m * up e ≡ 0 = grind (down_pos e, up_pos e) in
+    let dp : 0 < down e = down_pos e in
+    (grind_qf, grind_qf)
+zero_unit (inf _) _ _ _ _ _ never = absurd never
+zero_unit (nan _ _ _) _ _ _ _ _ never = absurd never
+
+sign_zero : (s : Bool) → (le fzero (fin s 0 (pos 0)) ≡ true) × (le (fin s 0 (pos 0)) fone ≡ true)
+sign_zero true = (refl, refl)
+sign_zero false = (refl, refl)
+
+-- The limiter's factor: for 0 ≤ a < o, a / o is a number in [0, 1].
+pub div_unit : (a o : Float) → le fzero a ≡ true → lt a o ≡ true
+    → (le fzero (div binary64 a o) ≡ true) × (le (div binary64 a o) fone ≡ true)
+div_unit (fin false m e) (fin false n d) ha lo =
+    let nz : eqb n 0 ≡ false = grind in
+    rw nz (round_unit (m * up e * down d) (n * up d * down e) (grind (down_pos e, up_pos d)) (grind))
+div_unit (fin true m e) (fin false n d) ha lo =
+    let a0 : m * up e * down d ≡ 0 = grind (down_pos e, up_pos e, down_pos d) in
+    let bpos : 0 < n * up d * down e = grind in
+    let nz : eqb n 0 ≡ false = grind in
+    let exact = round_exact binary64 true (m * up e * down d) (n * up d * down e) 0 0 bpos omega omega (grind) in
+    rw nz (zero_unit _ true _ (n * up d * down e) a0 bpos exact)
+div_unit (fin false m e) (fin true n d) ha lo = absurd (false_true lo)
+div_unit (fin true m e) (fin true n d) ha lo =
+    let a0 : m * up e * down d ≡ 0 = grind (down_pos e, up_pos e, down_pos d) in
+    absurd (false_true (grind))
+div_unit (fin true m e) (inf false) ha lo = sign_zero true
+div_unit (fin false m e) (inf false) ha lo = sign_zero false
+div_unit (fin s m e) (inf true) ha lo = absurd (false_true lo)
+div_unit (fin s m e) (nan _ _ _) ha lo = absurd (false_true lo)
+div_unit (inf false) (fin _ _ _) ha lo = absurd (false_true lo)
+div_unit (inf false) (inf _) ha lo = absurd (false_true lo)
+div_unit (inf false) (nan _ _ _) ha lo = absurd (false_true lo)
+div_unit (inf true) o ha lo = absurd (false_true ha)
+div_unit (nan _ _ _) o ha lo = absurd (false_true ha)
+
+-- A negative number's negation is positive.
+pub neg_pos : (x : Float) → lt x fzero ≡ true → lt fzero (neg x) ≡ true
+neg_pos (fin true m e) h = grind
+neg_pos (fin false m e) h = absurd grind
+neg_pos (inf true) h = refl
+neg_pos (inf false) h = absurd (false_true h)
+neg_pos (nan p q r) h = absurd (false_true h)
+
+-- Subtracting a negative number from one that is at least +0 gives at least +0.
+pub sub_nonneg : (f : Format) (a x : Float) → le fzero a ≡ true → lt x fzero ≡ true → le fzero (sub f a x) ≡ true
+sub_nonneg f a x ha hx = add_nonneg f a (neg x) ha (neg_pos x hx)
+
+-- A float of the format in [0, 1] is finite, so `Good`.
+pub unit_good : (r : Float) → T (fits binary64 r) → le fzero r ≡ true → le r fone ≡ true → Good r
+unit_good r fit lo hi = (finite_between fzero fone r tt tt lo hi, fit)
+
+-- The factor of a volume that would send away more than it holds.
+pub factor_unit : (a o : Float) → le fzero a ≡ true → lt a o ≡ true
+    → Good (div binary64 a o) × (le fzero (div binary64 a o) ≡ true) × (le (div binary64 a o) fone ≡ true)
+factor_unit a o ha lo =
+    let (lo0, hi1) = div_unit a o ha lo in
+    (unit_good _ (div-fits binary64 a o) lo0 hi1, lo0, hi1)

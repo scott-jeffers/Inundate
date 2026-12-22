@@ -1,0 +1,103 @@
+-- A product with a factor in [0, 1] keeps its sign and never grows.
+from Prim.Native.Nat use ℕ, ◌^◌
+from reals.Rational.RatLaws use ℚ_algebra
+use RattleFloats.Ieee as F
+from RattleFloats.Ieee use Float, binary64, fin
+from RattleIntegers.Integer use pos
+from std.Bool use false, true
+from RattleFloats.Proofs.FloatOps use le_iff, val-zero
+from RattleFloats.Proofs.Bounds use T_of_true, true_of_T
+from RattleFloats.Value use IsFinite
+from RattleFloats.Proofs.ErrorFree use Good, mul_good
+from RattleFloats.Proofs.Exact use fl-val
+from RattleFloats.Proofs.Rounding use fl_mono, fl_nonneg, fl-neg
+from RattleFloats.Solve.Rat use atom, follows, lin, ◌&◌, ◌✕◌
+from RattleFloats.Value use fl, val
+from reals.Rational.Rat use computes, abs, nat, neg, ℚ, 𝟘, 𝟙, ◌*◌, ◌≤◌
+from reals.Solver.Order use abs_of_nonneg, abs-neg, neg-≤-abs, ≤-abs
+from reals.Rational.RatLaws use ≤_trans
+use reals.Solver.Order as Ord
+from Rattle.limiter.specs use IsModerate, IsUnit, Shrinks
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev big : ℚ
+big = nat (2 ^ 1020)
+
+-- x ≥ 0 and 0 ≤ g ≤ 1: the rounded product is in [0, x].
+pub mul_down : (x g : Float) → Good x → Good g → val x ≤ big → 𝟘 ≤ val x → 𝟘 ≤ val g → val g ≤ 𝟙
+    → Good (F.mul binary64 x g) × (𝟘 ≤ val (F.mul binary64 x g)) × (val (F.mul binary64 x g) ≤ val x)
+mul_down x g X G small xp gp g1 =
+    let p = val x * val g in
+    let p0 : 𝟘 ≤ p = lin (xp ✕ gp) (reify atom) unfold follows in tt in
+    let px : p ≤ val x = lin (xp ✕ g1) (reify atom) unfold follows in tt in
+    let fits : abs p ≤ big = rw (abs_of_nonneg ℚ_algebra p p0) (lin (px & small) (reify atom) unfold follows in tt) in
+    let (good, value) = mul_good x g X G fits in
+    let held : fl binary64 (val x) ≡ val x = fl-val binary64 x X.1 X.0 in
+    (good, rw value (fl_nonneg binary64 p p0),
+      rw value (subst (λ q. fl binary64 p ≤ q) held (fl_mono binary64 p (val x) px)))
+
+-- x ≤ 0 and 0 ≤ g ≤ 1: the rounded product is in [x, 0].
+pub mul_up : (x g : Float) → Good x → Good g → neg (val x) ≤ big → val x ≤ 𝟘 → 𝟘 ≤ val g → val g ≤ 𝟙
+    → Good (F.mul binary64 x g) × (val x ≤ val (F.mul binary64 x g)) × (val (F.mul binary64 x g) ≤ 𝟘)
+mul_up x g X G small xn gp g1 =
+    let p = val x * val g in
+    let nx : 𝟘 ≤ neg (val x) = lin xn (reify atom) unfold follows in tt in
+    let q0 : 𝟘 ≤ neg p = lin (nx ✕ gp) (reify atom) unfold follows in tt in
+    let xp : val x ≤ p = lin (nx ✕ g1) (reify atom) unfold follows in tt in
+    let fits : abs p ≤ big =
+      rw (← abs-neg ℚ_algebra p, abs_of_nonneg ℚ_algebra (neg p) q0) (lin (xp & small) (reify atom) unfold follows in tt) in
+    let (good, value) = mul_good x g X G fits in
+    let held : fl binary64 (val x) ≡ val x = fl-val binary64 x X.1 X.0 in
+    let below0 : 𝟘 ≤ fl binary64 (neg p) = fl_nonneg binary64 (neg p) q0 in
+    let flip : fl binary64 (neg p) ≡ neg (fl binary64 p) = fl-neg binary64 p in
+    (good, rw value (subst (λ q. q ≤ fl binary64 p) held (fl_mono binary64 (val x) p xp)),
+      rw value (lin (rw flip at below0) (reify atom) unfold follows in tt))
+
+abbrev fzero : Float
+fzero = fin false 0 (pos 0)
+
+-- `le` against +0, read as values.
+nonneg_val : (x : Float) → IsFinite x → F.le fzero x ≡ true → 𝟘 ≤ val x
+nonneg_val x fx h = subst (λ q. q ≤ val x) (val-zero false (pos 0)) ((le_iff fzero x tt fx).0 (T_of_true _ h))
+
+nonpos_val : (x : Float) → IsFinite x → F.le x fzero ≡ true → val x ≤ 𝟘
+nonpos_val x fx h = subst (λ q. val x ≤ q) (val-zero false (pos 0)) ((le_iff x fzero fx tt).0 (T_of_true _ h))
+
+le_of_val : (x y : Float) → IsFinite x → IsFinite y → val x ≤ val y → F.le x y ≡ true
+le_of_val x y fx fy h = true_of_T _ ((le_iff x y fx fy).1 h)
+
+zero_val : val fzero ≡ 𝟘
+zero_val = val-zero false (pos 0)
+
+-- A limited flux: x times a factor g in [0, 1] keeps x's sign and is no larger than x.
+pub shrinks_mul : (x g : Float) → Good x → abs (val x) ≤ big → Good g → 𝟘 ≤ val g → val g ≤ 𝟙
+    → (F.le fzero x ≡ true → (F.le fzero (F.mul binary64 x g) ≡ true) × (F.le (F.mul binary64 x g) x ≡ true))
+    × (F.le x fzero ≡ true → (F.le x (F.mul binary64 x g) ≡ true) × (F.le (F.mul binary64 x g) fzero ≡ true))
+shrinks_mul x g X small G gp g1 =
+    (λ h.
+      let (good, lo, hi) = mul_down x g X G (≤_trans _ _ _ (≤-abs ℚ_algebra (val x)) small) (nonneg_val x X.0 h) gp g1 in
+      (le_of_val fzero _ tt good.0 (subst (λ q. q ≤ val (F.mul binary64 x g)) (sym zero_val) lo),
+        le_of_val _ x good.0 X.0 hi),
+     λ h.
+      let (good, lo, hi) = mul_up x g X G (≤_trans _ _ _ (neg-≤-abs ℚ_algebra (val x)) small) (nonpos_val x X.0 h) gp g1 in
+      (le_of_val x _ X.0 good.0 lo,
+        le_of_val _ fzero good.0 tt (subst (λ q. val (F.mul binary64 x g) ≤ q) (sym zero_val) hi)))
+
+abbrev fone : Float
+fone = fin false 1 (pos 0)
+
+val_one : val fone ≡ 𝟙
+unfolding val
+val_one = unfold computes in refl
+
+-- The same in the words of the spec.
+pub shrinks_unit : (x g : Float) → IsModerate x → IsUnit g → Shrinks x (F.mul binary64 x g)
+shrinks_unit x g (X, small) (G, g0, g1) =
+    shrinks_mul x g X small G (nonneg_val g G.0 g0)
+      (subst (λ q. val g ≤ q) val_one ((le_iff g fone G.0 tt).0 (T_of_true _ g1)))
+
+-- A flux that is not limited.
+pub shrinks_self : (x : Float) → IsModerate x → Shrinks x x
+shrinks_self x (X, _) =
+    let same : F.le x x ≡ true = le_of_val x x X.0 X.0 (Ord.≤_refl ℚ_algebra (val x)) in
+    (λ h. (h, same), λ h. (same, h))
